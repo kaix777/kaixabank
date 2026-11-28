@@ -74,3 +74,7 @@ Fork personal de `RAZDA4A-XEN` (`dev`) optimizado para:
 2. **Streaming y compilación en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
    - `VICTORY_COMPUTE_LATE_WAIT_MS=24` (antes `400`, mantiene `VICTORY_COMPUTE_WAIT_MS=5000` en inicio y shader de caras `61e54e90adccaf6a`), `VICTORY_PIPELINE_WAIT_MS=16`, `VICTORY_PIPELINE_WORKERS=8`, `VICTORY_PIPELINE_LOWEST=0`.
    - `VICTORY_TEXTURE_KEEP_PERCENT=82`, `VICTORY_TEXTURE_ROOM_PERCENT=96`, `VICTORY_TEXTURE_AWAY_MS=2000`, `VICTORY_TEXTURE_LOOK_MS=150`.
+
+#### Bloque 3.2 — Bugs visuales y de texturas (`neutral`, `null_no_room`, `ahead`) (Completado)
+1. **`crates/victory-gpu/src/descriptor/host.rs` (`mirror`):** protege `Kin::Same` junto a `Kin::Moved | Kin::Sized` frente a caídas transitorias de `room_lately()`, evitando sobrescribir texturas ya residentes con `NULL` (`null_no_room=8049` -> negro).
+2. **`crates/victory-gpu/src/texture/ahead.rs` (`inflight_limit`, `ahead_worker_count`, `claim`, `workers`):** cuando `!limited_host_ram()` (>20 GiB RAM), amplía la cola asíncrona de `VICTORY_UPLOAD_AHEAD` de `96 MiB` a `192 MiB` (`5,598 turned down` en ráfagas) y de `2` a `4` workers de copia/detile para reducir esperas en `neutral` (`141,629`). Test: `inflight_limit_and_workers_scale_above_20gb_ram`.

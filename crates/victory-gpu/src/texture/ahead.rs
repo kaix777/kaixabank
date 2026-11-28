@@ -33,9 +33,19 @@ const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
-/// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
+/// Bytes of title memory on their way at most when `limited_host_ram()` is
+/// false vs true: past it uploads go into the lists, as before.
+const MOST_LARGE_RAM: u64 = 192 << 20;
+const MOST_LIMITED_RAM: u64 = 64 << 20;
+
+fn inflight_limit(limited_ram: bool) -> u64 {
+    if limited_ram { MOST_LIMITED_RAM } else { MOST_LARGE_RAM }
+}
+
+fn ahead_worker_count(limited_ram: bool) -> usize {
+    if limited_ram { 2 } else { 4 }
+}
+
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
 
@@ -164,7 +174,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: bounded on 16-32 GiB RAM hosts, still gated by
     // `allow_staging_growth(false)` when commit is short.)
-    let most = if crate::residency::limited_host_ram() { 64 << 20 } else { MOST };
+    let most = inflight_limit(crate::residency::limited_host_ram());
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -270,7 +280,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..ahead_worker_count(crate::residency::limited_host_ram()) {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -601,5 +611,13 @@ mod tests {
         assert!(job.staging.dirty.load(Acquire));
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!way.iter().any(|(serial, _)| *serial == copy.serial));
+    }
+
+    #[test]
+    fn inflight_limit_and_workers_scale_above_20gb_ram() {
+        assert_eq!(inflight_limit(true), 64 << 20);
+        assert_eq!(inflight_limit(false), 192 << 20);
+        assert_eq!(ahead_worker_count(true), 2);
+        assert_eq!(ahead_worker_count(false), 4);
     }
 }

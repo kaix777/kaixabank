@@ -3959,7 +3959,7 @@ impl HostHeap {
                     // Never drop an already-resident Same/Moved/Sized texture to NULL
                     // (pitch-black) on a transient `!room_lately()` dip — keeping the
                     // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    let room_ok = matches!(kin, Kin::Same | Kin::Moved | Kin::Sized) || crate::resource::room_lately();
                     let kept = room_ok && eligible;
                     if !room_ok && eligible {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
