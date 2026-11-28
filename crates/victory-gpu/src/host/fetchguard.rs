@@ -33,14 +33,50 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Fence};
 
+type Span = (u64, u64);
+
+const FETCH_GRANULARITY: u64 = 64 << 10;
+
+fn align_span(from: u64, to: u64) -> Span {
+    if to == u64::MAX || from >= to {
+        return (0, u64::MAX);
+    }
+    let mask = FETCH_GRANULARITY - 1;
+    let lo = from & !mask;
+    let hi = to.saturating_add(mask) & !mask;
+    (lo, hi.max(lo.saturating_add(FETCH_GRANULARITY)))
+}
+
+fn spans_overlap(a: Span, b: Span) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn merge_spans(spans: &mut Vec<Span>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let next = spans[read];
+        if next.0 <= spans[write].1 {
+            spans[write].1 = spans[write].1.max(next.1);
+        } else {
+            write += 1;
+            spans[write] = next;
+        }
+    }
+    spans.truncate(write + 1);
+}
+
 #[derive(Default)]
 struct Guard {
-    /// By copy ([`crate::shadow::Shadow::id`]): the submissions not done
-    /// with that write it on the card.
-    writers: HashMap<u64, u32>,
-    /// The copies of the fetch on the copy queue, sorted, the fence it
+    /// By copy ([`crate::shadow::Shadow::id`]): active 64 KiB-aligned byte
+    /// ranges written on the card by submissions not done yet, with refcounts.
+    writers: HashMap<u64, HashMap<Span, u32>>,
+    /// By copy: byte ranges of the fetch on the copy queue, the fence it
     /// signals and the value.
-    fetching: Vec<u64>,
+    fetching: HashMap<u64, Vec<Span>>,
     fence: Option<ID3D12Fence>,
     value: u64,
 }
@@ -54,12 +90,12 @@ static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
 /// to the drawing queue instead, waits of the drawing queue for a fetch.
 pub(super) static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The copies one submission writes on the card, counted until it is
+/// The copies and byte spans one submission writes on the card, counted until it is
 /// dropped.
-pub(super) struct Writes(Vec<u64>);
+pub(super) struct Writes(Vec<(u64, Vec<Span>)>);
 
 impl Writes {
-    pub(super) fn copies(&self) -> &[u64] {
+    pub(super) fn spans(&self) -> &[(u64, Vec<Span>)] {
         &self.0
     }
 }
@@ -70,31 +106,61 @@ impl Drop for Writes {
         let Some(guard) = guard.as_mut() else {
             return;
         };
-        for id in &self.0 {
-            if let Some(n) = guard.writers.get_mut(id) {
-                *n -= 1;
-                if *n == 0 {
-                    guard.writers.remove(id);
+        for (id, spans) in &self.0 {
+            let Some(active) = guard.writers.get_mut(id) else {
+                continue;
+            };
+            for &span in spans {
+                if let Some(n) = active.get_mut(&span) {
+                    *n -= 1;
+                    if *n == 0 {
+                        active.remove(&span);
+                    }
                 }
+            }
+            if active.is_empty() {
+                guard.writers.remove(id);
             }
         }
     }
 }
 
-/// A submission is about to write `copies` on the card: counted, and if a
-/// fetch on the copy queue is reading one of them, `drawing` waits for it
-/// before anything sent to it after this call.
-pub(super) fn writing(drawing: &ID3D12CommandQueue, mut copies: Vec<u64>) -> Writes {
-    copies.sort_unstable();
-    copies.dedup();
+/// A submission is about to write `(shadow_id, from, to)` spans on the card:
+/// counted, and if a fetch on the copy queue is reading an overlapping byte
+/// range, `drawing` waits for it before anything sent to it after this call.
+pub(super) fn writing(drawing: &ID3D12CommandQueue, raw_spans: Vec<(u64, u64, u64)>) -> Writes {
+    let mut by_id: HashMap<u64, Vec<Span>> = HashMap::new();
+    for (id, from, to) in raw_spans {
+        by_id.entry(id).or_default().push(align_span(from, to));
+    }
+    let mut normalized: Vec<(u64, Vec<Span>)> = by_id
+        .into_iter()
+        .map(|(id, mut spans)| {
+            merge_spans(&mut spans);
+            (id, spans)
+        })
+        .collect();
+    normalized.sort_unstable_by_key(|(id, _)| *id);
     let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let guard = guard.get_or_insert_with(Guard::default);
-    for id in &copies {
-        *guard.writers.entry(*id).or_insert(0) += 1;
+    for (id, spans) in &normalized {
+        let entry = guard.writers.entry(*id).or_default();
+        for &span in spans {
+            *entry.entry(span).or_insert(0) += 1;
+        }
     }
-    if let Some(fence) = &guard.fence
-        && copies.iter().any(|id| guard.fetching.binary_search(id).is_ok())
-    {
+    let conflict = guard.fence.as_ref().is_some_and(|fence| {
+        normalized.iter().any(|(id, w_spans)| {
+            guard.fetching.get(id).is_some_and(|f_spans| {
+                w_spans
+                    .iter()
+                    .any(|&w| f_spans.iter().any(|&f| spans_overlap(w, f)))
+            })
+        })
+        .then_some(fence)
+        .is_some()
+    });
+    if conflict && let Some(fence) = &guard.fence {
         // SAFETY: a live queue and fence; the value is signalled behind the
         // fetch, which waits for nothing.
         if unsafe { drawing.Wait(fence, guard.value) }.is_ok() {
@@ -103,39 +169,53 @@ pub(super) fn writing(drawing: &ID3D12CommandQueue, mut copies: Vec<u64>) -> Wri
             super::fail(format_args!("the drawing queue could not wait for a fetch on the copy queue"));
         }
     }
-    Writes(copies)
+    Writes(normalized)
 }
 
-/// A fetch of `copies` (each may come several times) for the flights whose
-/// plans' counts are `landing`: whether it may go to the copy queue. If so it
-/// is named here, with the value it will signal on `fence`; else a
-/// submission still in the air writes one of them, and it goes to the
-/// drawing queue.
+/// A fetch of `(shadow_id, from, to)` pieces for the flights whose plans'
+/// counts are `landing`: whether it may go to the copy queue. If so its byte
+/// spans are named here, with the value it will signal on `fence`; else a
+/// submission still in the air writes an overlapping 64 KiB block, and it goes
+/// to the drawing queue.
 pub(super) fn may_copy<'a>(
-    copies: impl Iterator<Item = u64>,
+    pieces: impl Iterator<Item = (u64, u64, u64)>,
     landing: impl Iterator<Item = &'a Writes>,
     fence: &ID3D12Fence,
     value: u64,
 ) -> bool {
-    let mut copies: Vec<u64> = copies.collect();
-    copies.sort_unstable();
-    copies.dedup();
-    let mut ours: HashMap<u64, u32> = HashMap::new();
+    let mut fetch_by_id: HashMap<u64, Vec<Span>> = HashMap::new();
+    for (id, from, to) in pieces {
+        fetch_by_id.entry(id).or_default().push(align_span(from, to));
+    }
+    for spans in fetch_by_id.values_mut() {
+        merge_spans(spans);
+    }
+    let mut ours: HashMap<u64, HashMap<Span, u32>> = HashMap::new();
     for writes in landing {
-        for id in writes.copies() {
-            *ours.entry(*id).or_insert(0) += 1;
+        for (id, spans) in writes.spans() {
+            let entry = ours.entry(*id).or_default();
+            for &span in spans {
+                *entry.entry(span).or_insert(0) += 1;
+            }
         }
     }
     let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let guard = guard.get_or_insert_with(Guard::default);
-    let others = copies
-        .iter()
-        .any(|id| guard.writers.get(id).copied().unwrap_or(0) > ours.get(id).copied().unwrap_or(0));
+    let others = fetch_by_id.iter().any(|(id, f_spans)| {
+        let Some(w_active) = guard.writers.get(id) else {
+            return false;
+        };
+        let mine = ours.get(id);
+        w_active.iter().any(|(&w_span, &total)| {
+            let our_count = mine.and_then(|m| m.get(&w_span).copied()).unwrap_or(0);
+            total > our_count && f_spans.iter().any(|&f| spans_overlap(w_span, f))
+        })
+    });
     if others {
         STATS[1].fetch_add(1, Relaxed);
         return false;
     }
-    guard.fetching = copies;
+    guard.fetching = fetch_by_id;
     guard.fence = Some(fence.clone());
     guard.value = value;
     STATS[0].fetch_add(1, Relaxed);
@@ -159,8 +239,9 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
 
     /// Counts come and go with the submissions; a fetch of a copy a
-    /// submission in the air writes is refused, of one only landing
-    /// flights write is taken.
+    /// submission in the air writes in an overlapping byte range is refused,
+    /// while disjoint 64 KiB ranges in the same shadow buffer proceed on the
+    /// copy queue without blocking on the drawing queue.
     #[test]
     fn a_fetch_goes_to_the_copy_queue_only_when_nothing_in_the_air_writes_it() {
         let Some(host) = super::super::host() else {
@@ -170,23 +251,38 @@ mod tests {
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         // (Ids no copy has: the counts are the test's own.)
         let (a, b) = (u64::MAX - 7, u64::MAX - 8);
-        let landing = writing(&host.queue, vec![a]);
-        let later = writing(&host.queue, vec![a, a]);
-        assert!(!may_copy([a].into_iter(), [&landing].into_iter(), &fence, 1), "a later submission writes it");
+        let landing = writing(&host.queue, vec![(a, 0, 4096)]);
+        let later = writing(&host.queue, vec![(a, 0, 4096), (a, 4096, 8192)]);
+        assert!(
+            !may_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), &fence, 1),
+            "a later submission writes an overlapping range"
+        );
+        // Disjoint 64 KiB block in the same buffer must succeed on copy queue.
+        assert!(
+            may_copy([(a, 128 << 10, (128 << 10) + 4096)].into_iter(), [&landing].into_iter(), &fence, 2),
+            "disjoint range in same buffer may use copy queue"
+        );
+        // Whole-span write conflicts on copy queue until fence completes.
         drop(later);
-        assert!(may_copy([a, a].into_iter(), [&landing].into_iter(), &fence, 2), "only the landing flight writes it");
-        // While it is on its way a submission that writes it makes the
-        // drawing queue wait (the value is signalled first: other tests
+        fetched(2);
+        let disjoint = writing(&host.queue, vec![(a, 256 << 10, (256 << 10) + 4096)]);
+        assert!(
+            may_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), &fence, 3),
+            "only the landing flight writes [0..64 KiB)"
+        );
+        // While [0..64 KiB) is on its way, a submission that writes [0..64 KiB) makes
+        // the drawing queue wait (the value is signalled first: other tests
         // share the queue, it must not stand).
         // SAFETY: a live fence.
-        unsafe { fence.Signal(2) }.unwrap();
+        unsafe { fence.Signal(3) }.unwrap();
         let waits = STATS[2].load(Relaxed);
-        let during = writing(&host.queue, vec![a, b]);
-        assert_eq!(during.copies(), [b, a]);
+        let during = writing(&host.queue, vec![(a, 0, 4096), (b, 0, 4096)]);
+        assert_eq!(during.spans().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [b, a]);
         assert!(STATS[2].load(Relaxed) > waits, "the drawing queue waits for the fetch");
-        fetched(2);
+        fetched(3);
         assert!(GUARD.lock().unwrap().as_ref().unwrap().fence.is_none());
-        drop((landing, during));
+        drop((landing, disjoint, during));
         assert!(!GUARD.lock().unwrap().as_ref().unwrap().writers.contains_key(&a));
+        assert!(!GUARD.lock().unwrap().as_ref().unwrap().writers.contains_key(&b));
     }
 }

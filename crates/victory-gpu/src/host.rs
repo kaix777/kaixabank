@@ -5359,8 +5359,31 @@ impl Host {
         // submission goes to the drawing queue, which waits here for a fetch
         // reading one of these copies ([`fetchguard`]).
         let writes = (relay() && relay_copy()).then(|| {
-            let copies = declared.iter().map(|d| d.0.id()).chain(looked.iter().map(|l| l.0.id())).chain(dirty.iter().map(|d| d.0.id()));
-            fetchguard::writing(&self.queue, copies.collect())
+            let mut spans = Vec::new();
+            for (shadow, ranges) in &declared {
+                let id = shadow.id();
+                let base = shadow.span().0 as usize;
+                for &(from, to) in ranges {
+                    spans.push((id, from.saturating_sub(base) as u64, to.saturating_sub(base) as u64));
+                }
+            }
+            for &&(ref shadow, at, len) in &looked {
+                let id = shadow.id();
+                let base = shadow.span().0 as usize;
+                let lo = at.saturating_sub(base) as u64;
+                spans.push((id, lo, lo.saturating_add(len as u64)));
+            }
+            for (shadow, ranges) in &dirty {
+                let id = shadow.id();
+                if ranges.is_empty() {
+                    spans.push((id, 0, u64::MAX));
+                } else {
+                    for &(a, b) in ranges {
+                        spans.push((id, a as u64, b as u64));
+                    }
+                }
+            }
+            fetchguard::writing(&self.queue, spans)
         });
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
@@ -5816,7 +5839,7 @@ impl Host {
             && fetch.as_mut().is_some_and(|f| {
                 f.queue.is_some()
                     && fetchguard::may_copy(
-                        pieces.iter().map(|p| p.0.id()),
+                        pieces.iter().map(|p| (p.0.id(), p.1 as u64, p.2 as u64)),
                         plans.iter().filter_map(|p| p.0.writes.as_ref()),
                         &f.fence,
                         f.sent + 1,
