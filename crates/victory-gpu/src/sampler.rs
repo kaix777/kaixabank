@@ -107,10 +107,13 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+/// Maps a console address mode (`1..=8`) to host D3D12, mapping console
+/// mirror-once border variants (`7..=8`) to `MIRROR_ONCE` and falling back to
+/// `CLAMP` for other unsupported modes.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        7 | 8 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
@@ -172,6 +175,12 @@ mod tests {
         );
         w[16] = 1;
         assert_eq!(console(&w, true).Filter.0, 0x5);
+        // GDKX mirror-once border variants (7, 8) map to MIRROR_ONCE (5).
+        w[6..9].copy_from_slice(&[6, 7, 8]);
+        let mapped = console(&w, true);
+        assert_eq!(mapped.AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(mapped.AddressV, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(mapped.AddressW, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
     }
 
     /// Anisotropic samplers keep their mip filter: point mips where the
