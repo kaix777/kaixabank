@@ -56,3 +56,21 @@ Fork personal de `RAZDA4A-XEN` (`dev`) optimizado para:
    - **`Win11_7800XT_Quality_RT`:** cambia a `series-s` + `1920x1080` + `VICTORY_BVH_BUILDER=1` + `VICTORY_AMBIENT_RT=2.5` + FG x2 (~2900 draws/frame y ~1.7 GB menos de sombras/RT para cargar todo el escenario con fluidez), con presupuesto `VICTORY_TEXTURE_KEEP_PERCENT=82`, `VICTORY_TEXTURE_ROOM_PERCENT=92`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1280`, `VICTORY_CARD_BUFFERS_MB=2560`, `VICTORY_CARD_WINDOWS_MB=2048`, `VICTORY_WINDOWS_BAR_MB=2560`, `VICTORY_WINDOWS_BAR_PERCENT=86`, `VICTORY_LATE_WAIT_LISTS=256`, `VICTORY_FILL_TITLE=2`, `VICTORY_LANE_CORE=0` y workers 8C equilibrados.
    - `run_session.ps1`: limpia `VICTORY_LOG_FILE` antes de lanzar `warm --used --jobs 8` para conservar intacto `logs\last_run.log` del juego.
    - `Balanced` permanece intacto y `PORT_CBV` sigue desactivado por defecto en ambos perfiles.
+
+### Bloque 3 — Estabilización de `Win11_7800XT_FPS` (sesión larga cárcel -> barco)
+
+#### Diagnóstico real medido antes de cambios (`logs\last_run.log` — 60,718 líneas + `logs\bug_report_20261128_170913.txt`)
+- **Present pacing (221 ventanas de 5s; 208 activas `p50>20 ms`):** media activa **`56.43 ms` (`17.7 fps` nativos)**, `1% low` medio **`213.49 ms` (`9.2 fps`)**, `max = 2928.54 ms` (arranque) y **`2076.12 ms` (`16:03:02`)**, totales **`spikes50 = 4942`**, **`spikes100 = 755`**. En barco final (`16:09:01-03`): `23.9 fps` nativos / `41.90 display_fps` (FG x2), `41.9 ms/frame`.
+- **Streaming y `TEX_HEALTH` / `crate::texlate`:**
+  - `flip_ok=666256`, `flip_stale=24803`, `neutral=141629`, `null_no_room=8049`, `null_unmapped=1207`, `refused_no_room=1698051`, `views=12957187/16777216`.
+  - `36,783,355` rangos bajo vistas de texturas con **`98,304 dropped`** (`STALE[2]`, 3 desbordamientos exactos de `MOST=32768` en `remapped()`), dejando texturas en cola hasta **`23,189 frames`** (`501,760` tras esperar memoria: media `56,132 ms`, `1,406,060 passed over unmapped`).
+  - `textures uploaded ahead`: `360,000` (`8,127 MB`, media `1.2 ms`), `5,598 turned down`, `12,938 waited for by lists`.
+- **Shaders / Pipelines en zonas nuevas:** `180` esperas compute (`VICTORY_COMPUTE_LATE_WAIT_MS=400`), de ellas **`126` timeouts completos de `400 ms`** (`50.4 s` bloqueados con `made=false`) y `54` de hasta `357 ms`; `made=387`, `slow_this_run=40`; al final `dropped 101 without a host pipeline (0 being made)`.
+- **CPU / Descriptores / Envíos:** `port_descriptors` `4,454,290 view records missed` (`0.26–0.41 ms` en `fallback` de 16 páginas, escritores principales `0x7ffb5c31c26f` `1.36M`, `title+0x18849c` `1.07M`), `VICTORY_THIN` `168–185 ms` normal y picos hasta **`6342.0 ms`** (`16:03:02`), `descriptor` `making` `5.35–5.85 ms` normal y pico de **`1013.04 ms`** en `16:03:02` (bloqueando `port_journal` `1006.64 ms`).
+- **VRAM / RAM:** `vram_mb = 1613..14024` frente a `vram_budget_mb = 14271..15408`, `shared_mb max = 6488 / 15162`, `pool_tex_mb max = 6720`, `shadow_live_mb = 2820..3900`. El par `KEEP=91 / ROOM=95` dejó solo un 4% de margen y mantuvo `vram_mb` rozando el cierre de `room()` (`~13.85 GB`), disparando los `1.69M refused_no_room` y `8,049 null_no_room`.
+
+#### Bloque 3.1 — Bajones al entrar en zonas nuevas (Completado)
+1. **`crates/victory-gpu/src/descriptor/host.rs` (`push_remapped_range`, `remapped`):** compacta los rangos mediante `join()` al alcanzar `16,384` entradas y eleva el tope duro a `262,144` en vez de vaciar `32,768` rangos de golpe (`98,304 dropped`), evitando que texturas recién mapeadas queden colgadas decenas de segundos en `waiting for their memory`. Test: `remapped_range_compaction_coalesces_without_dropping`.
+2. **Streaming y compilación en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
+   - `VICTORY_COMPUTE_LATE_WAIT_MS=24` (antes `400`, mantiene `VICTORY_COMPUTE_WAIT_MS=5000` en inicio y shader de caras `61e54e90adccaf6a`), `VICTORY_PIPELINE_WAIT_MS=16`, `VICTORY_PIPELINE_WORKERS=8`, `VICTORY_PIPELINE_LOWEST=0`.
+   - `VICTORY_TEXTURE_KEEP_PERCENT=82`, `VICTORY_TEXTURE_ROOM_PERCENT=96`, `VICTORY_TEXTURE_AWAY_MS=2000`, `VICTORY_TEXTURE_LOOK_MS=150`.

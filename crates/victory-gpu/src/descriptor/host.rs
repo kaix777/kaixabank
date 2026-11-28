@@ -1039,6 +1039,33 @@ fn stale_rule() -> Rule {
     })
 }
 
+/// Coalesces `ranges` at `COMPACT_AT` before ever discarding notifications
+/// so burst zone-load VirtualAlloc/DirectStorage traffic never drops
+/// newly mapped texture pages (`STALE[2]`).
+fn push_remapped_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
+    const COMPACT_AT: usize = 1 << 14;
+    const MOST: usize = 1 << 18;
+    // Pages are mapped one after the other.
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+        return 0;
+    }
+    let mut dropped = 0;
+    if ranges.len() >= COMPACT_AT {
+        join(ranges);
+        if ranges.len() >= MOST {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            dropped = ranges.len() as u64;
+            ranges.clear();
+        }
+    }
+    ranges.push((start, end));
+    dropped
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
 /// about to write it through the kernel (`crate::watch`): the placed
 /// textures there may have arrived, gone, or changed with no descriptor
@@ -1047,28 +1074,16 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    let dropped = push_remapped_range(&mut ranges, start, end);
+    if dropped > 0 {
+        STALE[2].fetch_add(dropped, Relaxed);
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -6781,6 +6796,20 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    #[test]
+    fn remapped_range_compaction_coalesces_without_dropping() {
+        let mut ranges = Vec::new();
+        let base = 0x1000_0000u64;
+        // Out-of-order adjacent pages so fast-path tail merge does not catch them
+        // until compaction runs via `join`.
+        for i in (0..17_000u64).rev() {
+            let dropped = push_remapped_range(&mut ranges, base + i * 0x1000, base + (i + 1) * 0x1000);
+            assert_eq!(dropped, 0);
+        }
+        join(&mut ranges);
+        assert_eq!(ranges, vec![(base, base + 17_000 * 0x1000)]);
     }
 
     /// A write of no placed texture view forgets the slot in the spans
