@@ -2195,7 +2195,6 @@ pub(crate) fn let_go_idle() {
     };
     // Bounded pressured sweep (from commit 6430d57): eliminates 850+ ms
     // full-table eviction spikes over 100k+ resident bound-slot textures.
-    const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
     const PRESSURE_SWEEP_WINDOW: usize = 16_384;
     const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
@@ -2208,9 +2207,10 @@ pub(crate) fn let_go_idle() {
     if most != u64::MAX {
         let last_empty = LAST_EMPTY_PRESSURE_MS.load(Relaxed);
         let last_idle = LAST_EMPTY_IDLE_MS.load(Relaxed);
+        let cooldown = empty_pressure_cooldown_ms(idle_ms);
         if last_empty != 0
             && idle_ms >= last_idle
-            && now_sweep < last_empty.saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS)
+            && now_sweep < last_empty.saturating_add(cooldown)
         {
             return;
         }
@@ -2338,6 +2338,14 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Cooldown after a bounded pressure sweep slice finds under 4 MiB idle:
+/// shorter (`400 ms`) under acute pressure (`idle_ms <= 3000 ms`) so full
+/// walks drain zone-transition textures without sleeping 2 seconds per slice.
+#[cfg(any(windows, test))]
+fn empty_pressure_cooldown_ms(idle_ms: u64) -> u64 {
+    if idle_ms <= 3_000 { 400 } else { 2_000 }
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -4897,5 +4905,12 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+
+    #[test]
+    fn pressure_sweep_cooldown_tightens_under_acute_pressure() {
+        assert_eq!(empty_pressure_cooldown_ms(250), 400);
+        assert_eq!(empty_pressure_cooldown_ms(3_000), 400);
+        assert_eq!(empty_pressure_cooldown_ms(5_000), 2_000);
     }
 }
