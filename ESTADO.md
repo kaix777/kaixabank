@@ -160,3 +160,9 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
 2. **`crates/victory-gpu/src/texback.rs` & `crates/victory-gpu/src/host.rs` (`Ticket::landing`, `land`, `relay_worker`, `relay_land`):**
    - Reemplaza el bloqueo global `TICKETS` durante `read_into`/`Map`/`tile`/`copy_mapped` por un mutex por ticket (`Ticket::landing`), reutiliza un buffer `SCRATCH` thread-local eliminando asignaciones repetidas de 256 KB, deduplica rangos repetidos por lote manteniendo el último y paraleliza `texback::land` disjunto en workers (`land::each`), elevando además `victory-relay` a `THREAD_PRIORITY_ABOVE_NORMAL`.
 - Verificación: `cargo test --offline --locked -p victory-gpu --lib -- watch:: texback:: host::relay_tests::` (52 passed, 0 failed) y `cargo xtask policy` (294 files ok).
+
+#### Bloque 6.2 — Prevención de cierre de `room()` VRAM (`residency`, `resource`) (Completado)
+1. **`crates/victory-gpu/src/residency.rs` (`vram_keep_for`):**
+   - Añade un umbral urgente (`URGENT_MS = 1_200 ms`) cuando el uso efectivo alcanza `>= 93%` (`(k + 10).max(93).min(96)`) para desalojar texturas obsoletas antes de que `resource::room()` cierre a `96%` (`refused_no_room=1,880,057`, `null_no_room=18,911`). Test actualizado en `env_auto_parsing_and_commit_guard`.
+2. **`crates/victory-gpu/src/resource.rs` (`let_go_idle`):**
+   - Cuando `idle_ms < 3_000` (presión urgente), duplica la ventana de barrido (`PRESSURE_SWEEP_WINDOW * 2 = 32,768`, `max_lock_checks = 4,096`) para drenar tablas de >100k texturas en ciudad sin esperar múltiples ciclos.
