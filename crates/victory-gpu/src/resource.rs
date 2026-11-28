@@ -2255,14 +2255,25 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
     let full_len = all.len();
-    // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
-    // collecting idle candidates and sorting longest-idle first.
+    // With a limit, scan a bounded rolling window (`sweep_window`),
+    // collecting idle candidates and sorting longest-idle first. Widen the
+    // slice when `idle_ms < 3000` (urgent pressure near `room()` closure).
+    let sweep_window = if most != u64::MAX && idle_ms < 3_000 {
+        PRESSURE_SWEEP_WINDOW * 2
+    } else {
+        PRESSURE_SWEEP_WINDOW
+    };
+    let max_lock_checks = if most != u64::MAX && idle_ms < 3_000 {
+        PRESSURE_MAX_LOCK_CHECKS * 2
+    } else {
+        PRESSURE_MAX_LOCK_CHECKS
+    };
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     let mut pressure_scanned = 0usize;
     if most != u64::MAX {
         let pfrom = PRESSURE_FROM.load(Relaxed);
         let mut last_at = 0usize;
-        for &at in all.range(pfrom..).take(PRESSURE_SWEEP_WINDOW) {
+        for &at in all.range(pfrom..).take(sweep_window) {
             pressure_scanned += 1;
             last_at = at;
             // SAFETY: as below.
@@ -2272,7 +2283,7 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
-        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+        PRESSURE_FROM.store(if pressure_scanned == sweep_window { last_at + 1 } else { 0 }, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -2294,7 +2305,7 @@ pub(crate) fn let_go_idle() {
     let mut lock_checks = 0usize;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+        if bytes >= most || (most != u64::MAX && lock_checks >= max_lock_checks) {
             break;
         }
         looked += 1;
