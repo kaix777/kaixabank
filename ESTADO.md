@@ -98,3 +98,23 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
    - `d3d12_xs.h` (`D3D12_TEXTURE_ADDRESS_MODE`): mapea los modos consola `7` (`MIRROR_ONCE_BORDER`) y `8` (`MIRROR_ONCE_HALF_BORDER`) a `D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE` en lugar de `CLAMP`.
    - `GetProcAddress` en `kernel.rs` envuelve símbolos dinámicos de DLLs host (`memcpy`/`memmove`) con `titlewrite::import` + `port_descriptors::import` igual que el resolver de IAT estático (`crates/victory-hle/src/host.rs`), evitando bypasses dinámicos al heap de descriptores.
 5. **Verificado correcto según GDKX (sin cambios necesarios):** `D3D12Device::m_OutOfLineFlags`, trazado general de `D3D12XBOX_SHADER_RESOURCE_VIEW_DESC`/`UAV_DESC` en `[0..12]`, `D3D12XBOX_SAMPLER_DESC` (27 DWORDs) y mapeos `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE` AS/MS (`23`/`24`).
+
+### Bloque 5 — Diagnóstico barco -> ciudad -> casa y optimización por bloques de `Win11_7800XT_FPS`
+
+#### Diagnóstico base (`logs\bug_report_20261128_183159.txt` + `logs\last_run.log`, 94,698 líneas)
+- **Views / GDKX verificado OK:** `views = 9,023 / 16,777,216` (vs `12,957,187` anterior), 0 avisos `inline placed view shape table full`, 0 avisos `unknown_pipeline`/`slot=0xb8`, `0` errores.
+- **Pacing (363 ventanas activas):** media global **`50.67 ms` (`19.7 fps`)**, `spikes50 = 14,367`, `spikes100 = 538`. En los últimos 56 tramos en **ciudad**: **`avg = 58.45 ms` (`17.1 fps` nativos, `14.4–21.3 fps`, GPU solo `3.9–12.2 ms`)**, `1% low` medio **`140.1 ms` (`7.1 fps`)**, `max = 343.93 ms`.
+- **Cuellos confirmados en ciudad:**
+  1. `relay` tarda `26.3 ms/frame` en fetches de `0.5 MB` (`2.8` de `5.8` desviados a la cola 3D por colisión por buffer completo en `fetchguard`), frenando `title memory read` (`5.5 ms`); `VICTORY_LATE_WAIT_LISTS=256` choca con `223.8 lists/frame` (`1.4–4.9 ms` en `lists in the air`); `VICTORY_JOIN_LISTS=48` parte el frame en `21.2` envíos (`async_submit = 37.7 ms`); `VICTORY_GUARD_HOT=0` genera `448.6` fallos/frame (`3.27 ms` espera + `11,924` spins); 38 threads de workers saturan 16 hilos lógicos.
+  2. `VICTORY_WINDOWS_BAR_MB=4096` / `PERCENT=90` retiene `shadow_live_mb = 2811` en VRAM local llevándola al **96.0–96.2%** (`13,683 / 14,233 MB` con `~10 GB` libres en `shared_mb`), disparando `over_cap` (`512 px` desde `95%`) y cerrando `room()` (`96%`: `refused_no_room=14,378`, `37,076 waiting`, `245,744 neutral`, `59,206 flip_stale`, `385,673` subidas sin primera página / `5.14M passed over unmapped`).
+  3. Artefactos / drops: `1,550` draws/frame descartados sin pipeline host en ciudad; `PLANES[2]` (`38,166` usos antes del paso de plano de profundidad); auditoría de FidelityFX 4.1.2 (`render=[1280,720]`, `flags=0x29`) + FG 3.1.6 (`HUDLess`, `VICTORY_FRAMEGEN_AHEAD=1`).
+  4. Tirones residuales: barridos `HEAP_ROUND=16` (`heap_buffers` hasta `31.4 ms`), `descriptor::making` (`4.91 ms`), `2` recolecciones de emergencia VRAM/commit y `port_descriptors` (`7.59M` missed).
+
+#### Bloque 5.1 — Subida de FPS nativos en ciudad (Completado)
+1. **`crates/victory-gpu/src/host/fetchguard.rs` & `crates/victory-gpu/src/host.rs` (`writing`, `may_copy`, `card_before`, `relay_card_back`):**
+   - Pasa de bloqueo por `Shadow::id()` completo a seguimiento por rangos de **64 KiB** (`(shadow_id, from_off, to_off)`), evitando que escrituras en zonas disjuntas del mismo buffer (como el heap de 174 MB) desvíen las descargas del relay desde la cola de copia dedicada hacia la cola 3D. Test: `host::fetchguard::tests::a_fetch_goes_to_the_copy_queue_only_when_nothing_in_the_air_writes_it`.
+2. **`Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`) — solo perfil FPS:**
+   - `VICTORY_LATE_WAIT_LISTS=512` (antes `256`, margen >2 frames sobre los `224 lists/frame` de ciudad con 32 GB DDR5).
+   - `VICTORY_JOIN_LISTS=128` junto a `VICTORY_JOIN_PARTS=20` (antes tope implícito `48`) para coalescer envíos pequeños en menos vuelos por frame.
+   - `VICTORY_GUARD_HOT=150` para evitar repetidos cambios de protección/fallos (`448.6` fallos y `11,924` spins/frame).
+   - Rebalanceo 8C/16T: `THIN=6`, `LAND=4`, `WIDE=4`, `VIEW=4`, `UNDER=3`, `PIPELINE_WORKERS=6` eliminando sobre-suscripción de hilos.
