@@ -2987,11 +2987,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
     if !came.is_empty() {
-        // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
+        // `Guards::absent` is an atomic bitset (`Blocks`): when all newly
+        // committed blocks are view memory, clear their absent bits under the
+        // shared lock so page faults (`open_faulted`) do not stall waiting.
+        if came.iter().any(|&(_, view)| !view) {
+            let mut g = guards_timed();
+            for &(block, view) in came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                }
+            }
+        } else {
+            let g = guards_timed_shared();
+            for &(block, _) in came {
+                g.absent.remove(block);
             }
         }
     }
