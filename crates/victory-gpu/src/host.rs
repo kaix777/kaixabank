@@ -4007,15 +4007,53 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Run(_)))) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    let mut cpu_read: Vec<(usize, usize)> = Vec::new();
+    let mut any_next_copy = false;
+    for list in next {
+        if list.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))) {
+            any_next_copy = true;
+            break;
+        }
+    }
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        if any_next_copy {
+            for step in &deferred.copies {
+                match step {
+                    Step::Refresh(_, at, len) | Step::Copy(_, at, len) | Step::Fill(_, at, len, _) => {
+                        if *len > 0 {
+                            cpu_read.push((*at, at.saturating_add(*len)));
+                        }
+                    }
+                    Step::Placed(p) if p.len > 0 => cpu_read.push((p.src, p.src.saturating_add(p.len))),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if any_next_copy && !cpu_read.is_empty() {
+        let mut merged_read = Vec::new();
+        join_ranges(&mut merged_read, cpu_read);
+        for list in next {
+            for step in &list.deferred().copies {
+                if let &Step::Copy(dst, _, len) = step
+                    && len > 0
+                {
+                    let end = dst.saturating_add(len);
+                    let pos = merged_read.partition_point(|r| r.1 <= dst);
+                    if merged_read.get(pos).is_some_and(|r| r.0 < end) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4191,7 +4229,7 @@ fn late_helper() {
         let target = {
             let mut line = line();
             loop {
-                if line.poke {
+                if line.poke || (relay() && !line.landed.is_empty()) {
                     line.poke = false;
                     break None;
                 }
@@ -6529,8 +6567,21 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if late() && relay() {
+            let mut l = line();
+            if l.landed.len() >= 16 {
+                drop(l);
+                let _landing = crate::timeline::span("landed lists reset and given back");
+                land();
+            } else if !l.landed.is_empty() {
+                l.poke = true;
+                drop(l);
+                LINE_MOVED.notify_one();
+            }
+        } else {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
