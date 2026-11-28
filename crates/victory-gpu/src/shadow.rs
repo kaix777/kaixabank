@@ -1807,9 +1807,21 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+fn wide_thread_count(asked: Option<usize>, processors: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 16),
+        None => {
+            let max_threads = if processors >= 16 { 8 } else { 6 };
+            (processors * 3 / 4).clamp(2, max_threads)
+        }
+    }
+}
+
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| (n.get() * 3) / 4).clamp(2, 6)
+    let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
+    let procs = std::thread::available_parallelism().map_or(8, |n| n.get());
+    wide_thread_count(asked, procs)
 }
 
 fn workers() -> &'static Workers {
@@ -6565,6 +6577,14 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn wide_threads_scale_for_8c16t_and_respect_overrides() {
+        assert_eq!(super::wide_thread_count(None, 8), 6);
+        assert_eq!(super::wide_thread_count(None, 16), 8);
+        assert_eq!(super::wide_thread_count(Some(10), 16), 10);
+        assert_eq!(super::wide_thread_count(Some(0), 16), 1);
     }
 }
 

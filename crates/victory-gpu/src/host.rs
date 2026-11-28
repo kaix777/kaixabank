@@ -3466,10 +3466,15 @@ mod relay_tests {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
+fn resolve_late_most(asked: Option<usize>, tight_ram: bool) -> usize {
+    asked.unwrap_or(if tight_ram { 256 } else { 384 }).max(1)
+}
+
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        let asked = std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok());
+        resolve_late_most(asked, crate::residency::tight_host_ram())
     })
 }
 
@@ -13301,6 +13306,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
                 }
             });
         });
+    }
+
+    #[test]
+    fn late_most_scales_up_above_160_when_ram_is_not_tight() {
+        assert_eq!(super::resolve_late_most(None, true), 256);
+        assert_eq!(super::resolve_late_most(None, false), 384);
+        assert_eq!(super::resolve_late_most(Some(512), true), 512);
+        assert_eq!(super::resolve_late_most(Some(160), false), 160);
+        assert_eq!(super::resolve_late_most(Some(0), false), 1);
     }
 }
 

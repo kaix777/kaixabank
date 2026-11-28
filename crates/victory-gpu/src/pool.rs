@@ -481,10 +481,40 @@ impl Drop for StagingPiece {
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
-/// `VICTORY_STAGING_BAR=1`: staging blocks in resizable-BAR card memory (off by default).
-fn staging_bar() -> bool {
+/// `VICTORY_STAGING_BAR`: `1` enables staging blocks in resizable-BAR card
+/// memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), `0` disables, unset/`auto` enables
+/// automatically on Win11 WDDM 3.0+ with ReBAR when host RAM > 20 GiB.
+fn resolve_staging_bar(
+    setting: Option<&str>,
+    gpu_upload: bool,
+    tight_ram: bool,
+    windows_bar_mb: u64,
+) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => false,
+        Some("1") => gpu_upload,
+        _ => gpu_upload && !tight_ram && windows_bar_mb > 0,
+    }
+}
+
+fn staging_bar(host: &crate::host::Host) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let setting = std::env::var("VICTORY_STAGING_BAR").ok();
+        let enabled = resolve_staging_bar(
+            setting.as_deref(),
+            host.mapped_card_memory(),
+            crate::residency::tight_host_ram(),
+            crate::residency::vram_policy().windows_bar_mb,
+        );
+        tracing::info!(
+            enabled,
+            setting = setting.as_deref().unwrap_or("auto"),
+            gpu_upload = host.mapped_card_memory(),
+            "texture staging in resizable-BAR VRAM (VICTORY_STAGING_BAR)"
+        );
+        enabled
+    })
 }
 
 /// Cap for `STAGING` blocks allocated in `NON_LOCAL` (shared PC GPU memory) when
@@ -529,11 +559,10 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
             return None;
         }
         let vmem = host.video_memory();
-        // `VICTORY_STAGING_BAR=1`: the block in the card's memory the CPU maps
-        // (resizable BAR) while the card is under 85 % of its budget, so that
-        // staging takes none of the PC's memory; else the PC's, as before.
-        let on_card = staging_bar()
-            && host.mapped_card_memory()
+        // `VICTORY_STAGING_BAR`: the block in the card's memory the CPU maps
+        // (resizable BAR) while the card is under `pool_reclaim_percent` of its
+        // budget, so that staging takes none of the PC's memory; else the PC's.
+        let on_card = staging_bar(host)
             && vmem.is_none_or(|[budget, used, ..]| {
                 used + BLOCK <= budget / 100 * crate::residency::vram_policy().pool_reclaim_percent
             });
@@ -1147,5 +1176,17 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn staging_bar_respects_overrides_and_auto_win11_rebar() {
+        assert!(!resolve_staging_bar(Some("0"), true, false, 4096));
+        assert!(resolve_staging_bar(Some("1"), true, true, 0));
+        assert!(!resolve_staging_bar(Some("1"), false, false, 4096));
+        assert!(resolve_staging_bar(None, true, false, 4096));
+        assert!(resolve_staging_bar(Some("auto"), true, false, 3072));
+        assert!(!resolve_staging_bar(None, false, false, 4096));
+        assert!(!resolve_staging_bar(None, true, true, 4096));
+        assert!(!resolve_staging_bar(None, true, false, 0));
     }
 }

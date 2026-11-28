@@ -47,12 +47,21 @@ pub(crate) fn on() -> bool {
     })
 }
 
+fn land_thread_count(asked: Option<usize>, processors: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 16),
+        None if processors >= 16 => (processors / 3).clamp(2, 6),
+        None => (processors / 4).clamp(1, 4),
+    }
+}
+
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let procs = std::thread::available_parallelism().map_or(8, |n| n.get());
+        land_thread_count(asked, procs)
     })
 }
 
@@ -397,7 +406,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             let default = if records {
                 std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(2, 6))
             } else {
-                std::thread::available_parallelism().map_or(3, |n| (n.get() / 4).clamp(2, 3))
+                std::thread::available_parallelism().map_or(3, |n| (n.get() / 4).clamp(2, 4))
             };
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             Pool::with_priority(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16), records)
@@ -802,6 +811,21 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
             f(at, n);
             at += n;
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::land_thread_count;
+
+    #[test]
+    fn land_threads_scale_for_8c_and_respect_overrides() {
+        assert_eq!(land_thread_count(None, 12), 3);
+        assert_eq!(land_thread_count(None, 16), 5);
+        assert_eq!(land_thread_count(None, 24), 6);
+        assert_eq!(land_thread_count(Some(6), 16), 6);
+        assert_eq!(land_thread_count(Some(0), 16), 1);
+        assert_eq!(land_thread_count(Some(32), 16), 16);
     }
 }
 
