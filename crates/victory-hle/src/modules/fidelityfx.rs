@@ -677,6 +677,32 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     })
 }
 
+/// Optional RCAS sharpening override (`VICTORY_FSR_SHARPNESS=<0.0..=1.0>`).
+/// Returns `Some(clamped)` when set to a finite non-negative value.
+fn parse_sharpness(raw: Option<&str>) -> Option<f32> {
+    let v = raw?.trim().parse::<f32>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v.min(1.0))
+}
+
+fn sharpness_override() -> Option<f32> {
+    static SHARP: OnceLock<Option<f32>> = OnceLock::new();
+    *SHARP.get_or_init(|| {
+        parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref())
+    })
+}
+
+fn apply_sharpness(settings: &mut [u32; 10], override_val: Option<f32>) {
+    if let Some(s) = override_val {
+        if s > 0.0 {
+            settings[0] = 1;
+            settings[1] = s.to_bits();
+        } else {
+            settings[0] = 0;
+            settings[1] = 0.0f32.to_bits();
+        }
+    }
+}
+
 fn record_dispatch(
     list: &victory_gpu::external::Recording<'_>,
     host: &Host,
@@ -685,6 +711,7 @@ fn record_dispatch(
     dispatch: &mut DispatchUpscale,
     output_size: [u32; 2],
 ) -> u32 {
+    apply_sharpness(&mut dispatch.settings, sharpness_override());
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Depth and motion as the title names them, for frame generation.
     #[cfg(windows)]
@@ -776,6 +803,8 @@ fn record_dispatch(
                     mv_scale = ?title.motion_scale,
                     frame_ms = f(2),
                     pre_exp = f(3),
+                    sharpen = (dispatch.settings[0] & 0xff) != 0,
+                    sharpness = f32::from_bits(dispatch.settings[1]),
                     reset = title.settings[4] & 0xff != 0,
                     cam = ?[f(5), f(6), f(7), f(8)],
                     disp_flags = format_args!("{:#x}", title.settings[9]),
@@ -968,5 +997,22 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn sharpness_override_configures_enable_and_clamped_value() {
+        assert_eq!(parse_sharpness(None), None);
+        assert_eq!(parse_sharpness(Some("-0.1")), None);
+        assert_eq!(parse_sharpness(Some("0.35")), Some(0.35));
+        assert_eq!(parse_sharpness(Some("1.8")), Some(1.0));
+
+        let mut settings = [0u32; 10];
+        apply_sharpness(&mut settings, Some(0.35));
+        assert_eq!(settings[0], 1);
+        assert!((f32::from_bits(settings[1]) - 0.35).abs() < 1e-6);
+
+        apply_sharpness(&mut settings, Some(0.0));
+        assert_eq!(settings[0], 0);
+        assert_eq!(f32::from_bits(settings[1]), 0.0);
     }
 }
