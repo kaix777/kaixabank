@@ -21,6 +21,39 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+fn install_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        const CTRL_C_EVENT: u32 = 0;
+        const CTRL_BREAK_EVENT: u32 = 1;
+        const CTRL_CLOSE_EVENT: u32 = 2;
+
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+
+        unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+            match ctrl_type {
+                CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
+                    if !STOPPING.swap(true, Ordering::SeqCst) {
+                        eprintln!("[RAZDA4A XEN] Warm cancelled — stopping workers cleanly...");
+                    }
+                    1
+                }
+                _ => 0,
+            }
+        }
+
+        // SAFETY: registers our static console control callback with kernel32.
+        unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+    });
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -54,6 +87,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    install_ctrl_handler();
+    STOPPING.store(false, Ordering::SeqCst);
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
@@ -92,9 +127,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    run_batches(
+    run_batches_with(
         &all,
         jobs,
+        &STOPPING,
         start_worker,
         |n, ms, there| {
             if ms >= SLOW_MS {
@@ -132,9 +168,22 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_batches(
     all: &[usize],
     jobs: usize,
+    start: impl Fn(&[usize]) -> Result<Child> + Sync,
+    each: impl Fn(usize, f64, bool) + Sync,
+    bad: impl Fn(usize, String) + Sync,
+) -> Result<()> {
+    let stop = AtomicBool::new(false);
+    run_batches_with(all, jobs, &stop, start, each, bad)
+}
+
+fn run_batches_with(
+    all: &[usize],
+    jobs: usize,
+    stop: &AtomicBool,
     start: impl Fn(&[usize]) -> Result<Child> + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
@@ -146,15 +195,17 @@ fn run_batches(
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while !stop.load(Ordering::Relaxed)
+                    && let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        if failure.get().is_some() {
+                        if stop.load(Ordering::Relaxed) || failure.get().is_some() {
                             return;
                         }
                         let outcome = start(rest)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
+                            .and_then(|process| child_with(process, stop, &each));
                         match outcome {
                             Ok(Some((made, why))) => {
                                 let remaining = &rest[made.min(rest.len())..];
@@ -198,7 +249,11 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child_with(
+    mut process: Child,
+    stop: &AtomicBool,
+    mut each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(usize, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -211,7 +266,11 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::Relaxed) {
+                    let _ = lock(&process).kill();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -233,6 +292,9 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         over.store(true, Ordering::Relaxed);
     });
     let status = lock(&process).wait();
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
         return Ok(None);
@@ -364,6 +426,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("worker unavailable"));
+    }
+
+    #[test]
+    fn ctrl_c_stop_does_not_mark_interrupted_pipeline_as_bad() {
+        let stop = AtomicBool::new(true);
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches_with(
+            &[10, 11],
+            1,
+            &stop,
+            |_| fake_child("exit /b 1", Stdio::piped()),
+            |n, _, _| lock(&done).push(n),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert!(lock(&done).is_empty());
+        assert!(lock(&bad).is_empty());
+
+        let proc = fake_child("exit /b 1", Stdio::piped()).unwrap();
+        let outcome = child_with(proc, &stop, |_, _, _| {}).unwrap();
+        assert!(outcome.is_none());
     }
 
     #[test]

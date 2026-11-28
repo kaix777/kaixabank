@@ -407,11 +407,90 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    use std::io::Write;
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Requests a clean title suspend, pipeline-cache flush, and process exit.
+pub fn request_shutdown(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
+fn stop_event_name(pid: u32) -> String {
+    format!("Local\\RAZDA4A_XEN_STOP_{pid}")
+}
+
+/// Installs Windows console Ctrl+C / Ctrl+Break / close handling and a per-PID
+/// named stop event (`Local\RAZDA4A_XEN_STOP_<pid>`) so terminal signals or the
+/// launcher close the title cleanly instead of terminating mid-save.
+pub fn install_console_shutdown() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        const CTRL_C_EVENT: u32 = 0;
+        const CTRL_BREAK_EVENT: u32 = 1;
+        const CTRL_CLOSE_EVENT: u32 = 2;
+
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+
+        unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> i32 {
+            match ctrl_type {
+                CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                    eprintln!("[RAZDA4A XEN] Ctrl+C received — shutting down cleanly...");
+                    request_shutdown("console Ctrl+C");
+                    1
+                }
+                CTRL_CLOSE_EVENT => {
+                    eprintln!("[RAZDA4A XEN] Console closing — saving caches and shutting down...");
+                    request_shutdown("console closed");
+                    // Windows terminates after the handler returns on CTRL_CLOSE_EVENT;
+                    // give `end_title` time to flush caches and call TerminateProcess.
+                    std::thread::sleep(Duration::from_millis(2000));
+                    1
+                }
+                _ => 0,
+            }
+        }
+
+        // SAFETY: registers our static console control callback with kernel32.
+        if unsafe { SetConsoleCtrlHandler(Some(on_console_ctrl), 1) } == 0 {
+            tracing::warn!("SetConsoleCtrlHandler failed");
+        }
+
+        let name = stop_event_name(std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = std::thread::Builder::new()
+            .name("victory-stop-watch".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Threading::{
+                    CreateEventW, INFINITE, WaitForSingleObject,
+                };
+                // SAFETY: valid NUL-terminated UTF-16 name; manual-reset, initially unsignaled.
+                let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+                if event.is_null() {
+                    tracing::warn!(%name, "failed to create stop event");
+                    return;
+                }
+                // SAFETY: valid event handle owned by this watcher thread.
+                unsafe {
+                    WaitForSingleObject(event, INFINITE);
+                    CloseHandle(event);
+                }
+                eprintln!("[RAZDA4A XEN] Stop signal received — shutting down cleanly...");
+                request_shutdown("console Ctrl+C");
+            });
+    });
 }
 
 pub(crate) fn module() -> HleModule {
@@ -648,5 +727,10 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn stop_event_name_includes_pid() {
+        assert_eq!(stop_event_name(4242), "Local\\RAZDA4A_XEN_STOP_4242");
     }
 }
