@@ -460,8 +460,9 @@ fn hudless_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v != "0"))
 }
 
-/// Number of dedicated HUD-less ring slots (covers triple-buffered in-flight presents).
-const HUDLESS_SLOTS: usize = 3;
+/// Number of dedicated HUD-less ring slots (covers up to 8 async presents
+/// without wrap-around overwrite while FidelityFX prepare/generate is active).
+const HUDLESS_SLOTS: usize = 8;
 
 /// Frame generation for one presenter: the proxy swap chain's context and
 /// the generator for the current sizes.

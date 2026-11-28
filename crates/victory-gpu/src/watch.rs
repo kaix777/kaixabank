@@ -3760,6 +3760,22 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
+    if port_guard() {
+        let g = guards_timed_shared();
+        let mut blocks: Vec<usize> = ranges
+            .iter()
+            .flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)))
+            .collect();
+        if !blocks.is_empty() {
+            blocks.sort_unstable();
+            blocks.dedup();
+            let _claims = Claims::wait_for(&blocks);
+            #[cfg(feature = "diagnostics")]
+            ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            unguard(&g, &blocks);
+        }
+        return;
+    }
     let g = guards();
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
@@ -4078,6 +4094,26 @@ pub fn title_memory_freed(at: usize, len: usize) {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+    }
+    if port_guard() {
+        let g = guards_timed_shared();
+        let first = at / BLOCK;
+        let noted = [
+            g.protected.range(first..).next(),
+            g.absent.range(first..).next(),
+            g.foreign.range(first..).next().copied(),
+        ];
+        let Some(noted) = noted.into_iter().flatten().min() else {
+            return;
+        };
+        let end = if len != 0 {
+            at.saturating_add(len).div_ceil(BLOCK)
+        } else {
+            allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
+        };
+        if noted >= end {
+            return;
+        }
     }
     let mut g = guards();
     let first = at / BLOCK;
