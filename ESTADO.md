@@ -135,3 +135,11 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
    - Promueve automáticamente a `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW` las vistas `DXGI_FORMAT_R32_TYPELESS` (`format=39`, `stride=0`) alineadas a 16 bytes (`first.is_multiple_of(4)`) en vez de dejarlas `NULL` (`unordered buffer view the host would refuse left null format=39 first=24058624`, contribuyendo a `423,895 buffer views left null`). Test: `descriptor::host::tests::a_structured_view_made_raw_passes_the_host_check`.
 3. **Fallback más reactivo de `port_descriptors` en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
    - `VICTORY_PORT_DESCRIPTORS_EVERY=2` y `VICTORY_PORT_DESCRIPTORS_CHECK=48` (antes `8`/`16`) para capturar ~3–4x antes en `victory-heap-sync` los `~250` descriptores/frame escritos por sitios no parcheados del runtime/título.
+
+#### Bloque 5.4 — Suavizado de tirones residuales (`1% low` / `spikes50` / `spikes100`) (Completado)
+1. **`crates/victory-gpu/src/residency.rs` (`next_pressure_for_host`):**
+   - Ajusta los umbrales en sistemas de >20 GiB de RAM (`32 GB DDR5`): antes entraba en presión de memoria con `physical <= 3 GiB` incluso con `15.3 GB` de commit libres (`physical_free_mib=2861, available_commit_mib=15348` en `logs\last_run.log`) por caché standby de Windows 11, disparando limpiezas y frenazos de texturas. Ahora exige `<= 512 MiB` física, `<= 3 GiB` commit o `<= 1536 MiB && < 5 GiB` commit (con histéresis `1 GiB / 4 GiB / 2+6 GiB`). Test: `residency::tests::either_constraint_enters_pressure_and_both_must_recover`.
+2. **Acotado de ráfagas de `heap_textures` y guardado de librería PSO (`Win11_7800XT_FPS` en `RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
+   - `VICTORY_TEXTURE_STAGE_MS=20` (antes `250 ms` implícitos / `750 ms` en `catchup`) para acotar el tiempo síncrono que `heap_textures` bloquea `victory-thin` (`heap_buffers` llegaba a `28.7–31.4 ms`), repartiendo las ráfagas entre frames consecutivos junto a `VICTORY_UPLOAD_AHEAD=1`.
+   - `VICTORY_LIBRARY_SAVE_S=180` (antes `60 s`; el guardado limpio al cerrar ya persiste `known-pipelines.bin`) para reducir picos periódicos de escritura de ~55 MB en disco durante el gameplay.
+   - Nota: `Balanced`, `Win11_7800XT_Quality_RT`, salida `1920x1080` y `PORT_CBV=0` permanecen intactos.

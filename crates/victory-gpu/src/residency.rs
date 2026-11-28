@@ -165,9 +165,9 @@ fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total_phys: u64
             physical <= 128 * MIB || commit <= 1792 * MIB || (physical <= 256 * MIB && commit < 3072 * MIB)
         }
     } else if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 1024 * MIB || commit < 4 * GIB || (physical < 2 * GIB && commit < 6 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 512 * MIB || commit <= 3 * GIB || (physical <= 1536 * MIB && commit < 5 * GIB)
     }
 }
 
@@ -628,12 +628,14 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 3 * GIB));
+        assert!(next_pressure(false, 512 * MIB, 16 * GIB));
+        assert!(next_pressure(false, 1536 * MIB, 4 * GIB));
+        // Windows 11 standby file cache dipping physical to ~2.8 GiB with 15 GiB commit free must NOT trip pressure.
+        assert!(!next_pressure(false, 2861 * MIB, 15_348 * MIB));
+        assert!(next_pressure(true, 768 * MIB, 7 * GIB));
+        assert!(next_pressure(true, 4 * GIB, 3 * GIB));
+        assert!(!next_pressure(true, 2 * GIB, 6 * GIB));
     }
 
     #[test]
