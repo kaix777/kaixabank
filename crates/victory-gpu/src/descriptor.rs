@@ -2028,6 +2028,51 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Strips GDKX struct alignment/trailing padding and Xbox-only hardware hints
+/// from `D3D12_RESOURCE_DESC` (`d3d12_xs.h`) so uninitialized stack filler in
+/// words `[1]` and `[13]` never fragments `Views::shapes` or `Views::list`.
+#[inline]
+fn clean_placed_resource(mut resource: [u32; 14]) -> [u32; 14] {
+    resource[1] = 0; // padding between Dimension and UINT64 Alignment
+    resource[13] = 0; // trailing struct padding of 52-byte D3D12_RESOURCE_DESC
+    resource
+}
+
+/// Strips padding, unused union tail words, and Xbox-only perf/cache hints
+/// (`ImageFormat`, `MemoryType`, `TextureWarnLevelOfDetail`,
+/// `TexturePerfModulation`) from `D3D12XBOX_SHADER_RESOURCE_VIEW_DESC`.
+#[inline]
+fn clean_placed_srv(resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    desc[3] = 0; // padding before union containing UINT64 FirstElement
+    match desc[1] {
+        1 | 3 | 10 => desc[9] = 0,          // BUFFER, TEXTURE1DARRAY, TEXTURECUBEARRAY
+        2 | 8 | 9 => desc[7..10].fill(0),   // TEXTURE1D, TEXTURE3D, TEXTURECUBE
+        4 => desc[8..10].fill(0),           // TEXTURE2D
+        6 => desc[5..10].fill(0),           // TEXTURE2DMS
+        7 => desc[6..10].fill(0),           // TEXTURE2DMSARRAY
+        _ => {}
+    }
+    desc[12..16].fill(0);
+    (clean_placed_resource(resource), desc)
+}
+
+/// Strips padding, unused union tail words, and `MemoryType` from
+/// `D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC` while keeping
+/// `CounterResourceLocation` (`desc[12..14]`).
+#[inline]
+fn clean_placed_uav(resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    match desc[1] {
+        1 => desc[8..10].fill(0),           // BUFFER
+        2 => desc[3..10].fill(0),           // TEXTURE1D
+        3 | 8 => desc[5..10].fill(0),       // TEXTURE1DARRAY, TEXTURE3D
+        4 => desc[4..10].fill(0),           // TEXTURE2D
+        5 => desc[6..10].fill(0),           // TEXTURE2DARRAY
+        _ => {}
+    }
+    desc[14..16].fill(0); // MemoryType + trailing 4B struct padding
+    (clean_placed_resource(resource), desc)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -2038,6 +2083,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = clean_placed_srv(resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -2049,6 +2095,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = clean_placed_uav(resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2478,34 +2525,68 @@ mod tests {
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let expected_resource = clean_placed_resource(resource);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == expected_resource,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected_resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            let (er, ed) = clean_placed_srv(resource, desc);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, er, ed)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
+        let (er_uav, ed_uav) = clean_placed_uav(resource, desc);
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, er_uav, ed_uav)));
         assert_eq!(shapes(), 2);
         // Placed memory past 16 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x1000);
+        let (er_far, ed_far) = clean_placed_srv(resource, desc);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, er_far, ed_far)));
         assert_eq!(entries(), 1);
+    }
+
+    #[test]
+    fn placed_views_with_dirty_padding_share_one_shape() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slot = [0u64; 4];
+        let at = slot.as_ptr() as u64;
+        let r1 = [3u32, 0x1111_2222, 0, 0, 512, 0, 512, 0x4_0001, 98, 1, 0, 0x105, 0, 0x3333_4444];
+        let d1 = [98u32, 4, 5768, 0xaaaa_bbbb, 0, 4, 0, 0, 0xcccc_dddd, 0xeeee_ffff, 0x1000_0000, 0xd, 0x1234, 0x5678, 0x9abc, 0xdef0];
+        let r2 = [3u32, 0x9999_8888, 0, 0, 512, 0, 512, 0x4_0001, 98, 1, 0, 0x105, 0, 0x7777_6666];
+        let d2 = [98u32, 4, 5768, 0x1234_5678, 0, 4, 0, 0, 0x0fed_cba9, 0x8765_4321, 0x1000_0000, 0xd, 0, 0, 0, 0];
+        let expected_r = clean_placed_resource(r1);
+        let before = VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected_r).count();
+        create_placed_srv(null, &r1, &d1, at);
+        let first_words = unsafe { *(at as *const [u32; 3]) };
+        create_placed_srv(null, &r2, &d2, at);
+        let second_words = unsafe { *(at as *const [u32; 3]) };
+        assert_eq!(first_words, second_words, "dirty GDKX padding and hints must collapse to the same record");
+        let after = VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected_r).count();
+        assert_eq!(after - before, 1, "only one shape added");
+    }
+
+    #[test]
+    fn cbv_same_view_record_words_match() {
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
         // SAFETY: both handles are slots of 32 bytes above.
