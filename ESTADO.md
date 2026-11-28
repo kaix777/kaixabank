@@ -118,3 +118,12 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
    - `VICTORY_JOIN_LISTS=128` junto a `VICTORY_JOIN_PARTS=20` (antes tope implícito `48`) para coalescer envíos pequeños en menos vuelos por frame.
    - `VICTORY_GUARD_HOT=150` para evitar repetidos cambios de protección/fallos (`448.6` fallos y `11,924` spins/frame).
    - Rebalanceo 8C/16T: `THIN=6`, `LAND=4`, `WIDE=4`, `VIEW=4`, `UNDER=3`, `PIPELINE_WORKERS=6` eliminando sobre-suscripción de hilos.
+
+#### Bloque 5.2 — Pop-in tardío, carga "a puntitos" y streaming de texturas (Completado)
+1. **`crates/victory-gpu/src/resource.rs` (`effective_vram_percent`, `video_memory_percent`, `over_cap`):**
+   - Resta `crate::pool::texture_room()` al calcular el % efectivo de ocupación en `video_memory_percent()`, alineándolo con `room()` y `let_go_idle()`: evita que los `1,835 MB` libres fragmentados en `pool_tex_mb=6144` disparen `over_cap` >= 95% y capen todas las texturas de ciudad de `1024 px` a `512 px`. Test: `resource::over_cap_tests::over_cap_accounts_for_free_texture_pool_room`.
+2. **`crates/victory-gpu/src/texture/ahead.rs` (`MOST_LARGE_RAM`, `BATCH`):**
+   - Amplía la cola asíncrona `VICTORY_UPLOAD_AHEAD` en >20 GiB RAM de `192 MiB` a `320 MiB` (`BATCH` `32 MiB / 96` texturas) para absorber ráfagas al entrar en zonas densas (`10,800 turned down` y `28,891` esperas bloqueantes en ciudad). Test: `texture::ahead::tests::inflight_limit_and_workers_scale_above_20gb_ram`.
+3. **Balance VRAM y frecuencia de streaming en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
+   - Libera ~1–1.4 GB de VRAM local hacia Shared RAM (donde sobraban ~10 GB) bajando `VICTORY_WINDOWS_BAR_MB=2048` (`PERCENT=78`, antes `4096`/`90`) y fijando `VICTORY_CARD_WINDOWS_MB=2048` (`PERCENT=80`, antes `3584`/`89` por defecto) para impedir que `vram_mb` roce el 96.1% y cierre `room()` (`refused_no_room=14,378`, `waiting=37,076`).
+   - Sube `VICTORY_TEXTURE_KEEP_PERCENT=86` (antes `82`, manteniendo `ROOM=96`) y acelera el refresco de texturas recién mapeadas bajando `VICTORY_TEXTURE_LOOK_MS=48` (antes `150 ms`).
