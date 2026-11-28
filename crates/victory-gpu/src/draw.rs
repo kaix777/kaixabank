@@ -2799,7 +2799,8 @@ impl State {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            let early_bytes = if crate::residency::limited_host_ram() { 64 << 20 } else { 192 << 20 };
+            (early_ms, early_bytes)
         } else {
             return;
         };
@@ -3217,7 +3218,7 @@ impl State {
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        host.texture_slot_later(index, write, frame, most.min(4));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {

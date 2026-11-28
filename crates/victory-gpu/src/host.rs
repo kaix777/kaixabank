@@ -11530,14 +11530,32 @@ impl Host {
             // upstream runs it with, not one sent ahead: in a sent-ahead
             // list it crashed a run freeing objects (`bury`) after 4 minutes.
             let read_now = read_now || (p.framegen.is_some() && !framegen_ahead());
+            const MAX_FRAMEGEN_AHEAD: usize = 2;
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                if let Some(i) = p.ahead.iter().position(|(_, flown)| *flown <= finished) {
+                    Some(i)
+                } else if p.framegen.is_some() && p.ahead.len() >= MAX_FRAMEGEN_AHEAD {
+                    let (i, oldest) = p
+                        .ahead
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (_, flown))| *flown)
+                        .map(|(i, (_, flown))| (i, *flown))
+                        .expect("MAX_FRAMEGEN_AHEAD > 0");
+                    if relay() {
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    } else {
+                        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                        self.settle(&mut submitted, WHY_SYNC);
+                    }
+                    Some(i)
+                } else {
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
-                })
+                }
             } else {
                 None
             };
