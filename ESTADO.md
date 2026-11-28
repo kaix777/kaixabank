@@ -127,3 +127,11 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
 3. **Balance VRAM y frecuencia de streaming en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
    - Libera ~1–1.4 GB de VRAM local hacia Shared RAM (donde sobraban ~10 GB) bajando `VICTORY_WINDOWS_BAR_MB=2048` (`PERCENT=78`, antes `4096`/`90`) y fijando `VICTORY_CARD_WINDOWS_MB=2048` (`PERCENT=80`, antes `3584`/`89` por defecto) para impedir que `vram_mb` roce el 96.1% y cierre `room()` (`refused_no_room=14,378`, `waiting=37,076`).
    - Sube `VICTORY_TEXTURE_KEEP_PERCENT=86` (antes `82`, manteniendo `ROOM=96`) y acelera el refresco de texturas recién mapeadas bajando `VICTORY_TEXTURE_LOOK_MS=48` (antes `150 ms`).
+
+#### Bloque 5.3 — Artefactos visuales, FidelityFX y vistas/pipelines (Completado)
+1. **Auditoría FidelityFX + `1,550` drops/frame (`logs\last_run.log`):**
+   - Verificado que `FSR 4.1.2` (`render=[1280,720]`, `output=[1920,1080]`, `flags=0x29`, `cam=[10000.0, 0.15, ...]`) + `FG 3.1.6` (`hudless=true`, `flags=0x8`, `generated == rendered`) operan con parámetros coherentes (`0` rechazos del proveedor), y `0` pipelines gráficos fallaron: los `~1,550` descarts/frame proceden del `XboxBvhBuilder` RT desactivado (`VICTORY_BVH_BUILDER=0`) y del shader excluido RDNA4 (`240cb516c1af0bc3`).
+2. **`crates/victory-gpu/src/descriptor/host.rs` (`buffer_srv`, `buffer_uav`):**
+   - Promueve automáticamente a `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW` las vistas `DXGI_FORMAT_R32_TYPELESS` (`format=39`, `stride=0`) alineadas a 16 bytes (`first.is_multiple_of(4)`) en vez de dejarlas `NULL` (`unordered buffer view the host would refuse left null format=39 first=24058624`, contribuyendo a `423,895 buffer views left null`). Test: `descriptor::host::tests::a_structured_view_made_raw_passes_the_host_check`.
+3. **Fallback más reactivo de `port_descriptors` en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
+   - `VICTORY_PORT_DESCRIPTORS_EVERY=2` y `VICTORY_PORT_DESCRIPTORS_CHECK=48` (antes `8`/`16`) para capturar ~3–4x antes en `victory-heap-sync` los `~250` descriptores/frame escritos por sitios no parcheados del runtime/título.

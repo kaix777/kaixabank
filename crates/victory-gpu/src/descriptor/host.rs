@@ -4551,6 +4551,13 @@ fn buffer_srv(
         }
         buffer.FirstElement += offset / element;
     }
+    if desc.Format == DXGI_FORMAT_R32_TYPELESS
+        && buffer.StructureByteStride == 0
+        && (buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0)
+        && buffer.FirstElement.is_multiple_of(4)
+    {
+        buffer.Flags |= D3D12_BUFFER_SRV_FLAG_RAW;
+    }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
@@ -4672,6 +4679,13 @@ fn buffer_uav(
             return None;
         }
         buffer.FirstElement += offset / element;
+    }
+    if desc.Format == DXGI_FORMAT_R32_TYPELESS
+        && buffer.StructureByteStride == 0
+        && (buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0)
+        && buffer.FirstElement.is_multiple_of(4)
+    {
+        buffer.Flags |= D3D12_BUFFER_UAV_FLAG_RAW;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -6210,6 +6224,9 @@ mod tests {
         assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
         // a structured view the host takes as it is
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
+        // R32_TYPELESS without RAW flag is refused by host unless promoted when 16B-aligned
+        assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 24058624, 116, 0, false, 182452224));
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 24058624, 116, 0, true, 182452224));
     }
 
     /// The raw twin of a view shows the same bytes: typed and structured ones
