@@ -4324,6 +4324,11 @@ struct RelayFetch {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: sets only this background relay worker's priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
@@ -4806,6 +4811,10 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+    read_backs_buffers(list);
+}
+
+fn read_backs_buffers(list: &HostList) {
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -6098,6 +6107,43 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let _p2_rb = crate::phase2_prof::span(crate::phase2_prof::t::RL_READ_BACKS);
         let landed_items = items.len() as u64;
+        // Deduplicate & parallelize texture readbacks across the batch when
+        // multiple disjoint allocations exist; for identical ranges keep only
+        // the latest write so earlier overwritten readbacks are skipped.
+        {
+            let mut deferred_guards = Vec::new();
+            for item in &items {
+                if let Late::Run(flight) = item {
+                    for &i in &flight.order {
+                        deferred_guards.push(flight.lists[i].host().deferred());
+                    }
+                }
+            }
+            let mut tex_backs: Vec<&crate::texback::Back> = Vec::new();
+            for def in &deferred_guards {
+                for back in &def.texture_backs {
+                    let range = back.range();
+                    if let Some(pos) = tex_backs.iter().position(|b| b.range() == range) {
+                        tex_backs.remove(pos);
+                    }
+                    tex_backs.push(back);
+                }
+            }
+            if tex_backs.len() >= 2 {
+                let mut sorted: Vec<(usize, usize)> = tex_backs.iter().map(|b| b.range()).collect();
+                sorted.sort_unstable();
+                let disjoint = sorted.windows(2).all(|w| w[0].1 <= w[1].0);
+                if disjoint {
+                    crate::land::each(tex_backs.len(), &|idx| crate::texback::land(tex_backs[idx]));
+                } else {
+                    for back in tex_backs {
+                        crate::texback::land(back);
+                    }
+                }
+            } else if let Some(back) = tex_backs.first() {
+                crate::texback::land(back);
+            }
+        }
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -6106,7 +6152,7 @@ impl Host {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        read_backs_buffers(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
