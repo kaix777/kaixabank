@@ -194,3 +194,25 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
 6. **Reajuste de `Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
    - Restaura `VICTORY_SUBMIT_FRAMES=2`, equilibra workers 8C/16T (`THIN=6/LAND=4/WIDE=4/VIEW=4/UNDER=3/PIPELINE_WORKERS=6`), sube `VICTORY_TEXTURE_KEEP_PERCENT=84` y `VICTORY_TEXTURE_STAGE_MS=24`, conservando intactos los límites de buffers (`CARD_BUFFERS_MB=2048`, `WINDOWS_BAR_MB=1536`, `CARD_WINDOWS_MB=1024`, `TEXTURE_ROOM_PERCENT=96`), `Balanced`, `Win11_7800XT_Quality_RT`, salida `1920x1080` y `PORT_CBV=0`.
 - Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-gpu --lib -- residency::tests:: relay_tests:: descriptor::host:: watch:: queue::behind::tests:: framegen:: wc:: merge_piece_tests:: detile_retry:: prelude_upload_tests:: upq::tests:: present_status_tests:: land:: upload:: placed_lookup_checks_the_description_on_cached_address_hits` (141 passed, 0 failed, 1 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.38 MB, SHA-256 `A63E7C77DFFA822C741BB9A6CB374EF14CE635375B12D57BF3C0C25C1FE703EC`).
+
+### Bloque 8 — Reducción de `SUB`, `heap_buffers` (`1% low`), paralelización de envíos y nitidez FSR RCAS (Completado)
+
+#### Diagnóstico sobre `RAZDA4A-XEN-run\logs\last_run.log` (ciudad ~17.7 FPS / 35 FG, `7714 draws`)
+- **Desglose en conducción por ciudad (`21:17:02`–`21:17:38`, `16.3–17.3 fps`):**
+  - `async_submit`: **`37.7 ms/frame`** (`23.4–28.4 ms` `preparing` + **`9.8 ms`** en settles `title memory read` esperando a la GPU cuando el `relay` desvía `2.6/6.4` descargas a la cola 3D), dejando la GPU al **65–76%** (`21.6 ms/frame` ociosa).
+  - `heap buffers`: seguía alcanzando **`15.3–21.7 ms/frame`** síncronos en el hilo de grabación (`VICTORY_TEXTURE_STAGE_MS=24`) inspeccionando `~1,978` ranuras en reintento (`35,134` en cola, `27,925` esperando memoria) con `texture_slot_checked` tomando `self.textures` por ranura.
+  - `send::take` (`36.9–59.3 MB/frame`): `shadow::copy_all` solo paraleliza por encima de `4 MiB`, ejecutando en serie sobre `victory-submit` la mayoría de lotes por debajo de `4 MiB` (`2.17–4.41 ms/frame`).
+- **Auditoría FSR 4.1.2 + Frame Generation 3.1.6 (`fidelityfx.rs`, `framegen.rs`, `host.rs`):**
+  - `provider="4.1.2"` (`render=[1280, 720]` -> `[1920, 1080]`, `ctx_flags=0x29`: HDR + `DEPTH_INVERTED` + `AUTO_EXPOSURE`, `mv_scale=[1.0, 1.0]`, `cam=[10000.0, 0.05, 0.89–0.95, 0.0]`) + FG `3.1.6` con `HUD-less` activo (`hudless=true`, `3` slots RGBA8) y tearing activo.
+  - Los artefactos de FG se agravan porque interpolar a ~`17.7 FPS` nativos deja un salto temporal de `~56 ms` entre frames reales (en telemetría `frame_ms=33–76 ms`) sin máscara reactiva (`has_reactive=false`) y con nitidez RCAS de Series S sin ajuste específico.
+  - Además, `Host::present_planes` con `framegen` sincroniza por seguridad (`!framegen_ahead()` -> `execute(&[copy])`, drenando vuelos al presentar).
+
+#### Cambios implementados en Bloque 8
+1. **`crates/victory-hle/src/modules/fidelityfx.rs` (`VICTORY_FSR_SHARPNESS`, `FSR_TELEMETRY`):** añade soporte para sobrescribir RCAS (`settings[0]`/`[1]`) mediante `VICTORY_FSR_SHARPNESS=<0.0..=1.0>` y registra `sharpen`/`sharpness` en `FSR_TELEMETRY`. Test: `sharpness_override_configures_enable_and_clamped_value`.
+2. **`crates/victory-gpu/src/shadow.rs` (`copy_all`):** rebaja el umbral paralelo de `4 MiB` a **`512 KiB`** cuando hay `>= 2` copias (`bytes > (512 << 10) && (copies.len() >= 2 || bytes > 4 << 20)`), sacando copia de envíos del hilo `victory-submit`.
+3. **`crates/victory-gpu/src/host.rs` (`Batch::fill`):** reduce `FEW` (`96 -> 48`) y `PART` (`64 -> 32`) para paralelizar rellenos medianos en workers.
+4. **`crates/victory-gpu/src/descriptor/host.rs` (`TextureQueue::recheck_bits`, `HostHeap::texture_slot_checked`):** añade bitset atómico `recheck_bits` (`Queued`) para evitar el mutex `self.textures` en ranuras sin `TextureRecheck` pendiente dentro de `heap_textures`.
+5. **Perfil `Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
+   - Activa `VICTORY_FSR_SHARPNESS=0.35`, acota `VICTORY_TEXTURE_STAGE_MS=12` (manteniendo `36 ms` en cargas de zona `>= 4,096` ranuras) y habilita `VICTORY_SUBMIT_TRACE=1` para desglosar `run/pres/card/upq` cada 5 s.
+   - `Balanced`, `Win11_7800XT_Quality_RT`, `1920x1080` y `PORT_CBV=0` permanecen intactos.
+- Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-hle --lib -- fidelityfx:: xmem:: gameinput::` (35 passed, 0 failed, 1 ignored), `cargo test --offline --locked -p victory-gpu --lib -- ...` (141 passed, 0 failed, 1 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.39 MB, SHA-256 `FEC995FB9D3247987F2E78F2C94829EF7A374D606328308C9E4E1484C0B29F79`).

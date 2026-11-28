@@ -328,6 +328,8 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
+    /// Lock-free bitset of slots holding a pending [`TextureRecheck`] fingerprint.
+    recheck_bits: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1192,6 +1194,8 @@ pub(crate) struct TextureQueue {
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
+    /// Slots currently holding a non-zero `checked.fingerprint` (`recheck`).
+    recheck_bits: std::sync::Arc<Queued>,
 }
 
 /// A bit for each slot of a heap's [`TextureQueue`], changed under its lock
@@ -1232,6 +1236,7 @@ type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        self.recheck_bits.set(index, waiting.checked.fingerprint != 0);
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
@@ -1241,6 +1246,7 @@ impl TextureQueue {
         let was = self.slots.remove(&index).is_some();
         if was {
             self.queued.set(index, false);
+            self.recheck_bits.set(index, false);
         }
         was
     }
@@ -1427,8 +1433,10 @@ impl TextureQueue {
     /// was rewritten during the pass.
     fn recheck(&mut self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
         if let Some(w) = self.same(index, write) {
+            let active = checked.fingerprint != 0;
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = checked;
+            self.recheck_bits.set(index, active);
         }
     }
 
@@ -1979,6 +1987,7 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let recheck_bits = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2009,8 +2018,13 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            textures: Mutex::new(TextureQueue {
+                queued: queued.clone(),
+                recheck_bits: recheck_bits.clone(),
+                ..Default::default()
+            }),
             queued,
+            recheck_bits,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2229,6 +2243,9 @@ impl HostHeap {
 
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32, write: u64) -> Option<TextureRecheck> {
+        if !self.recheck_bits.may(index) {
+            return None;
+        }
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index, write)
     }
 
