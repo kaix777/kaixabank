@@ -35,7 +35,7 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most when `limited_host_ram()` is
 /// false vs true: past it uploads go into the lists, as before.
-const MOST_LARGE_RAM: u64 = 192 << 20;
+const MOST_LARGE_RAM: u64 = 320 << 20;
 const MOST_LIMITED_RAM: u64 = 64 << 20;
 
 fn inflight_limit(limited_ram: bool) -> u64 {
@@ -47,7 +47,7 @@ fn ahead_worker_count(limited_ram: bool) -> usize {
 }
 
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (32 << 20, 96);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn inflight_limit_and_workers_scale_above_20gb_ram() {
         assert_eq!(inflight_limit(true), 64 << 20);
-        assert_eq!(inflight_limit(false), 192 << 20);
+        assert_eq!(inflight_limit(false), 320 << 20);
         assert_eq!(ahead_worker_count(true), 2);
         assert_eq!(ahead_worker_count(false), 4);
     }

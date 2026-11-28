@@ -1305,6 +1305,17 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Computes effective local VRAM occupancy percent, subtracting already-allocated
+/// free texture pool capacity (`pool::texture_room()`) just like [`room`] and [`let_go_idle`].
+#[cfg(windows)]
+fn effective_vram_percent(budget: u64, used: u64, pool_room: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    let effective = used.saturating_sub(pool_room);
+    ((u128::from(effective) * 100) / u128::from(budget)).min(255) as u64
+}
+
 /// The share of the card's local VRAM budget in use, in percent (cached for
 /// a tenth of a second via [`crate::host::now_ms`]).
 #[cfg(windows)]
@@ -1316,12 +1327,22 @@ fn video_memory_percent() -> u64 {
     if last >> 8 == tenth {
         return last & 0xff;
     }
+    let pool_room = crate::pool::texture_room();
     let pct = crate::host::host()
         .and_then(|h| h.video_memory())
-        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
+        .map_or(0, |[budget, used, ..]| effective_vram_percent(budget, used, pool_room));
     LAST.store((tenth << 8) | pct, Relaxed);
     pct
+}
+
+/// Pure cap resolver for [`over_cap`]: 1024 px below 95%, 512 px in 95..98%, 256 px at >= 98%.
+#[cfg(windows)]
+fn max_side_for_vram_percent(vram_pct: u64) -> u64 {
+    match vram_pct {
+        0..95 => 1024,
+        95..98 => 512,
+        _ => 256,
+    }
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
@@ -1340,11 +1361,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..95 => 1024,
-        95..98 => 512,
-        _ => 256,
-    });
+    let max = set.unwrap_or_else(|| max_side_for_vram_percent(video_memory_percent()));
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1353,6 +1370,23 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+#[cfg(all(test, windows))]
+mod over_cap_tests {
+    use super::{effective_vram_percent, max_side_for_vram_percent};
+
+    #[test]
+    fn over_cap_accounts_for_free_texture_pool_room() {
+        const MIB: u64 = 1 << 20;
+        let budget = 14_233 * MIB;
+        let used = 13_683 * MIB;
+        // Raw occupancy is 96% -> 512 px cap, but 1,835 MiB free inside the texture
+        // pool keeps effective occupancy at 83% -> keeps full 1024 px cap.
+        assert_eq!(max_side_for_vram_percent(effective_vram_percent(budget, used, 0)), 512);
+        assert_eq!(effective_vram_percent(budget, used, 1_835 * MIB), 83);
+        assert_eq!(max_side_for_vram_percent(effective_vram_percent(budget, used, 1_835 * MIB)), 1024);
+    }
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
