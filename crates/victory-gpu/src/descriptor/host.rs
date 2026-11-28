@@ -274,6 +274,9 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Lock-free count of entries in `away` so [`HostHeap::texture_slot_here`]
+    /// skips the `away` mutex on every mapped texture in the common empty case.
+    away_count: std::sync::atomic::AtomicUsize,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -1286,16 +1289,28 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.all_due_and_census(frame, true).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
+    /// Scans `self.slots` once to compute both [`Due`] (when `collect_due`) and [`census`].
+    fn all_due_and_census(&self, frame: u64, collect_due: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                c[3] += 1;
+            } else if w.looks > 0 {
+                c[2] += 1;
+            }
+            if w.due <= frame {
+                c[1] += 1;
+                c[4] = c[4].max(frame.saturating_sub(w.written));
+                if collect_due {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
+            }
         }
-        due
+        (due, c)
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1444,23 +1459,9 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.all_due_and_census(frame, false).1
     }
 }
 
@@ -1999,6 +2000,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            away_count: std::sync::atomic::AtomicUsize::new(0),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
@@ -2170,10 +2172,11 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
-        };
+        let (due, census) = self
+            .textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .all_due_and_census(frame, max != 0);
         (TextureQueue::in_order(due, max), census)
     }
 
@@ -2526,6 +2529,11 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        // Fast lock-free precheck before locking `self.made` or `self.away`:
+        // millions of never-made unmapped slots skip straight out.
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
         // Under VRAM pressure (`!room_lately`), release already-unmapped textures
         // promptly (500 ms) so dead streamed-out slots do not starve live cutscene textures.
         let wait = if crate::resource::room_lately() { wait } else { wait.min(500) };
@@ -2540,10 +2548,12 @@ impl HostHeap {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Relaxed);
                 }
                 _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
             }
@@ -2790,9 +2800,12 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
+        if self.away_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
         let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
-        if !away.is_empty() {
-            away.remove(&index);
+        if !away.is_empty() && away.remove(&index).is_some() {
+            self.away_count.store(away.len(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -573,7 +573,9 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
         _ => base_keep_pct,
     };
     let share = |percent: u64| budget / 100 * percent;
-    let urgent_pct = (k + 10).max(93).min(96);
+    // Leave headroom before `room()` closes (~95%+) without thrashing textures
+    // prematurely during healthy 93-94.9% gameplay usage.
+    let urgent_pct = (k + 11).max(95).min(96);
     if used < share(k) {
         (KEPT_MS, u64::MAX)
     } else if used < share((k + 5).min(97)) {
@@ -714,8 +716,10 @@ mod tests {
         assert_eq!(vram_keep_for(budget, 12_000 * MIB, 83, Some(2 * GIB)).0, 5_000);
         // Critical commit (<1.5 GiB) steps watermark down to 63% (~9.7 GB)
         assert_eq!(vram_keep_for(budget, 12_000 * MIB, 83, Some(1 * GIB)).0, 3_000);
-        // Urgent tier near `room()` closure (>=93% VRAM) drops idle window to 1,200 ms.
-        assert_eq!(vram_keep_for(budget, 14_600 * MIB, 80, Some(10 * GIB)).0, 1_200);
+        // High but sub-urgent VRAM (~91.9%) uses SHORT_MS (3,000 ms), avoiding premature thrashing.
+        assert_eq!(vram_keep_for(budget, 14_200 * MIB, 80, Some(10 * GIB)).0, 3_000);
+        // Urgent tier near `room()` closure (>=95% VRAM) drops idle window to 1,200 ms.
+        assert_eq!(vram_keep_for(budget, 14_800 * MIB, 80, Some(10 * GIB)).0, 1_200);
         // 16 GB RAM hosts do not false-latch pool wipes on Windows standby dips when commit >= 3.5 GiB
         assert!(!next_pressure_for_host(false, 768 * MIB, 6 * GIB, 16 * GIB));
         assert!(!next_pressure_for_host(false, 362 * MIB, 5594 * MIB, 16 * GIB));
