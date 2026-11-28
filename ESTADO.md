@@ -166,3 +166,12 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
    - Añade un umbral urgente (`URGENT_MS = 1_200 ms`) cuando el uso efectivo alcanza `>= 93%` (`(k + 10).max(93).min(96)`) para desalojar texturas obsoletas antes de que `resource::room()` cierre a `96%` (`refused_no_room=1,880,057`, `null_no_room=18,911`). Test actualizado en `env_auto_parsing_and_commit_guard`.
 2. **`crates/victory-gpu/src/resource.rs` (`let_go_idle`):**
    - Cuando `idle_ms < 3_000` (presión urgente), duplica la ventana de barrido (`PRESSURE_SWEEP_WINDOW * 2 = 32,768`, `max_lock_checks = 4,096`) para drenar tablas de >100k texturas en ciudad sin esperar múltiples ciclos.
+- Verificación: `cargo test --offline --locked -p victory-gpu --lib -- residency:: resource::` (23 passed, 0 failed) y `cargo xtask policy` (294 files ok).
+
+#### Bloque 6.3 — Ajuste de perfil `Win11_7800XT_FPS` (ciudad, streaming y workers 8C/16T) y sincronización (Completado)
+1. **`Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
+   - `VICTORY_SUBMIT_FRAMES=1` (antes `2`): evita acumular 2 frames de rangos `guard.writers` en cola 3D que desviaban el 45–48% de fetches del relay fuera de la cola de copia (`25.9–28.3 ms` de espera).
+   - Libera ~1.1–1.5 GB de VRAM para streaming de texturas en ciudad fijando `VICTORY_CARD_BUFFERS_MB=2048` (antes sin definir -> `3,852 MB`), `VICTORY_WINDOWS_BAR_MB=1536` (`76%`), `VICTORY_CARD_WINDOWS_MB=1024` (`78%`), `VICTORY_TEXTURE_KEEP_PERCENT=80` y `VICTORY_TEXTURE_ROOM_PERCENT=96`.
+   - Escala workers 8C/16T (`THIN=8`, `LAND=6`, `WIDE=6`, `VIEW=6`, `UNDER=4`) tras eliminar el bloqueo exclusivo de `watch::writing`, y acota `VICTORY_TEXTURE_STAGE_MS=10` (`30 ms` en ráfaga `catchup`).
+   - `Balanced`, `Win11_7800XT_Quality_RT`, salida `1920x1080`, `VICTORY_FETCH_CHECK=1` y `PORT_CBV=0` permanecen intactos.
+- Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-gpu --lib -- watch:: texback:: host::relay_tests:: residency:: resource::` (75 passed, 0 failed) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.39 MB, SHA-256 `B03C49107FAD0287C7EF4A75691356591F9F081FE5F4F2798B06459F7881AAD0`).
