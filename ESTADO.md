@@ -78,3 +78,9 @@ Fork personal de `RAZDA4A-XEN` (`dev`) optimizado para:
 #### Bloque 3.2 — Bugs visuales y de texturas (`neutral`, `null_no_room`, `ahead`) (Completado)
 1. **`crates/victory-gpu/src/descriptor/host.rs` (`mirror`):** protege `Kin::Same` junto a `Kin::Moved | Kin::Sized` frente a caídas transitorias de `room_lately()`, evitando sobrescribir texturas ya residentes con `NULL` (`null_no_room=8049` -> negro).
 2. **`crates/victory-gpu/src/texture/ahead.rs` (`inflight_limit`, `ahead_worker_count`, `claim`, `workers`):** cuando `!limited_host_ram()` (>20 GiB RAM), amplía la cola asíncrona de `VICTORY_UPLOAD_AHEAD` de `96 MiB` a `192 MiB` (`5,598 turned down` en ráfagas) y de `2` a `4` workers de copia/detile para reducir esperas en `neutral` (`141,629`). Test: `inflight_limit_and_workers_scale_above_20gb_ram`.
+
+#### Bloque 3.3 — Suavizado de tirones (`1% low` / picos `>50 ms`) (Completado)
+1. **`crates/victory-gpu/src/resource.rs` (`empty_pressure_cooldown_ms`, `let_go_idle`):** reduce el cooldown tras una pasada de desalojo acotada vacía de `2000 ms` a `400 ms` cuando la presión VRAM es aguda (`idle_ms <= 3000 ms`), drenando más rápido texturas obsoletas sin bloqueos largos de tabla completa. Test: `pressure_sweep_cooldown_tightens_under_acute_pressure`.
+2. **Escalado CPU 8C/16T en `Win11_7800XT_FPS` (`RAZDA4A XEN.bat`, `presets\5_Win11_7800XT_FPS.bat`):**
+   - `VICTORY_THIN_THREADS=8` (restaura paralelismo completo en ráfagas de ~59k list calls), `VICTORY_VIEW_THREADS=6` (antes `4`, acelera `sync_heaps` ante picos `making`), `VICTORY_LAND_THREADS=5`, `VICTORY_UNDER_THREADS=5`, `VICTORY_JOIN_PARTS=20`, `VICTORY_STAGING_IDLE_MS=1000`.
+   - `Balanced` y `Win11_7800XT_Quality_RT` permanecen intactos; `PORT_CBV` sigue desactivado y la salida fija en `1920x1080`.
