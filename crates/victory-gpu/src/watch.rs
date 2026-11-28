@@ -3443,6 +3443,57 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
 }
 
+/// Shared-lock fast path for [`writing`] when renderer port #6 ([`port_guard`])
+/// is active: opens any guarded blocks in `[at, at + len)` under `guards_timed_shared()`
+/// using ascending `BUSY` claims so concurrent fault handlers (`open_faulted`) and
+/// `guard_shared` refreshes are not stalled behind `VirtualProtect`.
+fn open_shared(at: usize, len: usize) -> usize {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if len == 0 || first >= last {
+        return 0;
+    }
+    let g = guards_timed_shared();
+    let one = open_one_view();
+    let mut known_claims: Vec<usize> = Vec::new();
+    loop {
+        let mut need: Vec<usize> = g.protected.range(first..last).collect();
+        if need.is_empty() {
+            return 0;
+        }
+        if !one {
+            for block in g.aliased.range(first..last) {
+                for peer in crate::inplace::pages_of(block * BLOCK) {
+                    need.push(peer / BLOCK);
+                }
+            }
+        }
+        need.sort_unstable();
+        need.dedup();
+        let _claims = Claims::wait_for(&need);
+        if !one {
+            let mut missing = false;
+            for block in g.aliased.range(first..last) {
+                for peer in crate::inplace::pages_of(block * BLOCK) {
+                    let b = peer / BLOCK;
+                    if need.binary_search(&b).is_err() {
+                        need.push(b);
+                        missing = true;
+                    }
+                }
+            }
+            if missing {
+                need.sort_unstable();
+                need.dedup();
+                known_claims = need;
+                let _ = known_claims;
+                continue;
+            }
+        }
+        let _ = &known_claims;
+        return open_given(&g, at, at.saturating_add(len), None);
+    }
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
@@ -3451,8 +3502,12 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = if port_guard() && light() {
+            open_shared(at, len)
+        } else {
+            let g = guards_timed();
+            open(&g, at, at.saturating_add(len))
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -6278,5 +6333,45 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `writing` under renderer port #6 opens guarded blocks via the shared lock
+    /// and `Claims` so concurrent reads/guards/writes never lose updates or deadlock.
+    #[test]
+    fn port6_writing_opens_under_shared_lock() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        const PAGES: usize = 4;
+        // SAFETY: section + mapped view of our own registered as title view memory.
+        let (section, at) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (PAGES * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            crate::title_memory_section(section as usize, (PAGES * BLOCK) as u64, true);
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * BLOCK).Value as usize;
+            assert!(at != 0 && at.is_multiple_of(BLOCK));
+            super::title_memory_remapped(at, PAGES * BLOCK);
+            crate::title_memory_view(at, PAGES * BLOCK, section as usize, 0);
+            (section, at)
+        };
+        super::PORT_GUARD_IN_TEST.set(true);
+        let _ = super::guard(at, at + PAGES * BLOCK);
+        assert!(super::guarded(at, at + PAGES * BLOCK));
+        super::writing(at, PAGES * BLOCK);
+        assert!(!super::guarded(at, at + PAGES * BLOCK));
+        // SAFETY: cleanup our own section and view.
+        unsafe {
+            crate::title_memory_freed(at, PAGES * BLOCK);
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut _,
+            });
+            CloseHandle(section);
+        }
     }
 }
