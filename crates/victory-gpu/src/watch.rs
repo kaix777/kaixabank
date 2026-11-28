@@ -1671,7 +1671,7 @@ impl Claims {
         while !BUSY.try_set(block) {
             tries += 1;
             spun += 1;
-            if tries < 64 {
+            if tries < 16 {
                 std::hint::spin_loop();
             } else {
                 // Another thread's `VirtualProtect` of the block.
@@ -2245,8 +2245,12 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if guards_shared().held.range(range.clone()).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(range).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -2492,11 +2496,9 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
+    /// Blocks the runtime has unmapped in a change not yet done
+    /// ([`title_memory_unmapping`]). Not in the sets above, and left as they
+    /// are by [`guard`], which reports them written.
     changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
@@ -2559,9 +2561,23 @@ impl Opened {
     }
 }
 
+static KERNEL_WRITES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static KERNEL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn kernel_has_block(block: usize) -> bool {
+    if KERNEL_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    KERNEL_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(first, last)| (first..last).contains(&block))
+}
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        kernel_has_block(block) || self.changing.iter().any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2614,7 +2630,6 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
@@ -3570,8 +3585,25 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
+    if len != 0 {
+        KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner()).push((first, last));
+        KERNEL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    if port_guard() && light() {
+        open_shared(at, len);
+        crate::census::disarm(at, len);
+        if len != 0 {
+            let g = guards_timed_shared();
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                g.absent.remove(block);
+                if g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
+    } else {
+        let g = guards_timed();
         open(&g, at, at.saturating_add(len));
         crate::census::disarm(at, len);
         if len != 0 {
@@ -3583,7 +3615,6 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
         }
     }
     crate::descriptor::host::remapped(at, len);
@@ -3600,7 +3631,7 @@ pub(crate) fn census_arm(f: impl FnOnce(&dyn Fn(usize) -> bool)) {
         let block = at / BLOCK;
         PROTECTED.any(block, block + 1)
             || g.protected.contains(block)
-            || g.kernel.iter().any(|&(first, last)| (first..last).contains(&block))
+            || kernel_has_block(block)
     };
     f(&busy);
 }
@@ -3610,9 +3641,10 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        let mut active = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = active.iter().position(|&r| r == (self.0, self.1)) {
+            active.swap_remove(i);
+            KERNEL_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -3679,13 +3711,21 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    let guarded = if PROTECTED.any(first, last) {
+        let g = guards_shared();
+        g.protected.range(first..last).count() as u64
+    } else {
+        0
+    };
+    if pages {
+        WRITTEN[2].fetch_add(guarded, Relaxed);
+    }
+    if mode & 1 != 0 && guarded != 0 {
+        if port_guard() && light() {
+            open_shared(at, end - at);
+        } else {
+            let g = guards();
             open(&g, at, end);
         }
     }

@@ -872,6 +872,21 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
+            // Bindless/heap-indexed shadow maps or depth+UAV textures may transition
+            // between UNORDERED_ACCESS (colour twin) and SHADER_RESOURCE / DEPTH_READ
+            // without passing through root descriptor tables (`draw::readable`): keep
+            // the twin and depth copies synchronized across barrier transitions.
+            if crate::resource::depth_and_unordered(b.first) {
+                const UNORDERED: u32 = 0x8;
+                const SHADER_OR_DEPTH_READ: u32 = 0x20 | 0x40 | 0x80 | 0x800;
+                let before_flags = b.second as u32;
+                let after_flags = b.last as u32;
+                if after_flags & UNORDERED != 0 && before_flags & UNORDERED == 0 {
+                    list.twin_use(b.first, true, true);
+                } else if before_flags & UNORDERED != 0 && after_flags & SHADER_OR_DEPTH_READ != 0 {
+                    list.twin_use(b.first, false, false);
+                }
+            }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);

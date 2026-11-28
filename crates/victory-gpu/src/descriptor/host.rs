@@ -1230,9 +1230,9 @@ impl Queued {
     }
 }
 
-/// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// Slots due of a [`TextureQueue`]: `[partly, again, fresh]`:
+/// the frame each was written in, the slot and its write's number.
+type Due = [Vec<(u64, u32, u64)>; 3];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
@@ -1312,7 +1312,14 @@ impl TextureQueue {
                 c[1] += 1;
                 c[4] = c[4].max(frame.saturating_sub(w.written));
                 if collect_due {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                    let bucket = if w.mapped > 0 {
+                        0
+                    } else if w.looks > 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    due[bucket].push((w.written, index, w.write));
                 }
             }
         }
@@ -1322,19 +1329,31 @@ impl TextureQueue {
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
     ///
-    /// Alternates newest and oldest within both `again` and `fresh`, and
-    /// interleaves `again` with `fresh` 1:1 so:
-    /// - previously-queried `again` slots still start first,
-    /// - newly-written `fresh` textures for the current shot/cutscene are never
-    ///   starved behind thousands of unmapped `again` retries, and
-    /// - older `again` slots whose memory streamed in later cannot starve for
-    ///   thousands of frames behind newer retries.
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    /// Serves `partly` (`w.mapped > 0`) first so visible partial-mip textures
+    /// (such as blurry roads/terrain waiting for their sharp mip pages) upgrade
+    /// immediately instead of waiting behind thousands of unmapped retries, then
+    /// interleaves `again` (unmapped retries) with `fresh` 1:1 newest/oldest.
+    fn in_order([mut partly, mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        partly.sort_unstable_by(newest_first);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(partly.len() + again.len() + fresh.len()));
+        let (mut p_new, mut p_old) = (0, partly.len());
+        let mut p_take_new = true;
+        while order.len() < max && p_new < p_old {
+            let item = if p_take_new {
+                let v = partly[p_new];
+                p_new += 1;
+                v
+            } else {
+                p_old -= 1;
+                partly[p_old]
+            };
+            p_take_new = !p_take_new;
+            order.push((item.1, item.2));
+        }
         let (mut a_new, mut a_old) = (0, again.len());
         let (mut f_new, mut f_old) = (0, fresh.len());
         let mut a_take_new = true;
@@ -6532,6 +6551,20 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn partial_mip_slots_precede_unmapped_retries() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false); // unmapped retry
+        q.written(2, 1, 0, false); // partial-mip upgrade
+        q.written(3, 1, 0, false); // fresh write
+        let w1 = q.due(1, 10).into_iter().find(|d| d.0 == 1).unwrap().1;
+        let w2 = q.due(1, 10).into_iter().find(|d| d.0 == 2).unwrap().1;
+        q.later(1, w1, 1, 16);
+        q.partly(2, w2, 2, 4096);
+        let order: Vec<u32> = q.due(2, 10).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [2, 1, 3]);
     }
 
     #[test]

@@ -3069,7 +3069,7 @@ impl State {
         let (per_frame, span) = if catchup && on_time >= 4096 {
             (per_frame * 3, span * 3)
         } else if catchup && on_time >= 1024 {
-            (per_frame * 3, span)
+            (per_frame * 3, span * 2)
         } else {
             (per_frame, span)
         };
