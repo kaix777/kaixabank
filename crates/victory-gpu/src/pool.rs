@@ -497,6 +497,13 @@ fn resolve_staging_bar(
     }
 }
 
+fn staging_bar_has_room(vmem: Option<[u64; 4]>) -> bool {
+    const BAR_VRAM_HEADROOM_PERCENT: u64 = 80;
+    vmem.is_none_or(|[budget, used, ..]| {
+        used.saturating_add(BLOCK) <= budget / 100 * BAR_VRAM_HEADROOM_PERCENT
+    })
+}
+
 fn staging_bar(host: &crate::host::Host) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -559,13 +566,10 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
             return None;
         }
         let vmem = host.video_memory();
-        // `VICTORY_STAGING_BAR`: the block in the card's memory the CPU maps
-        // (resizable BAR) while the card is under `pool_reclaim_percent` of its
-        // budget, so that staging takes none of the PC's memory; else the PC's.
-        let on_card = staging_bar(host)
-            && vmem.is_none_or(|[budget, used, ..]| {
-                used + BLOCK <= budget / 100 * crate::residency::vram_policy().pool_reclaim_percent
-            });
+        // `VICTORY_STAGING_BAR`: place staging blocks in ReBAR VRAM only while
+        // total VRAM stays well under 80% of budget so upload blocks never
+        // crowd out resident textures and cause streaming starvation.
+        let on_card = staging_bar(host) && staging_bar_has_room(vmem);
         if let Some((buffer, data)) = on_card.then(|| host.mapped_card_buffer(BLOCK, false)).flatten() {
             crate::host::name(&buffer, || "staging of textures (a BAR block)".into());
             return Some(Upload(buffer, data));
@@ -1188,5 +1192,10 @@ mod tests {
         assert!(!resolve_staging_bar(None, false, false, 4096));
         assert!(!resolve_staging_bar(None, true, true, 4096));
         assert!(!resolve_staging_bar(None, true, false, 0));
+
+        let gib = 1024 * 1024 * 1024;
+        assert!(staging_bar_has_room(None));
+        assert!(staging_bar_has_room(Some([14 * gib, 10 * gib, 0, 0])));
+        assert!(!staging_bar_has_room(Some([14 * gib, 12 * gib, 0, 0])));
     }
 }

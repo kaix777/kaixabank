@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================================
-REM  RAZDA4A XEN — Preset: Win11_7800XT_Quality_RT (Series X 1440p + RT + FG x2)
+REM  RAZDA4A XEN — Preset: Win11_7800XT_Quality_RT (1080p + BVH RT + FG x2)
 REM  8C/16T znver4 | VICTORY_BVH_BUILDER + VICTORY_AMBIENT_RT | VRAM <14 GB
 REM ============================================================================
 
@@ -35,7 +35,7 @@ set "VICTORY_FIDELITYFX_DIR=%ROOT%\fidelityfx"
 set "VICTORY_LOG=info"
 set "VICTORY_LOG_FILE=%ROOT%\logs\last_run.log"
 
-set "VICTORY_OUTPUT=2560x1440"
+set "VICTORY_OUTPUT=1920x1080"
 set "VICTORY_FSR_PC=1"
 set "VICTORY_BVH_BUILDER=1"
 set "VICTORY_AMBIENT=0.75"
@@ -55,8 +55,8 @@ set "VICTORY_COMPUTE_WAIT_MS=5000"
 set "VICTORY_COMPUTE_LATE_WAIT_MS=400"
 set "VICTORY_HELPER_PRIORITY=1"
 set "VICTORY_SUBMIT_FRAMES=2"
-set "VICTORY_SUBMIT_DEPTH=96"
 set "VICTORY_CARD_STEPS=2"
+set "VICTORY_FILL_TITLE=2"
 set "VICTORY_PLACED_ORDER=1"
 set "VICTORY_FETCH_CHECK=1"
 set "VICTORY_TEXTURE_NO_WAIT=1"
@@ -77,14 +77,14 @@ set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_KEEP_SHOWN=2"
 set "VICTORY_TEXTURE_AWAY_MS=10000"
 set "VICTORY_THIN=1"
-set "VICTORY_THIN_THREADS=8"
-set "VICTORY_LAND_THREADS=6"
-set "VICTORY_WIDE_THREADS=8"
-set "VICTORY_VIEW_THREADS=6"
-set "VICTORY_UNDER_THREADS=6"
-set "VICTORY_LANE_CORE=1"
+set "VICTORY_THIN_THREADS=6"
+set "VICTORY_LAND_THREADS=4"
+set "VICTORY_WIDE_THREADS=6"
+set "VICTORY_VIEW_THREADS=4"
+set "VICTORY_UNDER_THREADS=4"
+set "VICTORY_LANE_CORE=0"
 set "VICTORY_LAND_SKIP=1"
-set "VICTORY_JOIN_PARTS=24"
+set "VICTORY_JOIN_PARTS=16"
 set "VICTORY_UPLOAD_AHEAD=1"
 set "VICTORY_HOLES_ONCE=30"
 set "VICTORY_FILE_CACHE=1"
@@ -99,7 +99,7 @@ set "VICTORY_LIBRARY=1"
 set "VICTORY_LIBRARY_STORE_LATER=1"
 set "VICTORY_LIBRARY_SAVE_S=60"
 set "VICTORY_PIPELINE_BOOK=1"
-set "VICTORY_PIPELINE_WORKERS=8"
+set "VICTORY_PIPELINE_WORKERS=6"
 
 set "VICTORY_RESIDENCY=1"
 set "VICTORY_SEGMENT_TIGHT=92"
@@ -111,19 +111,19 @@ set "VICTORY_WAIT_RESIDENT=textures"
 set "VICTORY_KEEP_FREED=0"
 set "VICTORY_LIST_IDLE_MOST=1024"
 set "VICTORY_LIST_IDLE_TRIM_S=60"
-set "VICTORY_LATE_WAIT_LISTS=512"
+set "VICTORY_LATE_WAIT_LISTS=256"
 set "VICTORY_BURY_LAG=4"
 set "VICTORY_SNAPSHOT_POOL=32"
 set "VICTORY_MEMORY_MAP=0"
 set "VICTORY_FILE_PHYSICAL=0"
 set "VICTORY_STAGING_BAR=0"
-set "VICTORY_TEXTURE_KEEP_PERCENT=74"
-set "VICTORY_TEXTURE_ROOM_PERCENT=86"
-set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1792"
-set "VICTORY_CARD_BUFFERS_MB=2048"
-set "VICTORY_CARD_WINDOWS_MB=1536"
-set "VICTORY_WINDOWS_BAR_MB=2048"
-set "VICTORY_WINDOWS_BAR_PERCENT=84"
+set "VICTORY_TEXTURE_KEEP_PERCENT=82"
+set "VICTORY_TEXTURE_ROOM_PERCENT=92"
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1280"
+set "VICTORY_CARD_BUFFERS_MB=2560"
+set "VICTORY_CARD_WINDOWS_MB=2048"
+set "VICTORY_WINDOWS_BAR_MB=2560"
+set "VICTORY_WINDOWS_BAR_PERCENT=86"
 set "VICTORY_SEND_BAR=0"
 
 set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
@@ -132,14 +132,14 @@ set "VICTORY_PANEL=1"
 set "VICTORY_PANEL_POS=top-right"
 
 echo ============================================================================
-echo  RAZDA4A XEN — Preset: Win11_7800XT_Quality_RT (Series X 1440p + RT + FG x2)
+echo  RAZDA4A XEN — Preset: Win11_7800XT_Quality_RT (1080p + BVH RT + FG x2)
 echo  VICTORY_BVH_BUILDER=1 + VICTORY_AMBIENT_RT=2.5 ^| VRAM Cap ^<14 GB
 echo  Ctrl+C in this terminal closes the game cleanly + auto-exports logs/warm.
 echo ============================================================================
 pushd "%ROOT%"
 if exist "%ROOT%\run_session.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\run_session.ps1" -RootDir "%ROOT%" -ConsoleMode "series-x" -GameExe "%GAME_EXE%"
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\run_session.ps1" -RootDir "%ROOT%" -ConsoleMode "series-s" -GameExe "%GAME_EXE%"
 ) else (
-    start "" /WAIT /B "%ROOT%\RAZDA4A_XEN.exe" run --console series-x "%GAME_EXE%" --execute
+    start "" /WAIT /B "%ROOT%\RAZDA4A_XEN.exe" run --console series-s "%GAME_EXE%" --execute
 )
 popd
