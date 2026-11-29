@@ -5886,19 +5886,33 @@ impl Host {
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }
-        // The copy queue only for copies nothing in the air writes; a
-        // submission sent meanwhile that writes one waits for the fetch
-        // ([`fetchguard`]). Else the drawing queue, behind those writes.
-        let copying = !pieces.is_empty()
-            && fetch.as_mut().is_some_and(|f| {
-                f.queue.is_some()
-                    && fetchguard::may_copy(
-                        pieces.iter().map(|p| (p.0.id(), p.1 as u64, p.2 as u64)),
-                        plans.iter().filter_map(|p| p.0.writes.as_ref()),
-                        &f.fence,
-                        f.sent + 1,
-                    )
-            });
+        // The copy queue only for copies nothing in the air writes, or after waiting
+        // solely for the latest conflicting earlier fence (`AfterFence`); a submission
+        // sent meanwhile that writes one waits for the fetch ([`fetchguard`]).
+        // Else the drawing queue, behind all work in flight.
+        let tail_fence = if !pieces.is_empty() && fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            line().target
+        } else {
+            0
+        };
+        let (copying, wait_drawing) = if !pieces.is_empty()
+            && let Some(f) = fetch.as_mut()
+            && f.queue.is_some()
+        {
+            match fetchguard::plan_copy(
+                pieces.iter().map(|p| (p.0.id(), p.1 as u64, p.2 as u64)),
+                plans.iter().filter_map(|p| p.0.writes.as_ref()),
+                Some((&self.fence, tail_fence)),
+                &f.fence,
+                f.sent + 1,
+            ) {
+                fetchguard::CopyPlan::Direct => (true, None),
+                fetchguard::CopyPlan::AfterFence(wf) => (true, Some(wf)),
+                fetchguard::CopyPlan::UseDrawingQueue => (false, None),
+            }
+        } else {
+            (false, None)
+        };
         // On the copy queue a later flight may be at a piece while it is
         // fetched (not since `fetchguard`, unless it writes what it did not
         // declare): the pieces come down whole, to be hashed.
@@ -5973,6 +5987,9 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    if let Some(wf) = wait_drawing {
+                        queue.Wait(&self.fence, wf)?;
+                    }
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
@@ -7255,6 +7272,9 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            if let Some(writes) = card.as_ref().and_then(|c| c.writes.as_ref()) {
+                writes.set_fence(*submitted);
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
