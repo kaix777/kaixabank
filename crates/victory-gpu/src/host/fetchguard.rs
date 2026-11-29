@@ -278,12 +278,16 @@ pub(super) fn plan_copy<'a>(
                 }
             }
         }
+        let meaningful_ahead =
+            tail_fence.saturating_sub(max_wait) >= 2 && max_wait.saturating_sub(completed).saturating_mul(2) <= tail_fence.saturating_sub(completed);
         if pending || max_wait >= tail_fence {
             CopyPlan::UseDrawingQueue
         } else if max_wait == 0 {
             CopyPlan::Direct
-        } else {
+        } else if meaningful_ahead {
             CopyPlan::AfterFence(max_wait)
+        } else {
+            CopyPlan::UseDrawingQueue
         }
     } else {
         CopyPlan::UseDrawingQueue
