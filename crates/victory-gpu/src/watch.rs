@@ -2302,6 +2302,11 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Whether `[at, at + len)` intersects any known view allocation (`VIEWS`).
+pub(crate) fn has_views(at: usize, len: usize) -> bool {
+    len != 0 && VIEWS.any(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK))
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
@@ -3852,7 +3857,7 @@ thread_local! {
 
 /// For [`again_after_change`]: to be asked before what may fail.
 pub(crate) fn changes() -> u64 {
-    CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// `f` failed to read or write title memory, at some time since [`changes`]

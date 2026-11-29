@@ -5598,13 +5598,17 @@ impl Host {
         // results go behind those of plans still in the air.
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
+            let mut spans: Vec<(usize, usize)> = Vec::with_capacity(ranges.len().max(1));
+            if ranges.len() <= 1 {
+                spans.extend_from_slice(ranges);
+            } else {
+                let mut sorted = ranges.clone();
+                sorted.sort_unstable();
+                for (from, to) in sorted {
+                    match spans.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => spans.push((from, to)),
+                    }
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
@@ -9076,7 +9080,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_written_range(dst, dst + len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -9121,7 +9125,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_written_range(p.dst, p.dst + p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -9460,6 +9464,8 @@ struct Batch {
     /// Hot 1-slot cache for the most recently hit `(copy_key, from, to)` in `ahead`,
     /// avoiding repeated HashMap lookups for consecutive `Step::Refresh` on the 174 MB heap.
     last_ahead: (usize, usize, usize),
+    /// Hot 1-slot cache for the most recently pushed `(copy_key, refreshes_idx)`.
+    last_index: (usize, usize),
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9876,14 +9882,22 @@ impl Batch {
             return;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_PUSHED);
+        if self.last_index.0 == key {
+            let r = &mut self.refreshes[self.last_index.1];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
+            return;
+        }
         match self.index.get(&key) {
             Some(&at) => {
+                self.last_index = (key, at);
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push((shadow.clone(), address, end));
+                self.last_index = (key, at);
             }
         }
     }
@@ -9903,6 +9917,7 @@ impl Batch {
         let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_index = (0, 0);
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -9953,7 +9968,23 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
+        self.last_index = (0, 0);
         self.textures.clear();
+    }
+
+    /// Scoped [`title_written`] when the write only modifies `[from, to)` and
+    /// does not intersect any view-aliased region, preserving non-overlapping
+    /// `refresh_front` entries across mid-submission CPU copies.
+    fn title_written_range(&mut self, from: usize, to: usize) {
+        self.flush();
+        self.last_ahead = (0, 0, 0);
+        self.last_index = (0, 0);
+        self.textures.clear();
+        if crate::watch::has_views(from, to.saturating_sub(from)) {
+            self.ahead.clear();
+        } else {
+            self.ahead.retain(|_, &mut (a, b)| b <= from || a >= to);
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10100,6 +10131,11 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        if many && spans.len() > 1 {
+            // Schedule largest buffer spans first so worker cores stay balanced
+            // without hitting a long single-thread tail at the end.
+            spans.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 - s.1));
+        }
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -10223,6 +10259,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_index = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }
