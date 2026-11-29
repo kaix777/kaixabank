@@ -28,8 +28,8 @@
 //! or waits for the fetch.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Fence};
 
@@ -74,6 +74,9 @@ struct Guard {
     /// By copy ([`crate::shadow::Shadow::id`]): active 64 KiB-aligned byte
     /// ranges written on the card by submissions not done yet, with refcounts.
     writers: HashMap<u64, HashMap<Span, u32>>,
+    /// Per-submission active write spans paired with the drawing-queue fence
+    /// signaled once that submission completes on the card.
+    active: Vec<Arc<ActiveWrite>>,
     /// By copy: byte ranges of the fetch on the copy queue, the fence it
     /// signals and the value.
     fetching: HashMap<u64, Vec<Span>>,
@@ -90,13 +93,24 @@ static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
 /// to the drawing queue instead, waits of the drawing queue for a fetch.
 pub(super) static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+struct ActiveWrite {
+    spans: Vec<(u64, Vec<Span>)>,
+    /// Drawing-queue fence value signaled after this submission (`u64::MAX`
+    /// while still being encoded prior to `Signal`).
+    fence: AtomicU64,
+}
+
 /// The copies and byte spans one submission writes on the card, counted until it is
 /// dropped.
-pub(super) struct Writes(Vec<(u64, Vec<Span>)>);
+pub(super) struct Writes(Arc<ActiveWrite>);
 
 impl Writes {
     pub(super) fn spans(&self) -> &[(u64, Vec<Span>)] {
-        &self.0
+        &self.0.spans
+    }
+
+    pub(super) fn set_fence(&self, fence: u64) {
+        self.0.fence.store(fence, Release);
     }
 }
 
@@ -106,7 +120,8 @@ impl Drop for Writes {
         let Some(guard) = guard.as_mut() else {
             return;
         };
-        for (id, spans) in &self.0 {
+        guard.active.retain(|w| !Arc::ptr_eq(w, &self.0));
+        for (id, spans) in &self.0.spans {
             let Some(active) = guard.writers.get_mut(id) else {
                 continue;
             };
@@ -169,20 +184,48 @@ pub(super) fn writing(drawing: &ID3D12CommandQueue, raw_spans: Vec<(u64, u64, u6
             super::fail(format_args!("the drawing queue could not wait for a fetch on the copy queue"));
         }
     }
-    Writes(normalized)
+    let active = Arc::new(ActiveWrite {
+        spans: normalized,
+        fence: AtomicU64::new(u64::MAX),
+    });
+    guard.active.push(active.clone());
+    Writes(active)
 }
 
-/// A fetch of `(shadow_id, from, to)` pieces for the flights whose plans'
-/// counts are `landing`: whether it may go to the copy queue. If so its byte
-/// spans are named here, with the value it will signal on `fence`; else a
-/// submission still in the air writes an overlapping 64 KiB block, and it goes
-/// to the drawing queue.
-pub(super) fn may_copy<'a>(
+/// How [`may_copy`] / [`plan_copy`] schedules a fetch of `CardPlan` pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyPlan {
+    /// Run directly on the copy queue; no overlapping active writer on the GPU.
+    Direct,
+    /// Run on the copy queue after waiting for `fence` on the drawing queue.
+    AfterFence(u64),
+    /// Fall back to the drawing queue (overlap reaches tail or fence not yet known).
+    UseDrawingQueue,
+}
+
+fn any_span_overlap(a: &[(u64, Vec<Span>)], fetch_by_id: &HashMap<u64, Vec<Span>>) -> bool {
+    a.iter().any(|(id, w_spans)| {
+        fetch_by_id
+            .get(id)
+            .is_some_and(|f_spans| w_spans.iter().any(|&w| f_spans.iter().any(|&f| spans_overlap(w, f))))
+    })
+}
+
+/// Plans a fetch of `(shadow_id, from, to)` pieces for the flights whose plans'
+/// counts are `landing`.
+///
+/// When non-`landing` active writers overlap `pieces` only at earlier drawing-queue
+/// fences (`< tail_fence`) and have already submitted their `Signal`, returns
+/// [`CopyPlan::AfterFence`] so the copy queue waits only for that writer instead of
+/// falling behind unrelated later flights on the drawing queue. If all conflicting
+/// writers have already completed on `drawing_fence`, returns [`CopyPlan::Direct`].
+pub(super) fn plan_copy<'a>(
     pieces: impl Iterator<Item = (u64, u64, u64)>,
     landing: impl Iterator<Item = &'a Writes>,
-    fence: &ID3D12Fence,
+    drawing_fence: Option<(&ID3D12Fence, u64)>,
+    copy_fence: &ID3D12Fence,
     value: u64,
-) -> bool {
+) -> CopyPlan {
     let mut fetch_by_id: HashMap<u64, Vec<Span>> = HashMap::new();
     for (id, from, to) in pieces {
         fetch_by_id.entry(id).or_default().push(align_span(from, to));
@@ -191,7 +234,9 @@ pub(super) fn may_copy<'a>(
         merge_spans(spans);
     }
     let mut ours: HashMap<u64, HashMap<Span, u32>> = HashMap::new();
+    let mut ours_ptrs: Vec<*const ActiveWrite> = Vec::new();
     for writes in landing {
+        ours_ptrs.push(Arc::as_ptr(&writes.0));
         for (id, spans) in writes.spans() {
             let entry = ours.entry(*id).or_default();
             for &span in spans {
@@ -211,15 +256,58 @@ pub(super) fn may_copy<'a>(
             total > our_count && f_spans.iter().any(|&f| spans_overlap(w_span, f))
         })
     });
-    if others {
+    let plan = if !others {
+        CopyPlan::Direct
+    } else if let Some((d_fence, tail_fence)) = drawing_fence {
+        // SAFETY: plain lock-free query on a live fence.
+        let completed = unsafe { d_fence.GetCompletedValue() };
+        let mut max_wait = 0u64;
+        let mut pending = false;
+        for w in &guard.active {
+            if ours_ptrs.contains(&Arc::as_ptr(w)) {
+                continue;
+            }
+            if any_span_overlap(&w.spans, &fetch_by_id) {
+                let f = w.fence.load(Acquire);
+                if f == u64::MAX {
+                    pending = true;
+                    break;
+                }
+                if f > completed {
+                    max_wait = max_wait.max(f);
+                }
+            }
+        }
+        if pending || max_wait >= tail_fence {
+            CopyPlan::UseDrawingQueue
+        } else if max_wait == 0 {
+            CopyPlan::Direct
+        } else {
+            CopyPlan::AfterFence(max_wait)
+        }
+    } else {
+        CopyPlan::UseDrawingQueue
+    };
+    if matches!(plan, CopyPlan::UseDrawingQueue) {
         STATS[1].fetch_add(1, Relaxed);
-        return false;
+        return plan;
     }
     guard.fetching = fetch_by_id;
-    guard.fence = Some(fence.clone());
+    guard.fence = Some(copy_fence.clone());
     guard.value = value;
     STATS[0].fetch_add(1, Relaxed);
-    true
+    plan
+}
+
+/// Test helper matching legacy boolean behavior (without drawing-fence wait optimization).
+#[cfg(test)]
+pub(super) fn may_copy<'a>(
+    pieces: impl Iterator<Item = (u64, u64, u64)>,
+    landing: impl Iterator<Item = &'a Writes>,
+    fence: &ID3D12Fence,
+    value: u64,
+) -> bool {
+    matches!(plan_copy(pieces, landing, None, fence, value), CopyPlan::Direct)
 }
 
 /// The fetch that signals `value` has run.
@@ -238,12 +326,15 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// Counts come and go with the submissions; a fetch of a copy a
     /// submission in the air writes in an overlapping byte range is refused,
     /// while disjoint 64 KiB ranges in the same shadow buffer proceed on the
     /// copy queue without blocking on the drawing queue.
     #[test]
     fn a_fetch_goes_to_the_copy_queue_only_when_nothing_in_the_air_writes_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = super::super::host() else {
             return;
         };
@@ -284,5 +375,46 @@ mod tests {
         drop((landing, disjoint, during));
         assert!(!GUARD.lock().unwrap().as_ref().unwrap().writers.contains_key(&a));
         assert!(!GUARD.lock().unwrap().as_ref().unwrap().writers.contains_key(&b));
+    }
+
+    #[test]
+    fn copy_queue_waits_for_earlier_writer_fence_without_blocking_on_tail() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = super::super::host() else {
+            return;
+        };
+        // SAFETY: plain object creation.
+        let draw_fence: ID3D12Fence = unsafe { host.device.CreateFence(10, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let copy_fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let (a, b) = (u64::MAX - 9, u64::MAX - 10);
+        let landing = writing(&host.queue, vec![(a, 0, 4096)]);
+        let finished_early = writing(&host.queue, vec![(a, 0, 4096)]);
+        finished_early.set_fence(10); // already <= completed (10)
+        assert_eq!(
+            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 1),
+            CopyPlan::Direct,
+            "finished active writer does not stall copy queue"
+        );
+        fetched(1);
+
+        let mid_writer = writing(&host.queue, vec![(a, 0, 4096)]);
+        mid_writer.set_fence(14);
+        let tail_other = writing(&host.queue, vec![(b, 0, 4096)]);
+        tail_other.set_fence(20);
+        assert_eq!(
+            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 2),
+            CopyPlan::AfterFence(14),
+            "overlapping writer at earlier fence schedules Wait(14) on copy queue instead of falling to tail 20"
+        );
+        fetched(2);
+
+        let tail_writer = writing(&host.queue, vec![(a, 0, 4096)]);
+        tail_writer.set_fence(20);
+        assert_eq!(
+            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 3),
+            CopyPlan::UseDrawingQueue,
+            "overlapping writer at tail falls back to drawing queue"
+        );
+        drop((landing, finished_early, mid_writer, tail_other, tail_writer));
     }
 }

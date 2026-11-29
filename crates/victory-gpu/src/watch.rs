@@ -1671,7 +1671,7 @@ impl Claims {
         while !BUSY.try_set(block) {
             tries += 1;
             spun += 1;
-            if tries < 16 {
+            if tries < 12 {
                 std::hint::spin_loop();
             } else {
                 // Another thread's `VirtualProtect` of the block.
@@ -1697,7 +1697,7 @@ impl Claims {
             while !BUSY.try_set(block) {
                 tries += 1;
                 spun += 1;
-                if tries < 64 {
+                if tries < 12 {
                     std::hint::spin_loop();
                 } else {
                     // Another thread's `VirtualProtect` of the block.
