@@ -3466,7 +3466,7 @@ pub(crate) fn let_go_idle() {
     });
     let vram_emergency = vram_critical
         || vmem.is_some_and(|[v_budget, v_used, ..]| {
-            let line = (crate::residency::vram_policy().texture_keep_percent + 4).min(96);
+            let line = (crate::residency::base_texture_keep_percent() + 4).min(96);
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
         });
     let vram_idle_ms = if vram_critical {

@@ -121,8 +121,8 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled at a byte offset in it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -815,8 +815,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer and byte offset inside it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1123,7 +1123,7 @@ impl Host {
                     crate::phase2_prof::inc(crate::phase2_prof::c::CS_FILLS);
                     match targets[i].take() {
                         Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                        Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                        Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                         None => continue,
                     }
                 }
@@ -1150,10 +1150,10 @@ impl Host {
             let fits_width = |width: u64, offset: u64| offset.checked_add(len).is_some_and(|end| end <= width);
             let valid_destination = match &op.to {
                 To::Copy(to, dst) => fits_width(to.width(), to.offset(*dst as u64)),
-                To::Buffer(buffer) => {
+                To::Buffer(buffer, offset) => {
                     // SAFETY: ops retains the resource throughout this check.
                     let width = unsafe { buffer.GetDesc() }.Width;
-                    fits_width(width, 0)
+                    fits_width(width, *offset)
                 }
                 To::Slot(..) => true,
             };
@@ -1209,7 +1209,7 @@ impl Host {
                     }
                     match &op.to {
                         To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                        To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                         To::Slot(..) => {}
                     }
                 }

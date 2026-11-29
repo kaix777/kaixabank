@@ -546,7 +546,7 @@ pub(crate) fn vram_policy() -> VramPolicy {
 /// Effective texture-cache keep watermark (% of local VRAM budget):
 /// explicit `VICTORY_TEXTURE_KEEP_PERCENT=<40..95>` overrides, while unset or
 /// `"auto"` uses [`vram_policy`].
-fn base_texture_keep_percent() -> u64 {
+pub(crate) fn base_texture_keep_percent() -> u64 {
     static PCT: OnceLock<u64> = OnceLock::new();
     *PCT.get_or_init(|| {
         env_override_u64("VICTORY_TEXTURE_KEEP_PERCENT")
@@ -562,6 +562,7 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
     const URGENT_MS: u64 = 1_200;
+    const OVER_BUDGET_MS: u64 = 500;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
@@ -582,10 +583,14 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
         (IDLE_MS, used - share(k.saturating_sub(4)))
     } else if used < share(urgent_pct) {
         (SHORT_MS, used - share(k.saturating_sub(7)))
-    } else {
+    } else if used < budget {
         // Near `resource::room()` closure (~94–96%): trim stale textures much
         // sooner so world streaming keeps flowing instead of stalling on `!room`.
         (URGENT_MS, used - share(k.saturating_sub(10)))
+    } else {
+        // At/above DXGI budget (>=100%): reclaim anything unused for 500 ms so
+        // non-texture VRAM growth cannot permanently lock `room()` closed.
+        (OVER_BUDGET_MS, used - share(k.saturating_sub(12)))
     }
 }
 
@@ -720,6 +725,8 @@ mod tests {
         assert_eq!(vram_keep_for(budget, 14_200 * MIB, 80, Some(10 * GIB)).0, 3_000);
         // Urgent tier near `room()` closure (>=95% VRAM) drops idle window to 1,200 ms.
         assert_eq!(vram_keep_for(budget, 14_800 * MIB, 80, Some(10 * GIB)).0, 1_200);
+        // Over DXGI budget (>=100% VRAM) drops idle window to 500 ms.
+        assert_eq!(vram_keep_for(budget, budget + MIB, 80, Some(10 * GIB)).0, 500);
         // 16 GB RAM hosts do not false-latch pool wipes on Windows standby dips when commit >= 3.5 GiB
         assert!(!next_pressure_for_host(false, 768 * MIB, 6 * GIB, 16 * GIB));
         assert!(!next_pressure_for_host(false, 362 * MIB, 5594 * MIB, 16 * GIB));

@@ -1806,6 +1806,9 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Shared CPU/GPU scratch chunks used by `fill_scratch` when `VICTORY_CARD_STEPS=2`
+    /// so unaligned root CBV fills can execute on the card instead of settling flights.
+    shared_scratch: Mutex<Scratch>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -2534,14 +2537,26 @@ struct Scratch {
     chunks: Vec<(Chunk, u64)>,
     current: usize,
     used: u64,
+    shared: bool,
 }
 
-// SAFETY: the chunk pointers are persistent mappings of upload buffers.
+impl Scratch {
+    fn shared() -> Self {
+        Scratch {
+            chunks: Vec::new(),
+            current: 0,
+            used: 0,
+            shared: true,
+        }
+    }
+}
+
+// SAFETY: the chunk pointers are persistent mappings of upload/shared buffers.
 unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.chunks));
+        give_chunks(std::mem::take(&mut self.chunks), self.shared);
     }
 }
 
@@ -2625,21 +2640,26 @@ impl<T> Spare<T> {
     }
 }
 
-/// Scratch chunks no list holds.
+/// Scratch chunks no list holds (`SPARE` for upload chunks, `SPARE_SHARED` for card-writable chunks).
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE_SHARED: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+fn spare_for(shared: bool) -> &'static Mutex<Spare<Chunk>> {
+    if shared { &SPARE_SHARED } else { &SPARE }
+}
+
+/// A scratch chunk of `size` bytes: one kept or a new one.
+fn take_chunk(host: &Host, size: u64, shared: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = spare_for(shared).lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+    name(&buffer, || if shared { "list shared scratch".into() } else { "list scratch".into() });
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
@@ -2651,13 +2671,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`spare_most`] and
 /// without the pool.
-fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+fn give_chunks(chunks: Vec<(Chunk, u64)>, shared: bool) {
     if chunks.is_empty() {
         return;
     }
     let mut freed = Vec::new();
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = spare_for(shared).lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
                 spare.give(chunk, size, spare_most())
@@ -2683,21 +2703,23 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Releases cached scratch chunks when the system is short of memory.
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    for shared in [false, true] {
+        let freed: Vec<(Chunk, u64)> = {
+            let mut spare = spare_for(shared).lock().unwrap_or_else(|e| e.into_inner());
+            if spare.kept.is_empty() {
+                continue;
+            }
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        };
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(freed);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -5204,6 +5226,7 @@ impl Host {
             list: rec::Rec::new(list),
             deferred: Mutex::default(),
             scratch: Mutex::default(),
+            shared_scratch: Mutex::new(Scratch::shared()),
             states: Mutex::default(),
             twins: Mutex::default(),
             prelude,
@@ -7958,13 +7981,14 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
-            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for target in [&self.scratch, &self.shared_scratch] {
+            let mut scratch = target.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
-            if scratch_pool() {
-                give_chunks(std::mem::take(&mut scratch.chunks));
+            if scratch_pool() && !scratch.chunks.is_empty() {
+                let shared = scratch.shared;
+                give_chunks(std::mem::take(&mut scratch.chunks), shared);
             }
         }
         {
@@ -8654,6 +8678,19 @@ impl HostList {
         if known.is_some() {
             return known;
         }
+        if card_steps::stage() > 1 && len <= SCRATCH_CHUNK {
+            let (buffer, at, data) = self.scratch_in(&self.shared_scratch, len)?;
+            // SAFETY: a live shared buffer allocated by `take_chunk`.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+            self.deferred().copies.push(Step::Fill(
+                data as usize,
+                src as usize,
+                len as usize,
+                Some(card_steps::FillTo::Buffer(buffer, at)),
+            ));
+            self.deferred().filled.insert(key, gpu);
+            return Some(gpu);
+        }
         let (gpu, to) = self.scratch(len)?;
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
@@ -8671,7 +8708,7 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), 0));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
@@ -8760,11 +8797,15 @@ impl HostList {
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_in(&self.scratch, len)
+    }
+
+    fn scratch_in(&self, target: &Mutex<Scratch>, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = target.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = if s.shared { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -8780,7 +8821,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let chunk = take_chunk(host, size, s.shared)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8793,8 +8834,9 @@ impl HostList {
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none while lists share their chunks).
     pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.1).sum()
+        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner()).chunks.iter().map(|c| c.1).sum::<u64>();
+        let shared = self.shared_scratch.lock().unwrap_or_else(|e| e.into_inner()).chunks.iter().map(|c| c.1).sum::<u64>();
+        scratch + shared
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
