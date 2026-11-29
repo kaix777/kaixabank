@@ -130,7 +130,7 @@ fn kept() -> u64 {
         Some(mb) => mb.saturating_mul(1 << 20),
         None if on_card() => 256 << 20,
         None if crate::residency::limited_host_ram() => 256 << 20,
-        None => 768 << 20,
+        None => 1024 << 20,
     }
 }
 
