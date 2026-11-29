@@ -286,3 +286,26 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
 4. **Mapeo dinámico en `Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
    - Cambia `VICTORY_MAP_THREADS=1` -> **`auto`** (histéresis `Busy` en `xmem.rs`: 1 hilo en reposo, ráfagas multi-hilo al cargar zonas), sin modificar ningún presupuesto de VRAM ni de texturas, ni tocar `Balanced`, `Win11_7800XT_Quality_RT`, `1920x1080` ni `PORT_CBV=0`.
 - Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-gpu --lib -- front_tests:: shadow:: watch:: framegen:: wc:: merge_piece_tests:: detile_retry:: prelude_upload_tests:: upq::tests:: present_status_tests:: land:: upload:: queue::behind::tests:: placed_lookup_checks_the_description_on_cached_address_hits` (123 passed, 0 failed, 2 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.41 MB, SHA-256 `626B9859A200A534F3797B212159D2EC22ACC4393BB673AFB701ADA8F717F141`).
+
+### Bloque 12 — Pacing GPU de Frame Generation (desacople de `FINISHED`), `allow_async` / reset en hitches y eliminación de tormenta `CreateCommittedResource` en zonas densas (Completado)
+
+#### Diagnóstico sobre `RAZDA4A-XEN-run\logs\last_run.log` (37,635 líneas en `9b0d7d7`)
+- **Efectos del Bloque 11 medidos en conducción:** `run_def` bajó de `6.14 ms` a **`2.91–3.17 ms`** (`push=55` en `badd/f` frente a `9,551`), `ref_front` bajó a **`5.99–7.32 ms`** en conducción normal (`10.12–14.06 ms` en zonas densas) y `card_bef` a **`3.20–3.59 ms`** en marcha normal.
+- **Tirones en Frame Generation / `present_planes` (`host.rs`, `framegen.rs`, `PHASE2_PACING_STREAM`):**
+  - El tope `MAX_FRAMEGEN_AHEAD=2` esperaba por **`FINISHED`** (`host.rs:11584`), que solo avanza tras aterrizar los readbacks CPU en `victory-relay` (`PHASE2_SYNC_RELAY: land=25.39–58.32 ms`, `rb=14.50–46.11 ms`), doblando el jitter (`avg=26.46–39.35 ms`, `p95=65.87–96.17 ms`, `max=150.98 ms`, `present pacing p95=105–134 ms`) e introduciendo ráfagas irregulares en `3.1.7`.
+  - Además `Configure.allow_async=false` serializaba el flujo óptico de `3.1.6` sobre la cola 3D y `Prepare.reset` quedaba en `false` durante saltos de frame `> 135 ms`.
+- **Tormenta de asignaciones en zonas densas (`PHASE2_LEAKS`, `PHASE2_DEEP`, `PHASE2_CARD`):**
+  - `churn5s[up=+3,605 (4,692 MB)]` y **`d3d[alloc=67.03–136.81 ms (51.3–77.2c, 62.9–78.6 MB)]` por frame**, alcanzando `235.85 ms (118.1c)` en el tirón `#5412` (`card_bef=29.06 ms`, `send[mem=16.30 ms]`), causado por `upload_pool_budget=128 MiB`, `VICTORY_SCRATCH_SPARE_MB=16` y `VICTORY_STAGING_IDLE_MS=1000` / `VICTORY_WINDOW_IDLE_MS=2500` en 32 GB RAM.
+- **Avisos del log:** `WARN victory_gpu::draw: changed after its upload...` (~175 avisos, exclusivamente en texturas aliadas `blocks_shown_elsewhere=6..127` ya re-encoladas cada <=4 frames), 12 avisos de fallback `port_descriptors` (`writer=title+0x18849c`, resueltos al vuelo) y `0` `ERROR`, con VRAM sana (`refused_no_room=0`, `null_no_room=0`, `vram=13,696/14,624 MB`).
+
+#### Cambios implementados en Bloque 12
+1. **`crates/victory-gpu/src/host.rs` (`execute_own_with_fence`, `Presenter.ahead`, `present_planes`):**
+   - Guarda `(HostList, flown, gpu_fence)` en `p.ahead` y limita la cola GPU de Frame Gen (`MAX_FRAMEGEN_AHEAD=2`) esperando **únicamente al fence GPU (`self.fence`)** mediante evento reutilizable, nunca a `FINISHED`/`victory-relay`, manteniendo un anillo de hasta `8` listas (`MAX_PRESENT_LISTS=8`) para `flown <= finished`.
+2. **`crates/victory-gpu/src/framegen.rs` (`async_enabled`, `config`, `prepare`):**
+   - Habilita `allow_async` por defecto (`VICTORY_FRAMEGEN_ASYNC=0` lo desactiva) para ejecutar flujo óptico en compute asíncrono en RDNA 3.
+   - Activa `reset = true` y acota `time_ms` a `[1.0, 135.0]` ante `frame_time_ms` no finito, `<= 0` o picos `> 135 ms`, evitando arrastre de artefactos tras hitches.
+3. **`crates/victory-gpu/src/host.rs` & `crates/victory-gpu/src/host/send.rs` (`upload_pool_budget`, `send::kept`):**
+   - Sube `upload_pool_budget()` de `128 MiB` a **`384 MiB`** y `send::kept()` de `768 MiB` a **`1024 MiB`** en equipos con `>20 GiB` RAM (`!limited_host_ram()`), reduciendo `CreateCommittedResource` y bloqueos `send[mem]` en transiciones densas sin tocar presupuestos VRAM.
+4. **Reutilización de búferes de subida en `Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
+   - Sube únicamente `VICTORY_STAGING_IDLE_MS=8000`, `VICTORY_WINDOW_IDLE_MS=8000` y `VICTORY_SCRATCH_SPARE_MB=256`, manteniendo intactos todos los presupuestos de VRAM/texturas, `Balanced`, `Win11_7800XT_Quality_RT`, `1920x1080` y `PORT_CBV=0`.
+- Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-gpu --lib -- card_steps:: framegen:: wc:: merge_piece_tests:: detile_retry:: prelude_upload_tests:: upq::tests:: present_status_tests:: land:: upload:: queue::behind::tests:: placed_lookup_checks_the_description_on_cached_address_hits` (45 passed, 0 failed, 2 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.42 MB, SHA-256 `A009D92DA7F481D3E82C8000F4537B8B45A7BF6978DB443EE65CF1E7DA74F4F7`).

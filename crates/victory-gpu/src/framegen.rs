@@ -453,6 +453,12 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     code
 }
 
+/// Whether frame generation uses async compute (`VICTORY_FRAMEGEN_ASYNC=0` disables).
+fn async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ASYNC").is_none_or(|v| v != "0"))
+}
+
 /// Whether HUD-less scene capture is passed to FidelityFX Frame Generation
 /// (`VICTORY_FRAMEGEN_HUDLESS=0` disables it for A/B comparison).
 fn hudless_enabled() -> bool {
@@ -710,7 +716,7 @@ impl Presentation {
             generate_callback: generator.map(|_| generate as Callback),
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
-            allow_async: false,
+            allow_async: armed && async_enabled(),
             hudless,
             flags: 0,
             only_generated: false,
@@ -787,7 +793,15 @@ impl Presentation {
             self.disable(chain);
             return false;
         }
-        let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
+        let bad_dt = !input.frame.frame_time_ms.is_finite()
+            || input.frame.frame_time_ms <= 0.0
+            || input.frame.frame_time_ms > 135.0;
+        let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || bad_dt;
+        let time_ms = if input.frame.frame_time_ms.is_finite() {
+            input.frame.frame_time_ms.clamp(1.0, 135.0)
+        } else {
+            16.667
+        };
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
@@ -805,7 +819,7 @@ impl Presentation {
             render: input.frame.render,
             jitter: input.frame.jitter,
             scale: input.frame.motion_scale,
-            time_ms: input.frame.frame_time_ms,
+            time_ms,
             reset,
             camera: input.frame.camera,
             depth,

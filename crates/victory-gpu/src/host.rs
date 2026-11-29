@@ -2997,7 +2997,7 @@ fn upload_pool_budget() -> u64 {
     } else if crate::residency::limited_host_ram() {
         64 << 20
     } else {
-        128 << 20
+        384 << 20
     }
 }
 
@@ -6593,14 +6593,22 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_with_fence(list).0
+    }
+
+    /// [`execute_own`] also returning the submission's GPU fence value so callers
+    /// can bound device queue depth independently of async CPU readback landing.
+    fn execute_own_with_fence(&self, list: &HostList) -> (u64, u64) {
         late_threads();
         // Present's own copy/compose/panel list never reads the title's placed
         // descriptor heaps, so skip the redundant descriptor-heap sync round.
         let Some((submitted, sent)) = self.submit_with(&[list], &[], true, false) else {
-            return 0;
+            return (0, 0);
         };
         let number = sent.number;
+        let gpu_fence = *submitted;
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, seq, .. } = &mut *line;
@@ -6612,7 +6620,7 @@ impl Host {
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += 1;
-            *target = *submitted;
+            *target = gpu_fence;
             let added_writes = sent.writes.len() as u64;
             items.push(Late::Run(Flight {
                 number,
@@ -6631,7 +6639,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, gpu_fence)
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -10817,7 +10825,8 @@ struct Presenter {
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
-    ahead: Vec<(HostList, u64)>,
+    /// Lists the present uses when it is sent ahead: `(list, submission_number, gpu_fence)`.
+    ahead: Vec<(HostList, u64, u64)>,
     hwnd: HWND,
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
@@ -11568,18 +11577,56 @@ impl Host {
             // list it crashed a run freeing objects (`bury`) after 4 minutes.
             let read_now = read_now || (p.framegen.is_some() && !framegen_ahead());
             const MAX_FRAMEGEN_AHEAD: usize = 2;
+            const MAX_PRESENT_LISTS: usize = 8;
             let slot = if late_free_present() && !read_now {
+                // Bound GPU-in-flight presents strictly on the device fence so
+                // FidelityFX FG never gets multi-frame bursts without stalling
+                // behind async CPU readbacks (`FINISHED` / `victory-relay`).
+                if p.framegen.is_some() {
+                    let completed = self.fence.GetCompletedValue();
+                    let active: Vec<u64> = p
+                        .ahead
+                        .iter()
+                        .filter(|&&(_, flown, fence)| flown != 0 && fence > completed)
+                        .map(|&(_, _, fence)| fence)
+                        .collect();
+                    if active.len() >= MAX_FRAMEGEN_AHEAD {
+                        let mut sorted = active;
+                        sorted.sort_unstable();
+                        let wait_fence = sorted[sorted.len() - MAX_FRAMEGEN_AHEAD];
+                        static EVENT: OnceLock<usize> = OnceLock::new();
+                        let ev = *EVENT.get_or_init(|| {
+                            CreateEventW(None, false, false, None)
+                                .map(|h| h.0 as usize)
+                                .unwrap_or(0)
+                        });
+                        if ev != 0 {
+                            if self.fence.SetEventOnCompletion(wait_fence, HANDLE(ev as *mut _)).is_ok() {
+                                WaitForSingleObject(HANDLE(ev as *mut _), INFINITE);
+                            }
+                        } else {
+                            while self.fence.GetCompletedValue() < wait_fence {
+                                std::thread::yield_now();
+                            }
+                        }
+                    }
+                }
                 let finished = FINISHED.load(Ordering::Acquire);
-                if let Some(i) = p.ahead.iter().position(|(_, flown)| *flown <= finished) {
+                if let Some(i) = p.ahead.iter().position(|(_, flown, _)| *flown <= finished) {
                     Some(i)
-                } else if p.framegen.is_some() && p.ahead.len() >= MAX_FRAMEGEN_AHEAD {
-                    let (i, oldest) = p
+                } else if p.ahead.len() < MAX_PRESENT_LISTS {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.ahead.push((list, 0, 0));
+                    Some(p.ahead.len() - 1)
+                } else {
+                    let (i, oldest, _) = p
                         .ahead
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, (_, flown))| *flown)
-                        .map(|(i, (_, flown))| (i, *flown))
-                        .expect("MAX_FRAMEGEN_AHEAD > 0");
+                        .min_by_key(|(_, (_, flown, _))| *flown)
+                        .map(|(i, (_, flown, fence))| (i, *flown, *fence))
+                        .expect("MAX_PRESENT_LISTS > 0");
                     if relay() {
                         relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     } else {
@@ -11587,11 +11634,6 @@ impl Host {
                         self.settle(&mut submitted, WHY_SYNC);
                     }
                     Some(i)
-                } else {
-                    let list = self.new_list().ok()?;
-                    list.close();
-                    p.ahead.push((list, 0));
-                    Some(p.ahead.len() - 1)
                 }
             } else {
                 None
@@ -11741,8 +11783,9 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let (flown, gpu_fence) = self.execute_own_with_fence(copy);
                     p.ahead[i].1 = flown;
+                    p.ahead[i].2 = gpu_fence;
                     flown
                 }
                 None => {
