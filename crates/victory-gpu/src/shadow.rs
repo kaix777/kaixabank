@@ -43,11 +43,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Up to eight ranges of title memory taken whole (slot 0: largest seen,
+    /// slots 1..8: recent sub-ranges round-robin) and the asking after which
+    /// each was ([`Shadow::copy_stale`]). Locked inside `copied`'s lock.
+    ranged: Mutex<RangedCache>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -380,8 +379,16 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Small fixed cache of sub-ranges refreshed whole inside a [`Shadow`].
+#[derive(Default)]
+struct RangedCache {
+    slots: [(usize, usize, u64); 8],
+    next: usize,
+}
+
+/// The copies in the card's memory, with their title `[start, end)` bounds
+/// for O(overlapping) filtering in [`send_copied`].
+static CARDED: Mutex<Vec<(std::sync::Weak<Shadow>, usize, usize)>> = Mutex::new(Vec::new());
 /// Subset of [`CARDED`] that actually received dirty ranges since the last
 /// [`card_dirty`] drain, avoiding an O(4,900+) `Weak::upgrade` scan on every
 /// submission.
@@ -392,12 +399,14 @@ static DIRTY_CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new()
 fn register_carded(shadow: &Arc<Shadow>) {
     let weak = Arc::downgrade(shadow);
     let _ = shadow.self_weak.set(weak.clone());
+    let start = shadow.start as usize;
+    let end = start.saturating_add(shadow.len as usize);
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     // Lazily prune dead weak entries when the vec grows large.
     if carded.len() >= 1024 && carded.len().is_multiple_of(512) {
-        carded.retain(|w| w.strong_count() > 0);
+        carded.retain(|(w, _, _)| w.strong_count() > 0);
     }
-    carded.push(weak);
+    carded.push((weak, start, end));
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -420,7 +429,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(w, _, _)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -838,7 +847,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > (512 << 10) && (copies.len() >= 2 || bytes > 4 << 20) {
-        wide(copy_jobs(copies));
+        wide(copy_jobs_sized(copies, 256 << 10));
         return;
     }
     for (src, dst, len) in copies {
@@ -852,9 +861,18 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let dst_end = dst.saturating_add(len);
+    let hits: Vec<Arc<Shadow>> = {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded
+            .iter()
+            .filter(|&&(_, start, end)| dst < end && dst_end > start)
+            .filter_map(|(w, _, _)| w.upgrade())
+            .collect()
+    };
+    for shadow in hits {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst_end.min(end));
         if from >= to {
             continue;
         }
@@ -868,7 +886,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(w, _, _)| w.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1913,10 +1931,24 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_wide() -> bool {
+    IN_WIDE.get()
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    struct ClearInWide(bool);
+    impl Drop for ClearInWide {
+        fn drop(&mut self) {
+            IN_WIDE.set(self.0);
+        }
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -1924,6 +1956,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
+                let _in_wide = ClearInWide(IN_WIDE.replace(true));
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -1958,6 +1991,12 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_sized(copies, WIDE_JOB)
+}
+
+/// `copies` (from, to, bytes) as pieces of work of about `chunk_bytes` each.
+fn copy_jobs_sized(copies: Vec<(usize, usize, usize)>, chunk_bytes: usize) -> Vec<Job> {
+    let chunk_bytes = chunk_bytes.max(1);
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1976,11 +2015,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (chunk_bytes - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= chunk_bytes {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -4129,6 +4168,26 @@ impl Shadow {
         }
     }
 
+    /// Marks `kept` dirty across all changed `(offset_from_base, len)` runs under
+    /// a single mutex acquisition per 64 KiB page.
+    fn changed_runs(&self, base: usize, runs: &[(usize, usize)]) {
+        if !keeps() || runs.is_empty() {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for &(a, len) in runs {
+            if len == 0 {
+                continue;
+            }
+            for piece in self.pieces(base + a, base + a + len) {
+                kept.0[piece] = false;
+            }
+        }
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -4557,7 +4616,7 @@ impl Shadow {
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged.slots.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4701,14 +4760,21 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
+            if to - from >= ranged.slots[0].1 - ranged.slots[0].0 {
+                ranged.slots[0] = (from, to, now);
+            } else {
+                let slot = 1 + (ranged.next % (ranged.slots.len() - 1));
+                ranged.slots[slot] = (from, to, now);
+                ranged.next = ranged.next.wrapping_add(1);
             }
         }
         bytes
@@ -4721,7 +4787,7 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < LONG || !crate::watch::light() || in_wide() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -4854,11 +4920,11 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
                 }
+                self.changed_runs(at - start, &runs);
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
