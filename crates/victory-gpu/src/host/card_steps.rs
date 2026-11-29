@@ -639,7 +639,7 @@ impl MappedCache {
         if lo >= hi {
             return;
         }
-        const MAX_REGIONS: usize = 512;
+        const MAX_REGIONS: usize = 2048;
         if self.regions.len() >= MAX_REGIONS {
             self.regions.clear();
         }
