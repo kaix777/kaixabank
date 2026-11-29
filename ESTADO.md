@@ -332,3 +332,26 @@ Contrastando los logs reales del barco (`logs\last_run.log` y `logs\bug_report_2
    - Activa `VICTORY_SYNC_FINE=1` y sincroniza `PIPELINE_WAIT_MS=16`, `PIPELINE_LOWEST=0`, `EARLY_TEXTURES_MS=12`, `TEXTURE_STAGE_MS=20` en el preset del repositorio.
    - `Balanced`, `Win11_7800XT_Quality_RT`, salida `1920x1080` y `PORT_CBV=0` permanecen intactos.
 - Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-formats --lib texture::` (19 passed, 0 failed), `cargo test --offline --locked -p victory-hle --lib -- xmem:: gameinput::` (29 passed, 0 failed, 1 ignored), `cargo test --offline --locked -p victory-gpu --lib -- fetchguard:: framegen:: wc:: merge_piece_tests:: detile_retry:: prelude_upload_tests:: upq::tests:: present_status_tests:: land:: upload:: queue::behind::tests:: placed_lookup_checks_the_description_on_cached_address_hits` (37 passed, 0 failed, 1 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.42 MB, SHA-256 `22B565365100E4CEC5949921B798AF4E81F683D17C09042B771B7F4470D1B283`).
+
+### Bloque 14 — Desbloqueo de streaming VRAM (`ROOM=96`), reducción de churn `d3d[alloc]`, cap de workers `dstorage` al arrancar y caché `MappedCache` (Completado)
+
+#### Diagnóstico sobre `RAZDA4A-XEN-run\logs\last_run.log` (56,939 líneas, `955cec2`)
+- **Validación del Bloque 13 y `ERROR`/`WARN`:** `0` `ERROR` reales en toda la sesión (391 `WARN`: 201 en texturas aliadas, 1 aviso puntual `os error 998` en `dstorage` al primer intento recuperado en retry, 1 `once!` por DSV menor que RTV y trazas throttled de `memory.rs` en página sin commit `0xb458d0000`). En `fetchguard`, los desvíos a la cola de dibujo cayeron de `2.5/f` a **`0.4–1.5/f`** (`4.2–6.9/f` en `copy_queue`), y `PHASE2_SUB` cayó a `late_blk = 5.05–7.46 ms`.
+- **Por qué había tirones al arrancar (`02:40:55..02:41:06`, `f=#5602 dt=3925 ms`):**
+  - Saturación inicial de CPU y fallos de página (`PHASE2_SYS`: `proc_cpu = 879.2%`, `304,733–362,103 faults/s`, con **`16` workers de `dstorage`** compitiendo con `victory-list-*`, `victory-wide-*`, `victory-land` y `pipeline`) + explosión de asignaciones iniciales (`churn5s[up=+189(1636MB) sh=+552(1861MB) card=+4360(2405MB)]`, `d3d[alloc=8057.4ms res=1070.3ms]`, `BUFFERS_R=57.562ms`, `cs=48.8–70.1ms` en `#5676/#5714` con limpieza del caché `MappedCache` a `MAX_REGIONS=512`).
+- **Por qué se cerró `room()` y subió `d3d[alloc]` en el recorrido:**
+  - Con `vram_budget_mb = 14,337–14,361 MB` y uso natural de `13,484–13,822 MB` (`94.0–96.2%`), bajar `VICTORY_TEXTURE_ROOM_PERCENT=93` (`13,355 MB`) dejó `resource::room()` cerrado durante ~12 minutos (`refused_no_room` escaló de `82,876` a **`2,638,071`**, `null_no_room = 44,575`, **`stream[drop/f = 180.6]`**).
+  - Bajar `WINDOW_IDLE_MS=2000`, `STAGING_IDLE_MS=4000`, `SCRATCH_SPARE_MB=192`, `WINDOWS_BAR_MB=768` y `CARD_WINDOWS_MB=512` devolvió `d3d[alloc]` de `3.9–7.0 ms` a **`9.06–18.97 ms`** (`churn5s[up=+40..51(72MB) sh=+427..504(660MB) card=+221..259(49MB)]`) mientras `shared_mb` seguía con `>9 GiB` libres.
+
+#### Cambios implementados en Bloque 14
+1. **`crates/victory-hle/src/modules/dstorage.rs` (`VICTORY_DSTORAGE_WORKERS`, retry `998`):**
+   - Añade soporte para `VICTORY_DSTORAGE_WORKERS` (`1..=32`, manteniendo `available_parallelism()` por defecto) para evitar contención en los 8 núcleos durante arranque y carga de zonas.
+   - Rebaja a `tracing::debug!` el `tries == 0` transitorio con `ERROR_NOACCESS` (`os error 998`) inmediatamente reintentado con `kernel_will_write`, manteniendo `WARN` si vuelve a fallar o agota reintentos.
+2. **`crates/victory-gpu/src/host/card_steps.rs` (`MappedCache`):**
+   - Amplía `MAX_REGIONS` de `512` a **`2048`** para evitar vaciados completos de `PERSISTENT_MAPPED` y tormentas `VirtualQuery` al mapear el mundo.
+3. **Ajustes en `Win11_7800XT_FPS` (`presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\presets\5_Win11_7800XT_FPS.bat`, `RAZDA4A-XEN-run\RAZDA4A XEN.bat`):**
+   - Fija `VICTORY_DSTORAGE_WORKERS=8`.
+   - Restaura **`VICTORY_TEXTURE_ROOM_PERCENT=96`** con **`VICTORY_TEXTURE_KEEP_PERCENT=85`** para reabrir `room()` y recortar texturas ociosas antes del tope del 96%.
+   - Elimina el churn de `d3d[alloc]`: `VICTORY_STAGING_IDLE_MS=8000`, `VICTORY_SCRATCH_SPARE_MB=256` (RAM compartida), `VICTORY_WINDOW_IDLE_MS=5000`, `VICTORY_WINDOWS_BAR_MB=1024` (`PERCENT=74`), `VICTORY_CARD_WINDOWS_MB=640` (`PERCENT=76`) y `VICTORY_CARD_BUFFERS_MB=1408`.
+   - `Balanced`, `Win11_7800XT_Quality_RT`, `1920x1080` y `PORT_CBV=0` permanecen intactos.
+- Verificación: `cargo xtask policy` (294 files ok), `cargo test --offline --locked -p victory-formats --lib texture::` (19 passed, 0 failed), `cargo test --offline --locked -p victory-hle --lib -- dstorage:: xmem:: gameinput::` (47 passed, 0 failed, 2 ignored), `cargo test --offline --locked -p victory-gpu --lib -- card_steps:: fetchguard:: framegen:: wc:: merge_piece_tests:: detile_retry:: prelude_upload_tests:: upq::tests:: present_status_tests:: land:: upload:: queue::behind::tests:: placed_lookup_checks_the_description_on_cached_address_hits` (47 passed, 0 failed, 2 ignored) y `.\build_and_sync.ps1` (`RAZDA4A_XEN.exe` 12.42 MB, SHA-256 `ED5B4E9A09AE0D5ECBD10E47B5B30EA7A459AAC7ACA6306C312289B7BD8BE787`).

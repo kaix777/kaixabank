@@ -631,7 +631,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1573,14 +1577,26 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // opening it and the kernel's write fails the read (and a busy host
         // can refuse one): opened again and tried again, since the title
         // never learns of a failed read.
-        tracing::warn!(
-            %error,
-            offset = request.offset,
-            size = out.len(),
-            done,
-            tries,
-            "dstorage: a read of the file failed"
-        );
+        let transient_guard = tries == 0 && tries < READ_RETRIES && error.raw_os_error() == Some(998);
+        if transient_guard {
+            tracing::debug!(
+                %error,
+                offset = request.offset,
+                size = out.len(),
+                done,
+                tries,
+                "dstorage: transient guarded-page read retry"
+            );
+        } else {
+            tracing::warn!(
+                %error,
+                offset = request.offset,
+                size = out.len(),
+                done,
+                tries,
+                "dstorage: a read of the file failed"
+            );
+        }
         if tries == READ_RETRIES {
             break Err(from_win32(&error));
         }
