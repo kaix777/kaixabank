@@ -3112,7 +3112,7 @@ fn upload_pool_budget() -> u64 {
     } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
-        192 << 20
+        256 << 20
     }
 }
 
@@ -3126,7 +3126,7 @@ fn upload_alloc_size(size: u64) -> u64 {
 }
 
 fn take_upload(host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8, u64)> {
-    let max_fit = size.saturating_mul(2).max(256 << 10);
+    let max_fit = size.saturating_mul(4).max(1 << 20);
     {
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((idx, _)) = pool
@@ -4081,6 +4081,13 @@ fn filter_stale_spans(
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    // Drop spans whose shadows have zero active GPU writes before choosing
+    // between shadow-level and page-level parallelism so one big heap with
+    // stale pages still fans out across `victory-under`.
+    spans.retain(|(shadow, _, _)| shadow.writes_pending());
+    if spans.is_empty() {
+        return spans;
+    }
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -5596,8 +5603,22 @@ impl Host {
                 if ranges.is_empty() {
                     spans.push((id, 0, u64::MAX));
                 } else {
+                    const FETCH_MASK: usize = (64 << 10) - 1;
+                    let mut cur: Option<(u64, u64)> = None;
                     for &(a, b) in ranges {
-                        spans.push((id, a as u64, b as u64));
+                        let lo = (a & !FETCH_MASK) as u64;
+                        let hi = ((b.saturating_add(FETCH_MASK) & !FETCH_MASK) as u64).max(lo + (64 << 10));
+                        match cur {
+                            Some((clo, chi)) if lo <= chi => cur = Some((clo, chi.max(hi))),
+                            Some((clo, chi)) => {
+                                spans.push((id, clo, chi));
+                                cur = Some((lo, hi));
+                            }
+                            None => cur = Some((lo, hi)),
+                        }
+                    }
+                    if let Some((clo, chi)) = cur {
+                        spans.push((id, clo, chi));
                     }
                 }
             }
@@ -9701,9 +9722,10 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
-    /// Hot 4-slot MRU cache for recently hit `(copy_key, from, to)` entries in
+    /// Hot 8-slot MRU ring for recently hit `(copy_key, from, to)` entries in
     /// `ahead`, avoiding repeated HashMap lookups across interleaved buffers.
-    last_ahead: [(usize, usize, usize); 4],
+    last_ahead: [(usize, usize, usize); 8],
+    last_ahead_next: usize,
     /// Hot 1-slot cache for the most recently pushed `(copy_key, refreshes_idx)`.
     last_index: (usize, usize),
     /// `ahead` holds everything the submission refreshes
@@ -10120,8 +10142,9 @@ impl Batch {
             && end <= to
         {
             crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_AHEAD);
-            self.last_ahead.rotate_right(1);
-            self.last_ahead[0] = (key, from, to);
+            let slot = self.last_ahead_next;
+            self.last_ahead[slot] = (key, from, to);
+            self.last_ahead_next = (slot + 1) & 7;
             return;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_PUSHED);
@@ -10212,7 +10235,8 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
-        self.last_ahead = [(0, 0, 0); 4];
+        self.last_ahead = [(0, 0, 0); 8];
+        self.last_ahead_next = 0;
         self.last_index = (0, 0);
         self.textures.clear();
     }
@@ -10222,7 +10246,8 @@ impl Batch {
     /// `refresh_front` entries across mid-submission CPU copies.
     fn title_written_range(&mut self, from: usize, to: usize) {
         self.flush();
-        self.last_ahead = [(0, 0, 0); 4];
+        self.last_ahead = [(0, 0, 0); 8];
+        self.last_ahead_next = 0;
         self.last_index = (0, 0);
         self.textures.clear();
         if crate::watch::has_views(from, to.saturating_sub(from)) {

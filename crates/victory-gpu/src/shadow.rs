@@ -382,7 +382,7 @@ pub(crate) fn card_room_kept() -> u64 {
 /// Small fixed cache of sub-ranges refreshed whole inside a [`Shadow`].
 #[derive(Default)]
 struct RangedCache {
-    slots: [(usize, usize, u64); 8],
+    slots: [(usize, usize, u64); 16],
     next: usize,
 }
 
@@ -845,9 +845,37 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+    const CHUNK: usize = 256 << 10;
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > (512 << 10) && (copies.len() >= 2 || bytes > 4 << 20) {
-        wide(copy_jobs_sized(copies, 256 << 10));
+    if bytes > (512 << 10) && (copies.len() >= 2 || bytes > 4 << 20) && !in_wide() {
+        let mut parts = Vec::with_capacity(bytes / CHUNK + copies.len());
+        let mut slices: Vec<(usize, usize)> = Vec::with_capacity(bytes / CHUNK + 4);
+        let mut group_bytes = 0usize;
+        let mut slice_start = 0usize;
+        for (src, dst, len) in copies {
+            let mut at = 0;
+            while at < len {
+                let n = (CHUNK - group_bytes).min(len - at);
+                parts.push((src + at, dst + at, n));
+                at += n;
+                group_bytes += n;
+                if group_bytes >= CHUNK {
+                    slices.push((slice_start, parts.len()));
+                    slice_start = parts.len();
+                    group_bytes = 0;
+                }
+            }
+        }
+        if slice_start < parts.len() {
+            slices.push((slice_start, parts.len()));
+        }
+        wide_each(slices.len(), |idx| {
+            let (lo, hi) = slices[idx];
+            for &(src, dst, len) in &parts[lo..hi] {
+                // SAFETY: the caller's ranges do not overlap.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        });
         return;
     }
     for (src, dst, len) in copies {
@@ -4984,13 +5012,19 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        // Release `self.copied` before `by_parts` / `take_all` so parallel
+        // `Batch::refresh_spans` chunks on disjoint 64 KiB pages of the same
+        // `Shadow` do not serialize behind `self.copied.lock()`.
+        drop(copied);
         let runs = if again_at.is_empty() {
             runs
         } else {
             by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
         };
         let bytes = self.take_all(runs);
-        if crate::watch::light() {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let all_whole_pages = (from == start || from.is_multiple_of(PAGE)) && (to == end || to.is_multiple_of(PAGE));
+        if crate::watch::light() && !all_whole_pages {
             self.record_ranged(from, to, now);
         }
         bytes
