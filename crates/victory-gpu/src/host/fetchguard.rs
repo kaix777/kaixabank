@@ -278,16 +278,14 @@ pub(super) fn plan_copy<'a>(
                 }
             }
         }
-        let meaningful_ahead =
-            tail_fence.saturating_sub(max_wait) >= 2 && max_wait.saturating_sub(completed).saturating_mul(2) <= tail_fence.saturating_sub(completed);
         if pending || max_wait >= tail_fence {
             CopyPlan::UseDrawingQueue
         } else if max_wait == 0 {
             CopyPlan::Direct
-        } else if meaningful_ahead {
-            CopyPlan::AfterFence(max_wait)
         } else {
-            CopyPlan::UseDrawingQueue
+            // Waiting on the copy engine for any earlier completed-to-tail fence
+            // (< tail_fence) overlaps DMA with subsequent drawing submissions.
+            CopyPlan::AfterFence(max_wait)
         }
     } else {
         CopyPlan::UseDrawingQueue
@@ -412,13 +410,22 @@ mod tests {
         );
         fetched(2);
 
+        let late_mid_writer = writing(&host.queue, vec![(a, 0, 4096)]);
+        late_mid_writer.set_fence(18);
+        assert_eq!(
+            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 3),
+            CopyPlan::AfterFence(18),
+            "overlapping writer at any fence < tail (even newer half) schedules Wait(18) on copy queue"
+        );
+        fetched(3);
+
         let tail_writer = writing(&host.queue, vec![(a, 0, 4096)]);
         tail_writer.set_fence(20);
         assert_eq!(
-            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 3),
+            plan_copy([(a, 0, 4096)].into_iter(), [&landing].into_iter(), Some((&draw_fence, 20)), &copy_fence, 4),
             CopyPlan::UseDrawingQueue,
             "overlapping writer at tail falls back to drawing queue"
         );
-        drop((landing, finished_early, mid_writer, tail_other, tail_writer));
+        drop((landing, finished_early, mid_writer, late_mid_writer, tail_other, tail_writer));
     }
 }

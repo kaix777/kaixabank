@@ -3473,7 +3473,10 @@ impl HostHeap {
         if self.sampler {
             return 0;
         }
-        let victims: Vec<(u32, u64)> = {
+        // Step 1: snapshot candidate slots under `self.placed`, dropping the
+        // mutex BEFORE invoking VirtualQuery (`texture::committed`) so recording
+        // threads never stall on OS memory queries.
+        let candidates: Vec<(u64, Vec<u32>)> = {
             let Ok(placed) = self.placed.try_lock() else {
                 return 0;
             };
@@ -3488,30 +3491,37 @@ impl HostHeap {
             for (&start, (_, slots)) in placed.by_start.range(cursor..) {
                 scanned += 1;
                 next_cursor = start.saturating_add(1);
-                if !crate::texture::committed(start as *const u8, 1) {
-                    for &slot in slots {
-                        if self.kept_raw.get(slot as usize).is_some_and(|a| a.load(Relaxed) != 0) {
-                            out.push((slot, start));
-                            if out.len() >= max_clear {
-                                break;
-                            }
-                        }
-                    }
-                    if out.len() >= max_clear {
-                        break;
-                    }
+                let live_slots: Vec<u32> = slots
+                    .iter()
+                    .copied()
+                    .filter(|&slot| self.kept_raw.get(slot as usize).is_some_and(|a| a.load(Relaxed) != 0))
+                    .collect();
+                if !live_slots.is_empty() {
+                    out.push((start, live_slots));
                 }
                 if scanned >= max_scan {
                     break;
                 }
             }
-            if scanned < max_scan && out.len() < max_clear {
+            if scanned < max_scan {
                 SCAN_CURSOR.store(0, Relaxed);
             } else {
                 SCAN_CURSOR.store(next_cursor, Relaxed);
             }
             out
         };
+        // Step 2: probe VirtualQuery lock-free once per unique start address.
+        let mut victims: Vec<(u32, u64)> = Vec::new();
+        'outer: for (start, live_slots) in candidates {
+            if !crate::texture::committed(start as *const u8, 1) {
+                for slot in live_slots {
+                    victims.push((slot, start));
+                    if victims.len() >= max_clear {
+                        break 'outer;
+                    }
+                }
+            }
+        }
         let mut cleared = 0usize;
         for (slot, start) in victims {
             let _made = self.made.lock(slot);

@@ -2286,7 +2286,7 @@ pub(crate) fn look_at_holes() {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
-                    tracing::warn!(
+                    tracing::debug!(
                         address = format_args!("{:#x}", block * BLOCK),
                         "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
                     );

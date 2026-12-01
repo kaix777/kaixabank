@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================================
-REM  kaixabank — Perfil: Xbox Series X (Modo Consola | Fidelidad Nativa)
+REM  kaixabank - Perfil: Xbox Series X (Modo Consola | Fidelidad Nativa)
 REM ============================================================================
 
 set "ROOT=%~dp0.."
@@ -44,7 +44,7 @@ set "VICTORY_SCALAR_SPLITS=0"
 
 set "VICTORY_FIDELITYFX_FRAMEGEN=1"
 set "VICTORY_FRAMEGEN_HUDLESS=1"
-set "VICTORY_FRAMEGEN_AHEAD=0"
+set "VICTORY_FRAMEGEN_AHEAD=1"
 set "VICTORY_FRAMEGEN_ASYNC=0"
 set "VICTORY_ALLOW_TEARING=1"
 set "VICTORY_VSYNC=0"
@@ -123,7 +123,7 @@ set "VICTORY_PANEL=1"
 set "VICTORY_PANEL_POS=top-right"
 
 echo ============================================================================
-echo  kaixabank — Xbox Series X (Modo Consola ^| Fidelidad Nativa)
+echo  kaixabank - Xbox Series X (Modo Consola ^| Fidelidad Nativa)
 echo  Controles: F2 o ~ = raton ^| F3 = HUD ^| F1 = menu en vivo
 echo  Ctrl+C en esta consola cierra el juego limpiamente y exporta logs.
 echo ============================================================================

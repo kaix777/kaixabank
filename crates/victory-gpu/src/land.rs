@@ -385,7 +385,7 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(2, 6));
+        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 8).clamp(2, 8));
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         Pool::with_priority("victory-under", threads.clamp(1, 16), true)
     })
@@ -404,7 +404,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     POOLS[usize::from(records)]
         .get_or_init(|| {
             let default = if records {
-                std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(2, 6))
+                std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 8).clamp(2, 8))
             } else {
                 std::thread::available_parallelism().map_or(3, |n| (n.get() / 4).clamp(2, 4))
             };

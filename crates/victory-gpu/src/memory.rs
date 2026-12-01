@@ -726,9 +726,19 @@ impl Memory {
             );
             return;
         }
+        if made == pages.len() {
+            tracing::debug!(
+                frame = self.frame,
+                pages = pages.len(),
+                made,
+                held = self.pages.len(),
+                "title memory by address: demand-paged shader fault pages cleanly"
+            );
+            return;
+        }
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if said < 40 || said.is_multiple_of(100) {
+        if said < 4 || said.is_multiple_of(100) {
             let some: Vec<String> = pages
                 .iter()
                 .step_by(pages.len().div_ceil(12))

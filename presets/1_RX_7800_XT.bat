@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================================
-REM  kaixabank — Perfil: RX 7800 XT (Base Xbox Series S | 1080p)
+REM  kaixabank - Perfil: RX 7800 XT (Base Xbox Series S | 1080p)
 REM  Ahorra VRAM/RAM/COMMIT con base Series S + anti-tirones RDNA3 + FG Sync
 REM ============================================================================
 
@@ -47,7 +47,7 @@ set "VICTORY_SCALAR_SPLITS=0"
 
 set "VICTORY_FIDELITYFX_FRAMEGEN=1"
 set "VICTORY_FRAMEGEN_HUDLESS=1"
-set "VICTORY_FRAMEGEN_AHEAD=0"
+set "VICTORY_FRAMEGEN_AHEAD=1"
 set "VICTORY_FRAMEGEN_ASYNC=0"
 set "VICTORY_ALLOW_TEARING=1"
 set "VICTORY_VSYNC=0"
@@ -148,7 +148,7 @@ set "VICTORY_PANEL=1"
 set "VICTORY_PANEL_POS=top-right"
 
 echo ============================================================================
-echo  kaixabank — RX 7800 XT (Base Xbox Series S ^| 1920x1080 ^| FG 2x Sync)
+echo  kaixabank - RX 7800 XT (Base Xbox Series S ^| 1920x1080 ^| FG 2x Ahead)
 echo  Controles: F2 o ~ = raton ^| F3 = HUD ^| F1 = menu en vivo
 echo  Ctrl+C en esta consola cierra el juego limpiamente y exporta logs.
 echo ============================================================================
