@@ -3160,15 +3160,13 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        // Triple the byte ceiling once >= 1,024 slots are due, and scale the
-        // wall-clock pass timeout only on real scene-load backlogs (>= 3,072 / 6,144)
-        // so steady-state city queues (~1,160 slots) never stall `victory-thin`.
-        let (per_frame, span) = if catchup && on_time >= 6144 {
+        // Triple the byte ceiling once >= 1,024 slots are due, but only triple
+        // the wall-clock pass timeout on heavy scene-load backlogs (>= 4,096) so
+        // steady-state retry queues (~1,300 slots) do not stall frame recording.
+        let (per_frame, span) = if catchup && on_time >= 4096 {
             (per_frame * 3, span * 3)
-        } else if catchup && on_time >= 3072 {
-            (per_frame * 3, span * 2)
         } else if catchup && on_time >= 1024 {
-            (per_frame * 3, span)
+            (per_frame * 3, span * 2)
         } else {
             (per_frame, span)
         };

@@ -3112,7 +3112,7 @@ fn upload_pool_budget() -> u64 {
     } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
-        256 << 20
+        192 << 20
     }
 }
 
@@ -3126,7 +3126,7 @@ fn upload_alloc_size(size: u64) -> u64 {
 }
 
 fn take_upload(host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8, u64)> {
-    let max_fit = size.saturating_mul(4).max(1 << 20);
+    let max_fit = size.saturating_mul(2).max(256 << 10);
     {
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((idx, _)) = pool
@@ -8996,6 +8996,11 @@ impl HostList {
         let mut s = target.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            if len <= UPLOAD_POOL_MAX_ONE {
+                let (buffer, data, alloc) = take_upload(host, len, s.shared)?;
+                self.deferred().hold_pooled_upload(buffer.clone(), data, alloc, s.shared);
+                return Some((buffer, 0, data));
+            }
             let (buffer, data) = if s.shared { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
