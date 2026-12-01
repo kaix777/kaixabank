@@ -1105,6 +1105,17 @@ pub(crate) fn ask_ahead_done() {
     }
 }
 
+/// If the standing `ask_ahead` / `ask_once` covers `[start, end)`, returns its
+/// asking number (`j.ahead_asked`).
+pub(crate) fn ahead_asking_for(start: usize, end: usize) -> Option<u64> {
+    if start >= end {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    j.ahead.holds(first, last).then_some(j.ahead_asked)
+}
+
 /// Whether a submission asks the kernel once, before its first refresh,
 /// about every range its lists refresh (`VICTORY_ASK_ONCE=1`; off by
 /// default).

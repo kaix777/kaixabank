@@ -953,6 +953,8 @@ impl Presentation {
                 jitter = ?input.frame.jitter,
                 motion_scale = ?input.frame.motion_scale,
                 frame_time_ms = input.frame.frame_time_ms,
+                time_ms,
+                camera = ?prepare.camera,
                 flags = format_args!("{flags:#x}"),
                 camera_pose = ml_enabled(),
                 "FidelityFX frame generation: inputs dispatched"

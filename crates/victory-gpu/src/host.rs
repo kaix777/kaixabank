@@ -871,11 +871,17 @@ fn sweep() {
         tracing::info!("manual VRAM/pool trim executed from F1 menu");
         return;
     }
-    // On 32 GiB systems Shared GPU budget can exceed 15 GiB, so 70% waits until ~10.6 GiB
-    // of Shared spilling; also trim earlier once shared usage passes 3.5 GiB.
+    // On 32 GiB systems Shared GPU budget can exceed 15 GiB, where normal gameplay
+    // uses ~3.5-4.7 GiB (~23-31%). Trigger shared_pressure only above 55% of the
+    // shared budget (or 3.5 GiB on smaller-aperture hosts) so `sweep()` does not
+    // continuously thrash upload/scratch/list pools every second.
     let shared_pressure = mem.is_some_and(|[_, _, s_budget, s_used]| {
-        (s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70)
-            || s_used >= (3 << 30) + (512 << 20)
+        if s_budget >= (8 << 30) {
+            u128::from(s_used) * 100 >= u128::from(s_budget) * 55
+        } else {
+            (s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70)
+                || s_used >= (3 << 30) + (512 << 20)
+        }
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
@@ -2780,8 +2786,13 @@ const WARM_SPARE: u64 = 128 << 20;
 /// Releases cached scratch chunks, oldest first, down to `keep` bytes, when
 /// the system is short of memory.
 fn trim_spare_chunks_to(keep: u64) {
+    let critical = crate::residency::critical_commit();
     for shared in [false, true] {
-        let target = if shared { 0 } else { keep };
+        let target = if shared {
+            if critical { 0 } else { keep.min(32 << 20) }
+        } else {
+            keep
+        };
         let freed: Vec<(Chunk, u64)> = {
             let mut spare = spare_for(shared).lock().unwrap_or_else(|e| e.into_inner());
             let mut n = 0;
@@ -10363,6 +10374,34 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        // `wide_each` sets `shadow::in_wide() == true`, which prevents `take_all`
+        // from splitting large multi-MB spans internally. Split >= 512 KiB spans
+        // along 64 KiB page boundaries here so all wide workers share big buffer
+        // refreshes instead of hitting a long single-thread tail.
+        const SPLIT_MIN: usize = 512 << 10;
+        const SPLIT_PART: usize = 256 << 10;
+        const PAGE: usize = 64 << 10;
+        let mut split_unaligned: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        if crate::watch::light() && spans.iter().any(|&(_, a, b)| b - a >= SPLIT_MIN) {
+            let mut chunked = Vec::with_capacity(spans.len() + 16);
+            for (shadow, from, to) in spans {
+                if to - from >= SPLIT_MIN {
+                    if !from.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE) {
+                        split_unaligned.push((shadow.clone(), from, to));
+                    }
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / PAGE) * PAGE + SPLIT_PART).min(to);
+                        chunked.push((shadow.clone(), at, next));
+                        at = next;
+                    }
+                } else {
+                    chunked.push((shadow, from, to));
+                }
+            }
+            spans = chunked;
+        }
+        let many = many || spans.len() > FEW || (crate::watch::port_guard_plan() && spans.len() + due.len() >= 12);
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         if many && spans.len() > 1 {
@@ -10386,6 +10425,11 @@ impl Batch {
             let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
             Self::update(shadow, *from, *to);
         });
+        for (shadow, from, to) in split_unaligned {
+            if let Some(now) = crate::watch::ahead_asking_for(from, to) {
+                shadow.note_ranged_split(from, to - from, now);
+            }
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }

@@ -263,13 +263,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut candidates = Vec::with_capacity(does.len());
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { .. } | Does::Fill { to: true, .. } => candidates.push(i),
             _ => {}
         }
     }
@@ -280,6 +283,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
+            taken_count += 1;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -288,22 +292,39 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                 writes.push(w);
             }
         }
-        join_ranges(&mut read, reads);
-        if writes.iter().any(|w| w.0 < w.1) {
-            join_ranges(&mut written, writes);
-        }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        for (i, d) in does.iter().enumerate() {
-            // A fill that cannot be taken is looked at below.
-            if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
+        let mut wave_read = Vec::new();
+        join_ranges(&mut wave_read, reads);
+        join_ranges(&mut read, wave_read.iter().copied());
+        let mut wave_written = Vec::new();
+        if writes.iter().any(|w| w.0 < w.1) {
+            join_ranges(&mut wave_written, writes.into_iter().filter(|w| w.0 < w.1));
+            join_ranges(&mut written, wave_written.iter().copied());
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let has_writes = !wave_written.is_empty();
+        // Remaining candidates already tested false against prior waves, so only
+        // overlaps against this wave's newly added reads/writes can pull them in.
+        let mut idx = 0usize;
+        while idx < candidates.len() {
+            let i = candidates[idx];
+            if !has_writes && !matches!(does[i], Does::Copy { .. }) {
+                idx += 1;
                 continue;
             }
-            if let Some((r, w)) = reads_writes(d)
-                && (touched(&written, r) || touched(&written, w) || touched(&read, w))
-            {
+            let hit = reads_writes(&does[i]).is_some_and(|(r, w)| {
+                (has_writes && (touched(&wave_written, r) || touched(&wave_written, w)))
+                    || (w.0 < w.1 && touched(&wave_read, w))
+            });
+            if hit {
                 more.push(i);
+                candidates.swap_remove(idx);
+            } else {
+                idx += 1;
             }
         }
     }
@@ -491,13 +512,26 @@ fn dependency_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
     pairwise_levels(does, order)
 }
 
-/// Whether a refresh of `does` brings a host copy other than `shadow` up to
-/// date in `[from, to)`.
+/// Collects `Does::Refresh` spans once per `take_steps` call so `elsewhere_refreshes`
+/// avoids scanning thousands of unrelated `Fill` steps on every `Copy`.
+fn collect_refreshes(does: &[Does]) -> Vec<(usize, usize, usize)> {
+    does.iter()
+        .filter_map(|d| match *d {
+            Does::Refresh { shadow, from, to } => Some((shadow, from, to)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether any pre-collected `Does::Refresh` entry brings a host copy other
+/// than `shadow` up to date in `[from, to)`.
+fn elsewhere_refreshes(refreshes: &[(usize, usize, usize)], shadow: usize, from: usize, to: usize) -> bool {
+    refreshes.iter().any(|&(s, a, b)| s != shadow && meet((a, b), (from, to)))
+}
+
+#[cfg(test)]
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
-    does.iter().any(|d| match *d {
-        Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
-        _ => false,
-    })
+    elsewhere_refreshes(&collect_refreshes(does), shadow, from, to)
 }
 
 /// The host copy that holds `[from, to)` on the card once what `writers`
@@ -898,7 +932,8 @@ const POOL_MOST: usize = 24;
 pub(super) fn trim() {
     let dropped: Vec<Own> = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let n = pool.len().saturating_sub(2);
+        let keep = if crate::residency::critical_commit() { 2 } else { 8 };
+        let n = pool.len().saturating_sub(keep);
         pool.drain(..n).collect()
     };
     drop(dropped);
@@ -1041,6 +1076,7 @@ impl Host {
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let refreshes = collect_refreshes(&does);
         let mut room = PERSISTENT_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
         let mut end = 0u64;
         let (mut p2_holder_us, mut p2_mapped_us, mut p2_else_us) = (0u64, 0u64, 0u64);
@@ -1097,7 +1133,7 @@ impl Host {
                         p2_holder_us += t0.elapsed().as_micros() as u64;
                     }
                     let t0 = p2_on.then(std::time::Instant::now);
-                    let els = elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len);
+                    let els = elsewhere_refreshes(&refreshes, Arc::as_ptr(&to) as usize, dst, dst + len);
                     if let Some(t0) = t0 {
                         p2_else_us += t0.elapsed().as_micros() as u64;
                     }
@@ -1592,6 +1628,14 @@ mod tests {
         }
         // Also of what is taken along.
         assert!(plan(&[taken, copy(3000, 1000, 10, false), stuck(3005, 1)], 2, true, &mut None).is_err());
+        // Multi-wave transitive propagation: asked Fill -> Copy(dst=100) -> Copy(dst=200) -> Fill(src=200).
+        let transitive = [
+            fill(100, 16, true),
+            copy(100, 200, 16, false),
+            copy(200, 300, 16, false),
+            fill(200, 16, false),
+        ];
+        assert_eq!(planned(&transitive), [(0, 0), (1, 1), (2, 2), (3, 3)]);
         // Into itself, and copies without stage 2.
         assert!(plan(&[copy(1000, 1050, 100, true)], 2, true, &mut None).is_err());
         assert!(plan(&[taken], 1, true, &mut None).is_err());
