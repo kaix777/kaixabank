@@ -1266,6 +1266,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// How many largest levels its host copy is made without, for want of
+    /// room ([`reduce_levels`]; 0: all of them).
+    reduced: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1519,6 +1522,17 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // A copy made without its largest levels for want of room
+    // ([`reduce_levels`]) gets them back only once the card has room: until
+    // then it stays blurry rather than going back to waiting (black).
+    if r.host.reduced.load(Relaxed) > 0 {
+        if !LAST_ROOM.load(Relaxed) {
+            REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        }
+        r.host.reduced.store(0, Relaxed);
+        REDUCED_COUNTS[1].fetch_add(1, Relaxed);
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1746,7 +1760,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
+            let first = if first == u32::MAX { 0 } else { first };
+            base = base_level(&r.desc, first.saturating_add(r.host.reduced.load(Relaxed)));
             // The store has its larger levels: made whole at once.
             if over_cap(&r.desc) == 0
                 && base > 0
@@ -1855,6 +1870,50 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    let room = room_now(memory);
+    // (For copies made without their largest levels: `want_level`.)
+    LAST_ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
+    room
+}
+
+/// How many of a texture's largest levels a first upload may leave out when
+/// the card has no room for it whole (`VICTORY_PRESSURE_LEVELS`, 2 by
+/// default, 0 to 4; 0: none, waits black as before). Blurry instead of
+/// black; the levels come back once the card has room ([`want_level`]).
+/// (Ported from VIctory-NVIDIA 873d00c, PR #1759.)
+#[cfg(windows)]
+pub(crate) fn pressure_levels() -> u32 {
+    static LEVELS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVELS.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_LEVELS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(2)
+            .min(4)
+    })
+}
+
+/// Whether the card had room for new textures when last asked.
+#[cfg(windows)]
+static LAST_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Since start: first uploads made without their largest levels, copies
+/// given their levels back with room, asks for levels while still no room.
+#[cfg(windows)]
+pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The texture placed at `address` with description `desc` is to be made
+/// without its `levels` largest levels (the card has no room for it whole).
+#[cfg(windows)]
+pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
+    let Some(this) = texture_at(address, desc) else { return };
+    resource(this).host.reduced.store(levels, std::sync::atomic::Ordering::Relaxed);
+    REDUCED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn room_now(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2191,6 +2250,19 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// How long a placed texture whose title memory is gone is kept unused.
+#[cfg(windows)]
+const STALE_MS: u64 = 5_000;
+/// The most such textures whose memory is asked about per sweep (one
+/// `VirtualQuery` each).
+#[cfg(windows)]
+const STALE_CHECKS: usize = 1024;
+/// Since the start: placed textures let go because their title memory went,
+/// and their bytes.
+#[cfg(windows)]
+pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2219,10 +2291,13 @@ pub(crate) fn let_go_idle() {
     } else {
         match memory {
             Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
+                let adjusted = used.saturating_sub(crate::pool::texture_room())
                     + crate::shadow::card_room_kept()
                     + targets_room_kept();
-                crate::residency::vram_keep(budget, used)
+                // Also inspect raw DXGI usage so fragmented free space inside
+                // `pool::TEXTURES` heaps cannot mask 100% VRAM saturation and
+                // prevent idle textures from draining back to WDDM.
+                crate::residency::vram_keep(budget, used.max(adjusted))
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         }
@@ -2279,7 +2354,8 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            let age_ms = if r.host.placed.load(Relaxed) { idle_ms.min(STALE_MS) } else { idle_ms };
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, age_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2303,6 +2379,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let mut lock_checks = 0usize;
+    let mut stale_checks = 0usize;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= max_lock_checks) {
@@ -2317,7 +2394,23 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        // A placed texture whose title memory is gone (its first page is not
+        // committed any more) is evicted after `STALE_MS` (5 s) instead of
+        // staying resident in VRAM and commit for minutes.
+        let stale = idle_ms > STALE_MS
+            && stale_checks < STALE_CHECKS
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, STALE_MS, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && {
+                stale_checks += 1;
+                !crate::texture::committed(r.data().cast_const(), 1)
+            };
+        let idle_here = if stale { STALE_MS } else { idle_ms };
+        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
             continue;
         }
         lock_checks += 1;
@@ -2328,7 +2421,7 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -2345,6 +2438,10 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if stale {
+                STALE_GONE[0].fetch_add(1, Relaxed);
+                STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2519,7 +2616,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
 
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
-fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
+pub(crate) fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -2953,6 +3050,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            reduced: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

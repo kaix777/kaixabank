@@ -1209,6 +1209,8 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Entries of views without a resource, oldest first ([`ownerless_cap`]).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: FastViewMap<Shape, u32>,
@@ -1224,6 +1226,7 @@ static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLoc
         index: FastViewMap::default(),
         by_resource: std::collections::BTreeMap::new(),
         free: Vec::new(),
+        ownerless: std::collections::VecDeque::new(),
         shapes: Vec::new(),
         shape_index: FastViewMap::default(),
     })
@@ -1361,6 +1364,36 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = ownerless && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if fresh {
+            let cap = ownerless_cap();
+            self.ownerless.push_back((words[0], words[1]));
+            while cap != 0 && self.ownerless.len() > cap {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        let next_gen = ((generation + 1) & GENERATIONS).max(1);
+        self.list[i as usize].1 = next_gen;
+        entry_gen_store(i, next_gen);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1880,6 +1913,21 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Lock-free liveness check for a descriptor record `(i, generation)`.
+/// Inline views (`CONSTANT` / `PLACED`) never die on `forget`; table entries
+/// remain live iff `ENTRY_GENS[i] == generation`.
+#[inline]
+pub(crate) fn is_view_live(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let live_gen = entry_gen_load(i);
+            live_gen != 0 && live_gen == generation
+        }
+        CONSTANT | PLACED => true,
+        _ => false,
+    }
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -1985,6 +2033,19 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     view_words(words)
+}
+
+/// Entries of views with no resource (constant buffers, placed memory) kept at most:
+/// such a view is never released, so the table only grew over long sessions.
+/// `VICTORY_OWNERLESS_VIEWS=<n>` (default 1 Mi; 0: keep all).
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
 }
 
 /// A description of `N` words, if the title passes one.

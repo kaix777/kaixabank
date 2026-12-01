@@ -83,6 +83,58 @@ pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, S
     crate::framegen::load(dir, ml)
 }
 
+/// For the F3 overlay: the PC upscaler serving the title's (FSR major
+/// version, 0 none) and its last upscale, render size to output size.
+static UPSCALER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static UPSCALE: std::sync::Mutex<([u32; 2], [u32; 2])> = std::sync::Mutex::new(([0; 2], [0; 2]));
+/// Live FSR RCAS sharpness override adjusted from the F1 menu (`u32::MAX` = unset).
+static RUNTIME_SHARPNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static BASE_SHARPNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The host's FidelityFX upscaler of major version `version` serves the title's.
+pub fn upscaler_selected(version: u8) {
+    UPSCALER.store(version, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records the startup `VICTORY_FSR_SHARPNESS` baseline (if set).
+pub fn set_base_sharpness(sharpness: Option<f32>) {
+    let bits = sharpness.map_or(u32::MAX, f32::to_bits);
+    BASE_SHARPNESS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets a live runtime FSR RCAS sharpness override (`0.0..=1.0`).
+pub(crate) fn set_runtime_sharpness(sharpness: f32) {
+    let clamped = if sharpness.is_finite() { sharpness.clamp(0.0, 1.0) } else { 0.0 };
+    RUNTIME_SHARPNESS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the live runtime FSR RCAS sharpness override if changed via the F1 menu.
+pub fn runtime_sharpness() -> Option<f32> {
+    let bits = RUNTIME_SHARPNESS.load(std::sync::atomic::Ordering::Relaxed);
+    (bits != u32::MAX).then(|| f32::from_bits(bits))
+}
+
+/// Returns the active or configured FSR sharpness for overlay display.
+pub(crate) fn display_sharpness() -> Option<f32> {
+    runtime_sharpness().or_else(|| {
+        let bits = BASE_SHARPNESS.load(std::sync::atomic::Ordering::Relaxed);
+        (bits != u32::MAX).then(|| f32::from_bits(bits))
+    })
+}
+
+/// An upscale from `render` to `output` pixels ran.
+pub fn upscaled(render: [u32; 2], output: [u32; 2]) {
+    if let Ok(mut u) = UPSCALE.try_lock() {
+        *u = (render, output);
+    }
+}
+
+/// (FSR major version, 0 none; render size; output size) for the overlay.
+pub(crate) fn upscaler_status() -> (u8, [u32; 2], [u32; 2]) {
+    let (render, output) = *UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    (UPSCALER.load(std::sync::atomic::Ordering::Relaxed), render, output)
+}
+
 /// The producer recorded its output on the host's command list.
 pub fn output_written(resource: This) {
     crate::texture::host_written(resource);

@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_DOWN, VK_F1, VK_F3, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -26,7 +28,15 @@ const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
-const BASE_H: u32 = 354;
+const BASE_H: u32 = 374;
+
+/// Logical dimensions of the automatic shader-compilation banner.
+const BANNER_W: u32 = 480;
+const BANNER_H: u32 = 56;
+
+/// Logical dimensions of the compact interactive F1 control menu.
+const MENU_W: u32 = 360;
+const MENU_H: u32 = 196;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -64,19 +74,46 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
+fn foreground_ours() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
 }
+
+fn key_edge(vk: u16, prev: &AtomicBool) -> bool {
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+    if prev.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    foreground_ours()
+}
+
+/// F3 was pressed since the last call, with one of our windows in front.
+fn pressed() -> bool {
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    key_edge(VK_F3, &DOWN)
+}
+
+#[derive(Default)]
+struct MenuInput {
+    f1: AtomicBool,
+    up: AtomicBool,
+    down: AtomicBool,
+    left: AtomicBool,
+    right: AtomicBool,
+    enter: AtomicBool,
+}
+
+static MENU_KEYS: MenuInput = MenuInput {
+    f1: AtomicBool::new(false),
+    up: AtomicBool::new(false),
+    down: AtomicBool::new(false),
+    left: AtomicBool::new(false),
+    right: AtomicBool::new(false),
+    enter: AtomicBool::new(false),
+};
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
@@ -121,6 +158,9 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
         b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        b'>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        b'[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        b']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
         b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
@@ -490,6 +530,13 @@ impl Counters {
 /// Snapshot of data rendered onto the HUD canvas.
 struct Snapshot {
     fps: f64,
+    fg_mode: u8,
+    fg_out_fps: Option<f64>,
+    fg_loaded: u8,
+    fsr_version: u8,
+    render_size: [u32; 2],
+    output_size: [u32; 2],
+    fsr_sharpness: Option<f32>,
     frame_ms: f64,
     gpu_ms: f64,
     gpu_pct: u32,
@@ -695,13 +742,185 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     );
     c.text_sep(val_x, 328, 2, WHITE, &trunc(&ram_line, max_chars));
 
+    // TECH (FSR upscaler + sharpness + Frame Gen status)
+    c.text(14, 348, 2, LABEL, "TECH");
+    let (_, up_text) = upscale_labels(s);
+    let (fg_text, _) = fg_label(s);
+    let sharp = s
+        .fsr_sharpness
+        .map_or_else(|| "AUTO".to_owned(), |v| format!("{v:.2}"));
+    let tech_line = format!("{up_text} S:{sharp} | {fg_text} | F1");
+    c.text_sep(val_x, 348, 2, MUTED, &trunc(&tech_line, max_chars));
+
     c
+}
+
+/// Frame generation label for the overlay.
+fn fg_label(s: &Snapshot) -> (String, [u8; 3]) {
+    match (s.fg_mode, s.fg_loaded, s.fg_out_fps) {
+        (mode @ 1.., _, Some(out)) => (format!("FG{mode} {:.0}FPS", out.round()), GREEN),
+        (_, loaded @ 1.., _) if !crate::framegen::runtime_enabled() => (format!("FG{loaded} PAUSED"), YELLOW),
+        (_, loaded @ 1.., _) => (format!("FG{loaded} WAIT"), MUTED),
+        _ => ("FG OFF".to_owned(), MUTED),
+    }
+}
+
+/// Resolution and upscaler mode label for the overlay.
+fn upscale_labels(s: &Snapshot) -> (String, String) {
+    let (version, render, output) = (s.fsr_version, s.render_size, s.output_size);
+    if version == 0 || render[0] == 0 || output[0] == 0 {
+        return (format!("{}X{}", s.width, s.height), "NATIVE".to_owned());
+    }
+    let ratio = f64::from(output[0]) / f64::from(render[0].max(1));
+    let mode = match ratio {
+        r if r >= 2.9 => "ULTRAPERF",
+        r if r >= 1.95 => "PERF",
+        r if r >= 1.65 => "BAL",
+        r if r >= 1.45 => "QUAL",
+        r if r >= 1.05 => "CUST",
+        _ => "AA",
+    };
+    (
+        format!("{}X{}>{}X{}", render[0], render[1], output[0], output[1]),
+        format!("FSR{version} {mode}"),
+    )
+}
+
+/// Paints the automatic shader-compilation status banner shown while pipelines
+/// are actively being compiled in the background (`crate::pipeline::making() > 0`).
+fn paint_compile_banner(remaining: u64, peak: u64) -> Canvas {
+    let mut c = Canvas::new(BANNER_W, BANNER_H, BG);
+    c.border(0, 0, BANNER_W, BANNER_H, ORANGE);
+    let title = format!("COMPILING SHADERS: {remaining} LEFT");
+    c.text(14, 8, 2, YELLOW, &trunc(&title, 37));
+    c.text(14, 27, 1, MUTED, "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE");
+    let (bx, by, bw, bh) = (14u32, 40u32, BANNER_W - 28, 8u32);
+    c.rect(bx, by, bw, bh, BAR_BG);
+    let total = peak.max(remaining).max(1);
+    let done = total.saturating_sub(remaining);
+    let fill = ((done as f64 / total as f64) * bw as f64).round() as u32;
+    let fill = fill.clamp(8, bw);
+    c.rect(bx, by, fill, bh, YELLOW);
+    c
+}
+
+/// Top-center origin for the shader-compilation banner, shifting to bottom-center
+/// if the F3 HUD is visible and would intersect it on a narrow screen.
+fn banner_origin(
+    screen: (u32, u32),
+    banner: (u32, u32),
+    scale: u32,
+    hud_box: Option<(u32, u32, u32, u32)>,
+) -> (u32, u32) {
+    let bw = banner.0.min(screen.0);
+    let bh = banner.1.min(screen.1);
+    let pad = 12 * scale;
+    let x = screen.0.saturating_sub(bw) / 2;
+    let top_y = pad.min(screen.1.saturating_sub(bh));
+    if let Some((hx, hy, hw, hh)) = hud_box {
+        let overlaps = x < hx + hw && x + bw > hx && top_y < hy + hh && top_y + bh > hy;
+        if overlaps {
+            let bot_y = screen.1.saturating_sub(bh + pad);
+            return (x, bot_y);
+        }
+    }
+    (x, top_y)
+}
+
+#[derive(Clone, Copy)]
+struct F1MenuView {
+    cursor: usize,
+    fg_loaded: u8,
+    fg_enabled: bool,
+    fg_async: bool,
+    sharpness: Option<f32>,
+    vsync: &'static str,
+    hud_shown: bool,
+    trimmed_recently: bool,
+}
+
+const MENU_ROWS: usize = 6;
+
+fn paint_f1_menu(v: F1MenuView) -> Canvas {
+    let mut c = Canvas::new(MENU_W, MENU_H, BG);
+    c.border(0, 0, MENU_W, MENU_H, LABEL);
+    c.text(12, 10, 2, LABEL, "RAZDA4A XEN - LIVE MENU");
+    c.text(12, 27, 1, MUTED, "UP/DOWN SELECT  LEFT/RIGHT ADJUST  F1 CLOSE");
+    c.rect(10, 38, MENU_W - 20, 1, BORDER);
+
+    let fg_val = if v.fg_loaded == 0 {
+        "N/A".to_owned()
+    } else if v.fg_enabled {
+        format!("ON FG{}", v.fg_loaded)
+    } else {
+        "OFF".to_owned()
+    };
+    let fg_async_val = if v.fg_loaded == 0 {
+        "N/A".to_owned()
+    } else if v.fg_async {
+        "ON".to_owned()
+    } else {
+        "OFF".to_owned()
+    };
+    let sharp_val = v
+        .sharpness
+        .map_or_else(|| "AUTO".to_owned(), |s| format!("{s:.2}"));
+    let hud_val = if v.hud_shown { "ON" } else { "OFF" }.to_owned();
+    let trim_val = if v.trimmed_recently {
+        "[TRIMMED]".to_owned()
+    } else {
+        "[ENTER / ->]".to_owned()
+    };
+
+    let rows: [(&str, String, [u8; 3]); MENU_ROWS] = [
+        ("FRAME GEN", fg_val, if v.fg_enabled && v.fg_loaded > 0 { GREEN } else { MUTED }),
+        ("FG ASYNC", fg_async_val, if v.fg_async && v.fg_loaded > 0 { GREEN } else { MUTED }),
+        ("FSR SHARP", sharp_val, WHITE),
+        ("VSYNC", v.vsync.to_owned(), WHITE),
+        ("F3 HUD", hud_val, if v.hud_shown { GREEN } else { MUTED }),
+        ("TRIM VRAM", trim_val, if v.trimmed_recently { GREEN } else { YELLOW }),
+    ];
+
+    for (i, (name, val, val_col)) in rows.iter().enumerate() {
+        let ry = 46 + (i as u32) * 24;
+        let selected = i == v.cursor;
+        if selected {
+            c.rect(10, ry - 2, MENU_W - 20, 20, GRAPH_BG);
+            c.text(14, ry + 1, 2, YELLOW, ">");
+        }
+        c.text(30, ry + 1, 2, if selected { WHITE } else { MUTED }, name);
+        let vx = MENU_W.saturating_sub(14 + (val.len() as u32) * 12);
+        c.text(vx, ry + 1, 2, *val_col, val);
+    }
+    c
+}
+
+fn menu_origin(screen: (u32, u32), menu: (u32, u32), scale: u32, hud_box: Option<(u32, u32, u32, u32)>) -> (u32, u32) {
+    let pad = 12 * scale;
+    let mw = menu.0.min(screen.0);
+    let mh = menu.1.min(screen.1);
+    let x = pad.min(screen.0.saturating_sub(mw));
+    let mut y = pad.min(screen.1.saturating_sub(mh));
+    if let Some((hx, hy, hw, hh)) = hud_box {
+        let overlaps = x < hx + hw && x + mw > hx && y < hy + hh && y + mh > hy;
+        if overlaps {
+            let below = hy + hh + pad;
+            if below + mh <= screen.1 {
+                y = below;
+            } else {
+                y = screen.1.saturating_sub(mh + pad);
+            }
+        }
+    }
+    (x, y)
 }
 
 /// The buffers of a box that size and format.
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
+    width: u32,
+    height: u32,
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
@@ -717,8 +936,9 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, logical_w: u32, logical_h: u32) -> Option<Buffers> {
+        let width = logical_w * scale;
+        let height = logical_h * scale;
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -743,15 +963,84 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        Some(Buffers {
+            format,
+            scale,
+            width,
+            height,
+            pitch,
+            uploads,
+            card: card?,
+            turn: 0,
+            fresh: false,
+            uploaded: false,
+        })
     }
 
-    fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
+    fn write_canvas(&mut self, canvas: &Canvas) {
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+    }
+
+    fn copy_to(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (screen_w, screen_h): (u32, u32),
+        (dst_x, dst_y): (u32, u32),
+    ) {
+        // SAFETY: an open list and live resources; the box lies within both.
+        unsafe {
+            if std::mem::take(&mut self.fresh) {
+                if self.uploaded {
+                    list.ResourceBarrier(&[transition(
+                        &self.card,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                list.CopyResource(&self.card, &self.uploads[self.turn].0);
+                list.ResourceBarrier(&[transition(
+                    &self.card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.uploaded = true;
+            }
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&self.card),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: self.format,
+                            Width: self.width,
+                            Height: self.height,
+                            Depth: 1,
+                            RowPitch: self.pitch,
+                        },
+                    },
+                },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let part = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: self.width.min(screen_w.saturating_sub(dst_x)),
+                bottom: self.height.min(screen_h.saturating_sub(dst_y)),
+                back: 1,
+            };
+            list.CopyTextureRegion(&to, dst_x, dst_y, 0, &from, Some(&part));
+        }
     }
 }
 
@@ -764,6 +1053,7 @@ pub(super) struct Panel {
     /// What this took since the last text.
     cost: Duration,
     before: Counters,
+    last_fg_generated: u64,
     history: VecDeque<f32>,
     cpu: CpuMeter,
     last_size: (u32, u32),
@@ -771,6 +1061,19 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    compile_making: u64,
+    compile_peak: u64,
+    compile_since: Instant,
+    compile_zero_since: Option<Instant>,
+    compile_changed: bool,
+    banner: Option<Buffers>,
+    banner_failed: bool,
+    menu_open: bool,
+    menu_cursor: usize,
+    menu_changed: bool,
+    menu_trim_until: Option<Instant>,
+    menu_buffers: Option<Buffers>,
+    menu_failed: bool,
 }
 
 impl Panel {
@@ -783,6 +1086,7 @@ impl Panel {
             worst: 0.0,
             cost: Duration::ZERO,
             before: Counters::default(),
+            last_fg_generated: 0,
             history: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (0, 0),
@@ -790,20 +1094,106 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            compile_making: 0,
+            compile_peak: 0,
+            compile_since: now,
+            compile_zero_since: None,
+            compile_changed: false,
+            banner: None,
+            banner_failed: false,
+            menu_open: false,
+            menu_cursor: 0,
+            menu_changed: false,
+            menu_trim_until: None,
+            menu_buffers: None,
+            menu_failed: false,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
+    /// this call. (Not shown it asks for the key's state, shader queue, and F1 menu.)
     pub(super) fn frame(&mut self, line: bool) {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
+            self.menu_changed = true;
+        }
+        let now = Instant::now();
+        if key_edge(VK_F1, &MENU_KEYS.f1) {
+            self.menu_open = !self.menu_open;
+            self.menu_changed = true;
+        }
+        if let Some(until) = self.menu_trim_until
+            && now >= until
+        {
+            self.menu_trim_until = None;
+            self.menu_changed = true;
+        }
+        if self.menu_open {
+            if key_edge(VK_UP, &MENU_KEYS.up) {
+                self.menu_cursor = (self.menu_cursor + MENU_ROWS - 1) % MENU_ROWS;
+                self.menu_changed = true;
+            }
+            if key_edge(VK_DOWN, &MENU_KEYS.down) {
+                self.menu_cursor = (self.menu_cursor + 1) % MENU_ROWS;
+                self.menu_changed = true;
+            }
+            let left = key_edge(VK_LEFT, &MENU_KEYS.left);
+            let right = key_edge(VK_RIGHT, &MENU_KEYS.right);
+            let enter = key_edge(VK_RETURN, &MENU_KEYS.enter);
+            if left || right || enter {
+                match self.menu_cursor {
+                    0 if crate::framegen::loaded_version() > 0 => {
+                        crate::framegen::set_runtime_enabled(!crate::framegen::runtime_enabled());
+                    }
+                    1 if crate::framegen::loaded_version() > 0 => {
+                        crate::framegen::set_runtime_async(!crate::framegen::runtime_async());
+                    }
+                    2 => {
+                        let cur = crate::external::display_sharpness().unwrap_or(0.35);
+                        let delta = if left { -0.05 } else { 0.05 };
+                        let next = ((cur + delta) * 20.0).round() / 20.0;
+                        crate::external::set_runtime_sharpness(next.clamp(0.0, 1.0));
+                    }
+                    3 => super::cycle_vsync_override(),
+                    4 => {
+                        shown().fetch_xor(true, Ordering::Relaxed);
+                    }
+                    5 => {
+                        super::request_trim_now();
+                        self.menu_trim_until = Some(now + Duration::from_secs(2));
+                    }
+                    _ => {}
+                }
+                self.menu_changed = true;
+                self.changed = true;
+            }
+        }
+        let making = crate::pipeline::making();
+        if making > 0 {
+            self.compile_zero_since = None;
+            if making > self.compile_peak {
+                self.compile_peak = making;
+            }
+            if self.compile_making == 0
+                || (self.compile_making != making && now.duration_since(self.compile_since) >= EVERY)
+            {
+                self.compile_making = making;
+                self.compile_since = now;
+                self.compile_changed = true;
+            }
+        } else if self.compile_making != 0 {
+            self.compile_making = 0;
+            self.compile_zero_since = Some(now);
+        } else if let Some(since) = self.compile_zero_since
+            && now.duration_since(since) >= Duration::from_secs(2)
+        {
+            self.compile_peak = 0;
+            self.compile_zero_since = None;
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
             return;
         }
-        let now = Instant::now();
         let dt_ms = (now - self.last).as_secs_f64() * 1e3;
         if self.frames == 0 && now - self.last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
@@ -858,9 +1248,22 @@ impl Panel {
         let other = local.map(|s| s.CurrentUsage.saturating_sub(known));
         let (sys_used, sys_total, sys_commit, _) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
+        let (fg_mode, fg_total) = crate::framegen::hud_status();
+        let upscaler = crate::external::upscaler_status();
+        let fg_delta = fg_total.saturating_sub(self.last_fg_generated);
+        self.last_fg_generated = fg_total;
+        let fg_out_fps = (fg_mode != 0 && fg_delta > 0)
+            .then(|| (frames + fg_delta as f64) / elapsed.as_secs_f64().max(0.001));
 
         self.snap = Some(Snapshot {
             fps,
+            fg_mode,
+            fg_out_fps,
+            fg_loaded: crate::framegen::loaded_version(),
+            fsr_version: upscaler.0,
+            render_size: upscaler.1,
+            output_size: upscaler.2,
+            fsr_sharpness: crate::external::display_sharpness(),
             frame_ms: ms,
             gpu_ms,
             gpu_pct,
@@ -894,8 +1297,7 @@ impl Panel {
         self.cost = now.elapsed();
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
+    /// Records the copy of the HUD box, compile banner, and/or F1 menu onto `back`.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -905,80 +1307,81 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        let draw_hud = shown().load(Ordering::Relaxed) && !self.failed && self.snap.is_some();
+        let draw_banner = self.compile_making > 0 && !self.banner_failed;
+        let draw_menu = self.menu_open && !self.menu_failed;
+        if !draw_hud && !draw_banner && !draw_menu {
             return;
         }
-        let Some(snap) = self.snap.as_ref() else {
-            return;
-        };
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
-        }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
-        }
-        let (w, h) = size(scale);
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if buffers.uploaded {
-                    list.ResourceBarrier(&[transition(
-                        &buffers.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(
-                    &buffers.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                buffers.uploaded = true;
+        let mut hud_box = None;
+
+        if draw_hud && let Some(snap) = self.snap.as_ref() {
+            if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                std::mem::forget(self.buffers.take());
+                self.buffers = Buffers::new(host, format, scale, BASE_W, BASE_H);
+                self.failed = self.buffers.is_none();
+                self.changed = true;
             }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
-            list.CopyTextureRegion(&to, dst_x, dst_y, 0, &from, Some(&part));
+            if let Some(buffers) = &mut self.buffers {
+                if std::mem::take(&mut self.changed) {
+                    buffers.write_canvas(&paint_hud(snap));
+                }
+                let (w, h) = size(scale);
+                let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
+                buffers.copy_to(&list.list, back, (width, height), (dst_x, dst_y));
+                hud_box = Some((dst_x, dst_y, w.min(width), h.min(height)));
+            }
         }
+
+        if draw_banner {
+            if self.banner.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                std::mem::forget(self.banner.take());
+                self.banner = Buffers::new(host, format, scale, BANNER_W, BANNER_H);
+                self.banner_failed = self.banner.is_none();
+                self.compile_changed = true;
+            }
+            if let Some(banner) = &mut self.banner {
+                if std::mem::take(&mut self.compile_changed) {
+                    banner.write_canvas(&paint_compile_banner(self.compile_making, self.compile_peak));
+                }
+                let bsize = (BANNER_W * scale, BANNER_H * scale);
+                let origin = banner_origin((width, height), bsize, scale, hud_box);
+                banner.copy_to(&list.list, back, (width, height), origin);
+            }
+        }
+
+        if draw_menu {
+            if self.menu_buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                std::mem::forget(self.menu_buffers.take());
+                self.menu_buffers = Buffers::new(host, format, scale, MENU_W, MENU_H);
+                self.menu_failed = self.menu_buffers.is_none();
+                self.menu_changed = true;
+            }
+            if let Some(menu) = &mut self.menu_buffers {
+                if std::mem::take(&mut self.menu_changed) {
+                    let view = F1MenuView {
+                        cursor: self.menu_cursor,
+                        fg_loaded: crate::framegen::loaded_version(),
+                        fg_enabled: crate::framegen::runtime_enabled(),
+                        fg_async: crate::framegen::runtime_async(),
+                        sharpness: crate::external::display_sharpness(),
+                        vsync: super::vsync_override_label(),
+                        hud_shown: shown().load(Ordering::Relaxed),
+                        trimmed_recently: self.menu_trim_until.is_some(),
+                    };
+                    menu.write_canvas(&paint_f1_menu(view));
+                }
+                let msize = (MENU_W * scale, MENU_H * scale);
+                let origin = menu_origin((width, height), msize, scale, hud_box);
+                menu.copy_to(&list.list, back, (width, height), origin);
+            }
+        }
+
         self.cost += began.elapsed();
     }
 }
@@ -1003,7 +1406,7 @@ mod tests {
     /// Every character the HUD uses has its own picture, and no two look alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: >[]").collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
@@ -1040,6 +1443,13 @@ mod tests {
     fn a_box_is_painted() {
         let snap = Snapshot {
             fps: 32.0,
+            fg_mode: 3,
+            fg_out_fps: Some(64.0),
+            fg_loaded: 3,
+            fsr_version: 4,
+            render_size: [1280, 720],
+            output_size: [1920, 1080],
+            fsr_sharpness: Some(0.35),
             frame_ms: 31.2,
             gpu_ms: 28.7,
             gpu_pct: 92,
@@ -1048,24 +1458,24 @@ mod tests {
             max_ms: 95.0,
             draws: 8903,
             dropped: 0,
-            width: 2560,
-            height: 1440,
-            gpu_name: "AMD RADEON RX 9070 XT".into(),
+            width: 1920,
+            height: 1080,
+            gpu_name: "AMD RADEON RX 7800 XT".into(),
             vram_local: Some((11 << 30, 13 << 30)),
             vram_dedicated: Some(16 << 30),
-            vram_shared: Some(4 << 30),
+            vram_shared: Some(2 << 30),
             vram_rt_gb: 2.8,
             vram_tex_gb: 3.5,
             vram_buf_gb: 1.2,
             vram_bvh_gb: 0.8,
             vram_other: Some(3 << 30),
-            cpu_name: "AMD RYZEN 7 9800X3D".into(),
+            cpu_name: "AMD RYZEN 7 7800X3D".into(),
             cpu_pct: 34.0,
             cores_pct: vec![60.0, 40.0, 90.0, 20.0],
-            proc_ram_gb: 32.4,
-            sys_ram_used_gb: 41.2,
-            sys_ram_total_gb: 61.4,
-            sys_commit_gb: 48.0,
+            proc_ram_gb: 18.4,
+            sys_ram_used_gb: 22.2,
+            sys_ram_total_gb: 31.1,
+            sys_commit_gb: 24.0,
             history_ms: vec![28.0, 31.0, 85.0, 32.0],
         };
         let canvas = paint_hud(&snap);
@@ -1081,6 +1491,24 @@ mod tests {
     }
 
     #[test]
+    fn compile_banner_and_f1_menu_paint_cleanly() {
+        let banner = paint_compile_banner(12, 48);
+        assert_eq!((banner.w, banner.h), (BANNER_W as usize, BANNER_H as usize));
+        let menu = paint_f1_menu(F1MenuView {
+            cursor: 2,
+            fg_loaded: 3,
+            fg_enabled: true,
+            fg_async: true,
+            sharpness: Some(0.35),
+            vsync: "OFF (TEARING)",
+            hud_shown: true,
+            trimmed_recently: false,
+        });
+        assert_eq!((menu.w, menu.h), (MENU_W as usize, MENU_H as usize));
+        assert_eq!(banner_origin((1920, 1080), (BANNER_W, BANNER_H), 1, Some((1380, 0, BASE_W, BASE_H))).1, 12);
+    }
+
+    #[test]
     fn counters_that_went_back_to_nothing_count_from_there() {
         let (mut a, mut b) = (Counters::default(), Counters::default());
         (a.0[0], b.0[0]) = (10, 30);
@@ -1091,11 +1519,11 @@ mod tests {
 
     #[test]
     fn panel_origin_places_in_requested_corner() {
-        assert_eq!(panel_origin(Corner::TopLeft, (1920, 1080), (540, 354)), (0, 0));
-        assert_eq!(panel_origin(Corner::TopRight, (1920, 1080), (540, 354)), (1380, 0));
-        assert_eq!(panel_origin(Corner::BottomLeft, (1920, 1080), (540, 354)), (0, 726));
-        assert_eq!(panel_origin(Corner::BottomRight, (1920, 1080), (540, 354)), (1380, 726));
-        assert_eq!(panel_origin(Corner::TopRight, (300, 200), (540, 354)), (0, 0));
+        assert_eq!(panel_origin(Corner::TopLeft, (1920, 1080), (540, BASE_H)), (0, 0));
+        assert_eq!(panel_origin(Corner::TopRight, (1920, 1080), (540, BASE_H)), (1380, 0));
+        assert_eq!(panel_origin(Corner::BottomLeft, (1920, 1080), (540, BASE_H)), (0, 1080 - BASE_H));
+        assert_eq!(panel_origin(Corner::BottomRight, (1920, 1080), (540, BASE_H)), (1380, 1080 - BASE_H));
+        assert_eq!(panel_origin(Corner::TopRight, (300, 200), (540, BASE_H)), (0, 0));
     }
 }
 

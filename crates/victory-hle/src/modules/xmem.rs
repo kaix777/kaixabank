@@ -886,6 +886,8 @@ fn create_physical_section(size: usize) -> Option<(HANDLE, Option<(std::fs::File
                     .write(true)
                     .create_new(true)
                     .custom_flags(0x0400_0000 /* FILE_FLAG_DELETE_ON_CLOSE */)
+                    // Temporary: keeps pages in RAM unless paging is forced.
+                    .attributes(0x0000_0100 /* FILE_ATTRIBUTE_TEMPORARY */)
                     .share_mode(0x0000_0004 /* FILE_SHARE_DELETE */)
                     .open(&path)
             };
