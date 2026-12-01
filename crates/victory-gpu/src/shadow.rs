@@ -47,6 +47,9 @@ pub(crate) struct Shadow {
     /// slots 1..8: recent sub-ranges round-robin) and the asking after which
     /// each was ([`Shadow::copy_stale`]). Locked inside `copied`'s lock.
     ranged: Mutex<RangedCache>,
+    /// Lock-free flag set once `ranged` holds any sub-range entry, letting
+    /// whole-page refreshes skip locking `ranged`.
+    has_ranged: std::sync::atomic::AtomicBool,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3557,15 +3560,20 @@ pub(crate) fn let_go_idle() {
     }
     let vmem = host().and_then(|h| h.video_memory());
     if let Some([_, _, shared_budget, shared_used]) = vmem {
+        let moderate_shared = if shared_budget >= (8 << 30) {
+            u128::from(shared_used) * 100 >= u128::from(shared_budget) * 55
+        } else {
+            shared_used >= (3 << 30) + (512 << 20)
+        };
         if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 70 {
             idle_ms = idle_ms.min(2_000);
             keep = keep.min(budget.unwrap_or(256 << 20) / 2);
-        } else if shared_used >= (3 << 30) + (512 << 20) {
-            // On 32 GB RAM hosts `shared_budget` is ~15 GiB, so 70% (>10.6 GiB)
-            // never triggers before commit explodes: trim idle shared windows
-            // back to `window_budget` once shared GPU memory passes 3.5 GiB.
+        } else if moderate_shared {
+            // On >= 8 GiB shared apertures (e.g. 32 GiB RAM -> ~15 GiB shared),
+            // trigger moderate trimming at 55% instead of 3.5 GiB so live shared
+            // windows stay resident instead of churning every sweep.
             idle_ms = idle_ms.min(5_000);
-            keep = keep.min(budget.unwrap_or(384 << 20));
+            keep = keep.min(budget.unwrap_or(512 << 20));
         }
     }
     // Separate VRAM-resident windows (direct card windows / BAR windows) from
@@ -3781,6 +3789,92 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[allow(clippy::too_many_arguments)]
+fn push_changed_dword_runs(
+    rel_base: usize,
+    runs: &[(usize, usize)],
+    coalesce_gap: usize,
+    track_kept: bool,
+    batched_kept_runs: &mut Vec<(usize, usize)>,
+    batched_card_runs: &mut Vec<(usize, usize)>,
+    stats_changed: &mut u64,
+    stats_runs: &mut u64,
+) {
+    for &(a, len) in runs {
+        let lo = rel_base + a;
+        if track_kept {
+            batched_kept_runs.push((lo, len));
+        }
+        push_coalesced_run(batched_card_runs, lo, lo + len, coalesce_gap);
+        *stats_changed += len as u64;
+    }
+    *stats_runs += runs.len() as u64;
+}
+
+/// Emits contiguous changed 32-byte block runs from a `safecopy::changed`
+/// bitmask (`bits`), merging adjacent set bits across `u64` word boundaries
+/// and bridging small card-dirty gaps up to `coalesce_gap`.
+#[allow(clippy::too_many_arguments)]
+fn push_changed_bit_runs(
+    bits: &[u64],
+    rel_base: usize,
+    coalesce_gap: usize,
+    track_kept: bool,
+    batched_kept_runs: &mut Vec<(usize, usize)>,
+    batched_card_runs: &mut Vec<(usize, usize)>,
+    stats_changed: &mut u64,
+    stats_runs: &mut u64,
+) -> bool {
+    let mut any = false;
+    let mut open: Option<(usize, usize)> = None;
+    let flush_open = |a: usize,
+                      len: usize,
+                      kept: &mut Vec<(usize, usize)>,
+                      card: &mut Vec<(usize, usize)>,
+                      changed: &mut u64,
+                      runs: &mut u64| {
+        let lo = rel_base + a;
+        if track_kept {
+            kept.push((lo, len));
+        }
+        push_coalesced_run(card, lo, lo + len, coalesce_gap);
+        *changed += len as u64;
+        *runs += 1;
+    };
+    for (w_idx, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        if w == 0 {
+            if let Some((a, len)) = open.take() {
+                flush_open(a, len, batched_kept_runs, batched_card_runs, stats_changed, stats_runs);
+            }
+            continue;
+        }
+        any = true;
+        let word_byte_base = w_idx * 64 * 32;
+        while w != 0 {
+            let bit_lo = w.trailing_zeros() as usize;
+            let shifted = w >> bit_lo;
+            let bit_count = (!shifted).trailing_zeros() as usize;
+            let run_start = word_byte_base + bit_lo * 32;
+            let run_len = bit_count * 32;
+            match open {
+                Some((a, len)) if a + len == run_start => open = Some((a, len + run_len)),
+                Some((a, len)) => {
+                    flush_open(a, len, batched_kept_runs, batched_card_runs, stats_changed, stats_runs);
+                    open = Some((run_start, run_len));
+                }
+                None => open = Some((run_start, run_len)),
+            }
+            let end_bit = bit_lo + bit_count;
+            w &= if end_bit >= 64 { 0 } else { u64::MAX << end_bit };
+        }
+    }
+    if let Some((a, len)) = open {
+        flush_open(a, len, batched_kept_runs, batched_card_runs, stats_changed, stats_runs);
+    }
+    any
+}
+
 /// Appends `[from, to)` into `runs`, merging overlaps and bridging tiny unchanged
 /// gaps up to `max_gap` bytes (safe where adjacent bytes in the reference already
 /// match title memory, e.g. [`Shadow::copy_stale`]).
@@ -3897,6 +3991,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            has_ranged: std::sync::atomic::AtomicBool::new(false),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_count: std::sync::atomic::AtomicUsize::new(0),
@@ -4874,6 +4969,9 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
+        if !self.has_ranged.load(Ordering::Acquire) {
+            return 0;
+        }
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.slots.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
@@ -4977,7 +5075,11 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let ranged = if crate::watch::light() && self.has_ranged.load(Ordering::Acquire) {
+            self.ranged(from, to)
+        } else {
+            0
+        };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -5047,6 +5149,7 @@ impl Shadow {
             ranged.slots[slot] = (from, to, now);
             ranged.next = ranged.next.wrapping_add(1);
         }
+        self.has_ranged.store(true, Ordering::Release);
     }
 
     /// Records `[from, to)` in `self.ranged` after a parallel split refresh when
@@ -5187,6 +5290,7 @@ impl Shadow {
             static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
                 const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
+        const COALESCE_GAP: usize = 32;
         let Some(card) = self.card.as_ref().filter(|_| !self.data.is_null() && (self.changes_only.load(Ordering::Relaxed) || send_changed())) else {
             if known && self.card.is_some() && !self.data.is_null() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -5196,27 +5300,89 @@ impl Shadow {
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         let track_kept = keeps();
+        let upcheck = crate::host::upcheck::on();
+        let direct_diff = !upcheck && crate::safecopy::on();
         let mut batched_kept_runs: Vec<(usize, usize)> = Vec::new();
         let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
         let mut stats_changed = 0u64;
         let mut stats_runs = 0u64;
-        SCRATCH.with_borrow_mut(|(title, runs)| {
-            title.resize(PAGE, 0);
-            let mut at = from;
-            while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
+        let mut at = from;
+        while at < to {
+            let n = (PAGE - at % PAGE).min(to - at);
+            // SAFETY: inside the mapping of the copy's CPU side, which nothing
+            // else reads or writes there: no shader's range holds it, and the
+            // parts of a refresh lie apart.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+            stats_total += n as u64;
+            if whole && !upcheck {
+                crate::host::copy_mapped(held.as_mut_ptr(), at as *const u8, n, false);
+                if track_kept {
+                    batched_kept_runs.push((at - start, n));
+                }
+                batched_card_runs.push((at - start, at - start + n));
+                stats_changed += n as u64;
+                stats_runs += 1;
+                at += n;
+                continue;
+            }
+            if !whole && direct_diff {
+                let records = n / 32;
+                let tail = n % 32;
+                let mut bits = [0u64; 32];
+                let words = records.div_ceil(64);
+                // Single pass directly over `title` -> `held`: unchanged 32B
+                // blocks never allocate, copy to staging, or dirty `held`.
+                let all_ok = records == 0
+                    || unsafe { crate::safecopy::changed(at as *const u8, held.as_mut_ptr(), records, &mut bits[..words]) };
+                let mut changed_any = push_changed_bit_runs(
+                    &bits[..words],
+                    at - start,
+                    COALESCE_GAP,
+                    track_kept,
+                    &mut batched_kept_runs,
+                    &mut batched_card_runs,
+                    &mut stats_changed,
+                    &mut stats_runs,
+                );
+                if all_ok {
+                    if tail > 0 {
+                        let tail_off = records * 32;
+                        let tail_at = at + tail_off;
+                        let mut tail_buf = [0u8; 32];
+                        crate::host::copy_mapped(tail_buf.as_mut_ptr(), tail_at as *const u8, tail, false);
+                        let tail_runs = dword_runs(tail_at, &tail_buf[..tail], &held[tail_off..n], 0);
+                        for &(a, len) in &tail_runs {
+                            held[tail_off + a..tail_off + a + len].copy_from_slice(&tail_buf[a..a + len]);
+                        }
+                        if !tail_runs.is_empty() {
+                            push_changed_dword_runs(
+                                at - start + tail_off,
+                                &tail_runs,
+                                COALESCE_GAP,
+                                track_kept,
+                                &mut batched_kept_runs,
+                                &mut batched_card_runs,
+                                &mut stats_changed,
+                                &mut stats_runs,
+                            );
+                            changed_any = true;
+                        }
+                    }
+                    if !changed_any {
+                        stats_same += n as u64;
+                    }
+                    at += n;
+                    continue;
+                }
+            }
+            SCRATCH.with_borrow_mut(|(title, runs)| {
+                title.resize(PAGE, 0);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                stats_total += n as u64;
+                let was = upcheck.then(|| held.to_vec());
                 if whole {
                     held.copy_from_slice(title);
                     if track_kept {
@@ -5233,28 +5399,24 @@ impl Shadow {
                     if runs.is_empty() {
                         stats_same += n as u64;
                     } else {
-                        // In `copy_stale` (outside shader writes), every dword in
-                        // `[at .. at + n]` already matches `title` inside `self.data`,
-                        // so bridging tiny unchanged gaps (<= 32B) slashes fragmented
-                        // dirty/pair scatter ranges without risking stale overwrites.
-                        const COALESCE_GAP: usize = 32;
-                        for &(a, len) in runs.iter() {
-                            let lo = at - start + a;
-                            if track_kept {
-                                batched_kept_runs.push((lo, len));
-                            }
-                            push_coalesced_run(&mut batched_card_runs, lo, lo + len, COALESCE_GAP);
-                            stats_changed += len as u64;
-                        }
-                        stats_runs += runs.len() as u64;
+                        push_changed_dword_runs(
+                            at - start,
+                            runs,
+                            COALESCE_GAP,
+                            track_kept,
+                            &mut batched_kept_runs,
+                            &mut batched_card_runs,
+                            &mut stats_changed,
+                            &mut stats_runs,
+                        );
                     }
                 }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                at += n;
-            }
-        });
+            });
+            at += n;
+        }
         if track_kept && !batched_kept_runs.is_empty() {
             self.changed_runs(0, &batched_kept_runs);
         }
@@ -6990,6 +7152,92 @@ mod window_tests {
         super::push_coalesced_run(&mut runs, 44, 60, 32); // gap = 16 <= 32 -> merge
         super::push_coalesced_run(&mut runs, 128, 144, 32); // gap = 68 > 32 -> separate
         assert_eq!(runs, vec![(16, 60), (128, 144)]);
+    }
+
+    #[test]
+    fn push_changed_bit_runs_merges_across_words_and_matches_safecopy_changed() {
+        // Test cross-word contiguous bits (bit 63 of word 0 + bit 0..1 of word 1) and gap coalescing.
+        let bits = [1u64 << 63, 0b11u64, 1u64 << 1];
+        let mut kept = Vec::new();
+        let mut card = Vec::new();
+        let mut changed = 0;
+        let mut runs = 0;
+        assert!(super::push_changed_bit_runs(
+            &bits,
+            1024,
+            32,
+            true,
+            &mut kept,
+            &mut card,
+            &mut changed,
+            &mut runs,
+        ));
+        assert_eq!(kept, vec![(1024 + 63 * 32, 96), (1024 + 129 * 32, 32)]);
+        assert_eq!(card, vec![(1024 + 63 * 32, 1024 + 63 * 32 + 96), (1024 + 129 * 32, 1024 + 130 * 32)]);
+        assert_eq!(changed, 128);
+        assert_eq!(runs, 2);
+
+        // Compare `safecopy::changed` + `push_changed_bit_runs` + tail diff against `word_runs_put_into`.
+        if !crate::safecopy::on() {
+            return;
+        }
+        let n = 4096 + 768 + 13;
+        let mut title = vec![0xA5u8; n];
+        let mut held_fast = title.clone();
+        let mut held_ref = title.clone();
+        // Inject sparse, adjacent, cross-word (around 2048), and tail mutations.
+        title[0] = 1;
+        title[63 * 32 + 4] = 2;
+        title[64 * 32 + 9] = 3;
+        title[65 * 32 + 12] = 4;
+        title[4096] = 5;
+        title[n - 5] = 6;
+
+        let mut ref_runs = Vec::new();
+        super::word_runs_put_into(0x1000, &title, &mut held_ref, &mut ref_runs);
+        let mut ref_card = Vec::new();
+        for &(a, len) in &ref_runs {
+            super::push_coalesced_run(&mut ref_card, a, a + len, 32);
+        }
+
+        let records = n / 32;
+        let mut scan_bits = [0u64; 32];
+        let words = records.div_ceil(64);
+        assert!(unsafe {
+            crate::safecopy::changed(title.as_ptr(), held_fast.as_mut_ptr(), records, &mut scan_bits[..words])
+        });
+        let mut fast_kept = Vec::new();
+        let mut fast_card = Vec::new();
+        let mut fast_changed = 0;
+        let mut fast_runs = 0;
+        super::push_changed_bit_runs(
+            &scan_bits[..words],
+            0,
+            32,
+            true,
+            &mut fast_kept,
+            &mut fast_card,
+            &mut fast_changed,
+            &mut fast_runs,
+        );
+        let tail_off = records * 32;
+        let tail_runs = super::dword_runs(0x1000 + tail_off, &title[tail_off..], &held_fast[tail_off..], 0);
+        for &(a, len) in &tail_runs {
+            held_fast[tail_off + a..tail_off + a + len].copy_from_slice(&title[tail_off + a..tail_off + a + len]);
+            super::push_coalesced_run(&mut fast_card, tail_off + a, tail_off + a + len, 32);
+        }
+
+        assert_eq!(held_fast, held_ref);
+        assert_eq!(fast_card.len(), ref_card.len());
+        for (&(flo, fhi), &(rlo, rhi)) in fast_card.iter().zip(&ref_card) {
+            assert!(flo <= rlo && rhi <= fhi, "fast range {flo}..{fhi} did not cover ref {rlo}..{rhi}");
+        }
+        // Unchanged fast path must emit zero runs.
+        scan_bits.fill(0);
+        assert!(unsafe {
+            crate::safecopy::changed(title.as_ptr(), held_fast.as_mut_ptr(), records, &mut scan_bits[..words])
+        });
+        assert!(scan_bits[..words].iter().all(|&w| w == 0));
     }
 }
 
