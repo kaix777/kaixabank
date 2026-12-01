@@ -130,7 +130,7 @@ fn kept() -> u64 {
         Some(mb) => mb.saturating_mul(1 << 20),
         None if on_card() => 256 << 20,
         None if crate::residency::limited_host_ram() => 256 << 20,
-        None => 512 << 20,
+        None => 768 << 20,
     }
 }
 
@@ -164,7 +164,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            return Some(spare.remove(i));
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -186,33 +186,52 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
+/// Largest single buffer kept in [`SPARE`] so one giant spike does not displace the ring.
+const MAX_CACHED_ONE: u64 = 64 << 20;
+
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let budget = kept();
+    if memory.size > MAX_CACHED_ONE && budget >= MAX_CACHED_ONE {
+        drop(memory);
+        return;
     }
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep most-recently-used buffers at the back and evict oldest entries
+        // from the front so large burst upload buffers (e.g. 8-64 MiB) stay warm
+        // instead of thrashing `CreateCommittedResource`.
+        spare.push(memory);
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        let mut drop_count = 0usize;
+        while drop_count < spare.len() && total > budget {
+            total = total.saturating_sub(spare[drop_count].size);
+            drop_count += 1;
+        }
+        spare.drain(..drop_count).collect()
+    };
+    drop(dropped);
 }
 
 pub(super) fn trim() {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::residency::critical_commit() {
-        let dropped = std::mem::take(&mut *spare);
-        drop(dropped);
-        return;
-    }
-    // Under moderate host pressure, keep up to 128 MiB of warm upload ring
-    // buffers so active frames do not thrash `CreateCommittedResource` across
-    // in-flight submissions.
-    const WARM_CAP: u64 = 128 << 20;
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    let mut dropped = Vec::new();
-    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
-        dropped.push(spare.remove(0));
-    }
-    drop(spare);
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::residency::critical_commit() {
+            std::mem::take(&mut *spare)
+        } else {
+            // Under moderate host pressure, keep up to 128 MiB of the most
+            // recently used upload ring buffers so active frames do not thrash
+            // `CreateCommittedResource` across in-flight submissions.
+            const WARM_CAP: u64 = 128 << 20;
+            let mut total: u64 = spare.iter().map(|m| m.size).sum();
+            let mut drop_count = 0usize;
+            while drop_count < spare.len() && total > WARM_CAP {
+                total = total.saturating_sub(spare[drop_count].size);
+                drop_count += 1;
+            }
+            spare.drain(..drop_count).collect()
+        }
+    };
     drop(dropped);
 }
 

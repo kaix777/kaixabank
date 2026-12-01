@@ -4991,17 +4991,40 @@ impl Shadow {
         };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            if to - from >= ranged.slots[0].1 - ranged.slots[0].0 {
-                ranged.slots[0] = (from, to, now);
-            } else {
-                let slot = 1 + (ranged.next % (ranged.slots.len() - 1));
-                ranged.slots[slot] = (from, to, now);
-                ranged.next = ranged.next.wrapping_add(1);
-            }
+            self.record_ranged(from, to, now);
         }
         bytes
+    }
+
+    /// Records that `[from, to)` is up to date as of asking `now` in `self.ranged`.
+    fn record_ranged(&self, from: usize, to: usize, now: u64) {
+        let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        if to - from >= ranged.slots[0].1 - ranged.slots[0].0 {
+            ranged.slots[0] = (from, to, now);
+        } else {
+            let slot = 1 + (ranged.next % (ranged.slots.len() - 1));
+            ranged.slots[slot] = (from, to, now);
+            ranged.next = ranged.next.wrapping_add(1);
+        }
+    }
+
+    /// Records `[from, to)` in `self.ranged` after a parallel split refresh when
+    /// `[from, to)` is watched, unsplit by shader writes, and covered by `now`.
+    pub(crate) fn note_ranged_split(&self, address: usize, len: usize, now: u64) {
+        if self.place.is_some() || !crate::watch::light() {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to || !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return;
+        }
+        if self.pending_count.load(Ordering::Acquire) != 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return;
+        }
+        self.record_ranged(from, to, now);
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
