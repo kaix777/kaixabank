@@ -423,11 +423,11 @@ pub fn request_shutdown(why: &'static str) {
 }
 
 fn stop_event_name(pid: u32) -> String {
-    format!("Local\\RAZDA4A_XEN_STOP_{pid}")
+    format!("Local\\KAIXABANK_STOP_{pid}")
 }
 
 /// Installs Windows console Ctrl+C / Ctrl+Break / close handling and a per-PID
-/// named stop event (`Local\RAZDA4A_XEN_STOP_<pid>`) so terminal signals or the
+/// named stop event (`Local\KAIXABANK_STOP_<pid>`) so terminal signals or the
 /// launcher close the title cleanly instead of terminating mid-save.
 pub fn install_console_shutdown() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -446,12 +446,12 @@ pub fn install_console_shutdown() {
         unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> i32 {
             match ctrl_type {
                 CTRL_C_EVENT | CTRL_BREAK_EVENT => {
-                    eprintln!("[RAZDA4A XEN] Ctrl+C received — shutting down cleanly...");
+                    eprintln!("[kaixabank] Ctrl+C received — shutting down cleanly...");
                     request_shutdown("console Ctrl+C");
                     1
                 }
                 CTRL_CLOSE_EVENT => {
-                    eprintln!("[RAZDA4A XEN] Console closing — saving caches and shutting down...");
+                    eprintln!("[kaixabank] Console closing — saving caches and shutting down...");
                     request_shutdown("console closed");
                     // Windows terminates after the handler returns on CTRL_CLOSE_EVENT;
                     // give `end_title` time to flush caches and call TerminateProcess.
@@ -487,7 +487,7 @@ pub fn install_console_shutdown() {
                     WaitForSingleObject(event, INFINITE);
                     CloseHandle(event);
                 }
-                eprintln!("[RAZDA4A XEN] Stop signal received — shutting down cleanly...");
+                eprintln!("[kaixabank] Stop signal received — shutting down cleanly...");
                 request_shutdown("console Ctrl+C");
             });
     });
@@ -731,6 +731,6 @@ mod tests {
 
     #[test]
     fn stop_event_name_includes_pid() {
-        assert_eq!(stop_event_name(4242), "Local\\RAZDA4A_XEN_STOP_4242");
+        assert_eq!(stop_event_name(4242), "Local\\KAIXABANK_STOP_4242");
     }
 }

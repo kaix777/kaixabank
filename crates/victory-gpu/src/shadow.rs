@@ -3476,7 +3476,7 @@ fn card_window_idle_ms() -> u64 {
         std::env::var("VICTORY_CARD_WINDOW_IDLE_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(60_000)
+            .unwrap_or(45_000)
             .max(2_000)
     })
 }
@@ -3547,62 +3547,63 @@ pub(crate) fn let_go_idle() {
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
         });
     let vram_warm = vmem.is_some_and(|[v_budget, v_used, ..]| {
-        v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 85
+        v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 82
     });
     let vram_idle_ms = if vram_critical {
-        2_000
+        1_500
     } else if vram_emergency {
-        5_000
+        4_000
     } else if vram_warm {
-        card_window_idle_ms().min(30_000)
+        card_window_idle_ms().min(20_000)
     } else {
         card_window_idle_ms()
     };
-    let max_vram_evict: usize = if vram_critical { 32 } else if vram_emergency { 16 } else { 8 };
+    let max_vram_evict: usize = if vram_critical { 64 } else if vram_emergency { 24 } else { 10 };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
-        }
-        let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
-        let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
-        let mut gone_keys: Vec<(u64, u64)> = Vec::new();
-        for (&key, s) in map.iter() {
-            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
-                continue;
-            }
-            let used = s.used.load(Ordering::Relaxed);
-            let vram_only = s.card_direct() || s.mapped;
-            if vram_only {
-                if crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
-                    eligible_vram.push((used, key));
-                }
-            } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
-            }
-        }
-        if !eligible_vram.is_empty() {
-            eligible_vram.sort_unstable_by_key(|&(used, _)| used);
-            for (_, key) in eligible_vram.into_iter().take(max_vram_evict) {
-                gone_keys.push(key);
-            }
-        }
-        eligible_shared.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible_shared.len()).collect()
+            Vec::new()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible_shared
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            window_victims(&entries, keep)
-        };
-        for i in victims {
-            gone_keys.push(eligible_shared[i].1);
+            let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
+            let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
+            let mut gone_keys: Vec<(u64, u64)> = Vec::new();
+            for (&key, s) in map.iter() {
+                if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+                    continue;
+                }
+                let used = s.used.load(Ordering::Relaxed);
+                let vram_only = s.card_direct() || s.mapped;
+                if vram_only {
+                    if crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
+                        eligible_vram.push((used, key));
+                    }
+                } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
+                }
+            }
+            if !eligible_vram.is_empty() {
+                eligible_vram.sort_unstable_by_key(|&(used, _)| used);
+                for (_, key) in eligible_vram.into_iter().take(max_vram_evict) {
+                    gone_keys.push(key);
+                }
+            }
+            eligible_shared.sort_unstable_by_key(|&(used, _, _, _)| used);
+            let victims = if keep == u64::MAX {
+                (0..eligible_shared.len()).collect()
+            } else {
+                let entries: Vec<(u64, u64, usize)> = eligible_shared
+                    .iter()
+                    .map(|&(used, _, id, len)| (used, len, id))
+                    .collect();
+                window_victims(&entries, keep)
+            };
+            for i in victims {
+                gone_keys.push(eligible_shared[i].1);
+            }
+            gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         }
-        gone_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3616,6 +3617,67 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    // Also trim read-only or decommitted host copies stored in `BUFFERS` (which
+    // are recreated lazily by `lookup` if accessed again) to bound VRAM/COMMIT growth.
+    evict_idle_buffers(vram_idle_ms.min(idle_ms));
+}
+
+fn evict_idle_buffers(idle_ms: u64) {
+    const IDLE_FRAMES: u64 = 4;
+    const MAX_SCAN: usize = 512;
+    const MAX_EVICT: usize = 64;
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        if map.is_empty() {
+            return;
+        }
+        let cursor = CURSOR.load(Ordering::Relaxed);
+        let mut scanned = 0usize;
+        let mut keys = Vec::new();
+        let mut next_cursor = 0u64;
+        for (&key, entry) in map.range((cursor, 0)..) {
+            scanned += 1;
+            next_cursor = key.0.saturating_add(1);
+            if let Some(s) = entry.shadow.as_ref()
+                && s.place.is_none()
+                && Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1
+            {
+                let decommitted = !crate::texture::committed(key.0 as *const u8, 1);
+                let idle_ro = !s.written.load(Ordering::Relaxed)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES);
+                if decommitted || idle_ro {
+                    keys.push(key);
+                    if keys.len() >= MAX_EVICT {
+                        break;
+                    }
+                }
+            }
+            if scanned >= MAX_SCAN {
+                break;
+            }
+        }
+        if scanned < MAX_SCAN && keys.len() < MAX_EVICT {
+            CURSOR.store(0, Ordering::Relaxed);
+        } else {
+            CURSOR.store(next_cursor, Ordering::Relaxed);
+        }
+        keys.into_iter()
+            .filter_map(|k| map.get_mut(&k).and_then(|e| e.shadow.take()))
+            .collect()
+    };
+    if !gone.is_empty() {
+        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        crate::host::trail(|| {
+            format!("sweep: {went} idle buffer copies evicted ({} KiB)", bytes >> 10)
+        });
+        for shadow in gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
     }
 }
 

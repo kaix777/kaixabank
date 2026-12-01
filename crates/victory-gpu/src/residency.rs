@@ -460,13 +460,13 @@ pub(crate) fn compute_vram_policy(
             } else {
                 2560
             },
-            card_windows_percent: if tight_host_ram { 82 } else { 74 },
+            card_windows_percent: if tight_host_ram { 80 } else { 70 },
             windows_bar_mb: if series_s { 4096 } else { 3072 },
-            windows_bar_percent: if tight_host_ram { 85 } else { 90 },
-            pool_reclaim_percent: if tight_host_ram { 86 } else { 88 },
-            pool_spare_kept: if tight_host_ram { 6 } else { 6 },
+            windows_bar_percent: if tight_host_ram { 85 } else { 88 },
+            pool_reclaim_percent: if tight_host_ram { 84 } else { 85 },
+            pool_spare_kept: 4,
             staging_nonlocal_cap_mb: if tight_host_ram { 192 } else { 512 },
-            window_budget_mb: if tight_host_ram { 128 } else { 384 },
+            window_budget_mb: if tight_host_ram { 128 } else { 256 },
         },
         VramTier::Gb24 => VramPolicy {
             tier,

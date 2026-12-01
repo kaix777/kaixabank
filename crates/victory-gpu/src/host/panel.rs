@@ -683,7 +683,7 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     }
 
     // 5. Hardware & memory rows.
-    let val_x = 104u32;
+    let val_x = 126u32;
     let max_chars = ((BASE_W - val_x - 10) / 12) as usize;
 
     // GPU
@@ -729,8 +729,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
         }
     }
 
-    // VICTORY
-    c.text(14, 308, 2, LABEL, "VICTORY");
+    // KAIXABANK
+    c.text(14, 308, 2, LABEL, "KAIXABANK");
     let vic_line = format!("COMMIT {:.1} GiB | DROP {}", s.proc_ram_gb, s.dropped);
     c.text_sep(val_x, 308, 2, WHITE, &trunc(&vic_line, max_chars));
 
@@ -844,7 +844,7 @@ const MENU_ROWS: usize = 6;
 fn paint_f1_menu(v: F1MenuView) -> Canvas {
     let mut c = Canvas::new(MENU_W, MENU_H, BG);
     c.border(0, 0, MENU_W, MENU_H, LABEL);
-    c.text(12, 10, 2, LABEL, "RAZDA4A XEN - LIVE MENU");
+    c.text(12, 10, 2, LABEL, "KAIXABANK - LIVE MENU");
     c.text(12, 27, 1, MUTED, "UP/DOWN SELECT  LEFT/RIGHT ADJUST  F1 CLOSE");
     c.rect(10, 38, MENU_W - 20, 1, BORDER);
 
@@ -1420,7 +1420,7 @@ mod tests {
     fn video_memory_keeps_budget_capacity_and_usage_distinct() {
         let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
         assert_eq!(lines, ["LOCAL 17.0 | BUDGET 16.0 GiB", "DED CAP 24.0 | SHARED 0.5 GiB"]);
-        let width = (BASE_W - 104 - 10) / 12;
+        let width = (BASE_W - 126 - 10) / 12;
         let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
         for line in large {
             assert!(line.len() <= width as usize, "{line}");

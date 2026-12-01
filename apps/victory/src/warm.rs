@@ -41,7 +41,7 @@ fn install_ctrl_handler() {
             match ctrl_type {
                 CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
                     if !STOPPING.swap(true, Ordering::SeqCst) {
-                        eprintln!("[RAZDA4A XEN] Warm cancelled — stopping workers cleanly...");
+                        eprintln!("[kaixabank] Warm cancelled — stopping workers cleanly...");
                     }
                     1
                 }

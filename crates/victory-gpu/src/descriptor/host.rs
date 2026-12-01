@@ -3464,6 +3464,77 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Scans up to `max_scan` placed-texture start addresses in `self.placed`
+    /// and unpins up to `max_clear` slots whose title memory is no longer
+    /// committed, freeing their `ID3D12Resource` references for `resource::let_go_idle`.
+    pub(crate) fn trim_decommitted_slots(&self, max_scan: usize, max_clear: usize) -> usize {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
+        if self.sampler {
+            return 0;
+        }
+        let victims: Vec<(u32, u64)> = {
+            let Ok(placed) = self.placed.try_lock() else {
+                return 0;
+            };
+            if placed.by_start.is_empty() {
+                SCAN_CURSOR.store(0, Relaxed);
+                return 0;
+            }
+            let cursor = SCAN_CURSOR.load(Relaxed);
+            let mut scanned = 0usize;
+            let mut next_cursor = 0u64;
+            let mut out = Vec::new();
+            for (&start, (_, slots)) in placed.by_start.range(cursor..) {
+                scanned += 1;
+                next_cursor = start.saturating_add(1);
+                if !crate::texture::committed(start as *const u8, 1) {
+                    for &slot in slots {
+                        if self.kept_raw.get(slot as usize).is_some_and(|a| a.load(Relaxed) != 0) {
+                            out.push((slot, start));
+                            if out.len() >= max_clear {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len() >= max_clear {
+                        break;
+                    }
+                }
+                if scanned >= max_scan {
+                    break;
+                }
+            }
+            if scanned < max_scan && out.len() < max_clear {
+                SCAN_CURSOR.store(0, Relaxed);
+            } else {
+                SCAN_CURSOR.store(next_cursor, Relaxed);
+            }
+            out
+        };
+        let mut cleared = 0usize;
+        for (slot, start) in victims {
+            let _made = self.made.lock(slot);
+            let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+                continue;
+            };
+            let matches_unmapped = matches!(
+                view_at(key as u32, (key >> 32) as u32),
+                Some(View::Placed(false, _, desc))
+                    if (u64::from(desc[10]) | (u64::from(desc[11]) << 32)) == start
+                        && !crate::texture::committed(start as *const u8, 1)
+            );
+            if !matches_unmapped {
+                continue;
+            }
+            self.unmake(slot);
+            let _ = self.note_buffer(slot, None, false);
+            self.texture_slot_here(slot);
+            cleared += 1;
+        }
+        cleared
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
