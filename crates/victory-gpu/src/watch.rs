@@ -678,24 +678,32 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+#[derive(Default)]
+struct AskingState {
+    held: Vec<(usize, usize)>,
+    waiters: usize,
+}
+
+static ASKING: (Mutex<AskingState>, Condvar) = (Mutex::new(AskingState { held: Vec::new(), waiters: 0 }), Condvar::new());
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| a < last && first < b) {
-            held = waited(0, || {
-                let mut held = held;
-                while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.iter().any(|&(a, b)| a < last && first < b) {
+            state = waited(0, || {
+                let mut state = state;
+                state.waiters += 1;
+                while state.held.iter().any(|&(a, b)| a < last && first < b) {
+                    state = ASKING.1.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                held
+                state.waiters -= 1;
+                state
             });
         }
-        held.push((first, last));
+        state.held.push((first, last));
         Asking(first, last)
     }
 
@@ -707,12 +715,15 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = state.held.iter().position(|&r| r == (self.0, self.1)) {
+            state.held.swap_remove(i);
         }
-        drop(held);
-        ASKING.1.notify_all();
+        let notify = state.waiters > 0;
+        drop(state);
+        if notify {
+            ASKING.1.notify_all();
+        }
     }
 }
 

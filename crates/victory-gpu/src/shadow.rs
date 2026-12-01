@@ -2683,29 +2683,37 @@ fn under_fused() -> bool {
 /// takes `title`'s bytes (the words of the tail that differ, one by one):
 /// `held` is `title` afterwards.
 fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_put_into(at, title, held, &mut runs);
+    runs
+}
+
+/// Reusable-buffer variant of [`word_runs_put`] so hot page loops avoid
+/// per-page heap allocations.
+fn word_runs_put_into(at: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_put_avx2(title, held) };
+        unsafe { word_runs_put_avx2_into(title, held, runs) };
+        return;
     }
-    let runs = dword_runs(at, title, held, 0);
-    for &(r, m) in &runs {
+    *runs = dword_runs(at, title, held, 0);
+    for &(r, m) in runs.iter() {
         held[r..r + m].copy_from_slice(&title[r..r + m]);
     }
-    runs
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_put_avx2_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => {
-            if runs.is_empty() {
+            if runs.is_empty() && runs.capacity() < 64 {
                 runs.reserve(64);
             }
             runs.push((from, len));
@@ -2764,7 +2772,6 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -5176,8 +5183,9 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// A page of title memory, as read, plus reusable diff-run scratch.
+            static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| !self.data.is_null() && (self.changes_only.load(Ordering::Relaxed) || send_changed())) else {
             if known && self.card.is_some() && !self.data.is_null() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -5187,12 +5195,14 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let track_kept = keeps();
+        let mut batched_kept_runs: Vec<(usize, usize)> = Vec::new();
         let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
         let mut stats_changed = 0u64;
         let mut stats_runs = 0u64;
-        TITLE.with_borrow_mut(|title| {
+        SCRATCH.with_borrow_mut(|(title, runs)| {
             title.resize(PAGE, 0);
             let mut at = from;
             while at < to {
@@ -5209,7 +5219,9 @@ impl Shadow {
                 stats_total += n as u64;
                 if whole {
                     held.copy_from_slice(title);
-                    self.changed(at - start, at - start + n);
+                    if track_kept {
+                        batched_kept_runs.push((at - start, n));
+                    }
                     batched_card_runs.push((at - start, at - start + n));
                     stats_changed += n as u64;
                     stats_runs += 1;
@@ -5217,18 +5229,20 @@ impl Shadow {
                     // Single fused AVX2 compare-and-copy pass (falls back to
                     // `dword_runs` + copy for unaligned slices); unchanged
                     // pages allocate nothing and skip `changed` + `card.dirty`.
-                    let runs = word_runs_put(at, title, held);
+                    word_runs_put_into(at, title, held, runs);
                     if runs.is_empty() {
                         stats_same += n as u64;
                     } else {
-                        self.changed_runs(at - start, &runs);
                         // In `copy_stale` (outside shader writes), every dword in
                         // `[at .. at + n]` already matches `title` inside `self.data`,
                         // so bridging tiny unchanged gaps (<= 32B) slashes fragmented
                         // dirty/pair scatter ranges without risking stale overwrites.
                         const COALESCE_GAP: usize = 32;
-                        for &(a, len) in &runs {
+                        for &(a, len) in runs.iter() {
                             let lo = at - start + a;
+                            if track_kept {
+                                batched_kept_runs.push((lo, len));
+                            }
                             push_coalesced_run(&mut batched_card_runs, lo, lo + len, COALESCE_GAP);
                             stats_changed += len as u64;
                         }
@@ -5241,6 +5255,9 @@ impl Shadow {
                 at += n;
             }
         });
+        if track_kept && !batched_kept_runs.is_empty() {
+            self.changed_runs(0, &batched_kept_runs);
+        }
         if !batched_card_runs.is_empty() {
             self.card_changed_runs(batched_card_runs.into_iter());
         }

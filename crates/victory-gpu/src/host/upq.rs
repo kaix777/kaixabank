@@ -47,22 +47,13 @@ const MOST: u64 = 512 << 20;
 /// Our buffers are made in sizes of powers of two from this on.
 const LEAST: u64 = 4 << 20;
 
-fn least_bounce() -> u64 {
-    if crate::residency::limited_host_ram() { LEAST } else { 16 << 20 }
-}
-
 /// The size of a new buffer for `total` bytes, or `None` if the one we
 /// have (`have` bytes) holds them.
-#[cfg(test)]
 fn bounce_size(have: Option<u64>, total: u64) -> Option<u64> {
-    bounce_size_at(have, total, LEAST)
-}
-
-fn bounce_size_at(have: Option<u64>, total: u64, min_bytes: u64) -> Option<u64> {
     if have.is_some_and(|have| have >= total) {
         return None;
     }
-    Some(total.next_power_of_two().max(min_bytes))
+    Some(total.next_power_of_two().max(LEAST))
 }
 
 fn idle_slot(total: u64, capacities: impl Iterator<Item = u64>) -> Option<usize> {
@@ -190,7 +181,7 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    if let Some(size) = bounce_size_at(slot.bounce.as_ref().map(|b| b.1), total, least_bounce()) {
+    if let Some(size) = bounce_size(slot.bounce.as_ref().map(|b| b.1), total) {
         // The slot's last submission has run, but a buffer let go goes
         // through the bury lag like every other object of ours: the device
         // losses of 2026-11-25 were memory freed too early.
