@@ -243,10 +243,56 @@ struct Providers {
 
 static API: OnceLock<Api> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Frames generated in all, for the F3 overlay.
+static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
+/// Runtime F1 toggle for frame generation (`-1` = default armed, `0` = off, `1` = on).
+static RUNTIME_ENABLED: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+/// Runtime F1 toggle for async compute (`-1` = follow `VICTORY_FRAMEGEN_ASYNC`, `0` = off, `1` = on).
+static RUNTIME_ASYNC: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 /// Whether frame generation is actively doubling frames on the presenter right now.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// For the F3 overlay: (frame generation version while it is doubling frames, 0 when not;
+/// frames generated in all).
+pub(crate) fn hud_status() -> (u8, u64) {
+    let version = if ml_enabled() { 4 } else { 3 };
+    (if active() { version } else { 0 }, TOTAL_GENERATED.load(Ordering::Relaxed))
+}
+
+/// For the F3 overlay: the frame generation loaded (3 analytical, 4 ML), 0
+/// when none is.
+pub(crate) fn loaded_version() -> u8 {
+    match api() {
+        Some(api) if api.legacy_providers.is_none() => 4,
+        Some(_) => 3,
+        None => 0,
+    }
+}
+
+pub(crate) fn runtime_enabled() -> bool {
+    match RUNTIME_ENABLED.load(Ordering::Relaxed) {
+        0 => false,
+        _ => true,
+    }
+}
+
+pub(crate) fn set_runtime_enabled(on: bool) {
+    RUNTIME_ENABLED.store(i8::from(on), Ordering::Relaxed);
+}
+
+pub(crate) fn runtime_async() -> bool {
+    match RUNTIME_ASYNC.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => async_enabled(),
+    }
+}
+
+pub(crate) fn set_runtime_async(on: bool) {
+    RUNTIME_ASYNC.store(i8::from(on), Ordering::Relaxed);
 }
 
 /// A provider for an effect. A null device enumerates the SDK's built-in
@@ -312,6 +358,17 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     // SAFETY: the API's query export, with its signature.
     let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
     let legacy_providers = if ml {
+        // ML frame generation is the driver's, for some GPUs only (RX 9000): the DLL loads on
+        // any, and without this check an RX 7000 found out only when the swap chain was made,
+        // then ran with frame generation waiting for good. Refused here, the caller falls back
+        // to Frame Generation 3.
+        let device = crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut());
+        if device.is_null()
+            || find_provider(query, CREATE, device, b"4.0.2").is_none()
+            || find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0").is_none()
+        {
+            return Err("the GPU's driver does not offer ML frame generation (4.0.2 generator, 4.0.0 proxy)".into());
+        }
         None
     } else {
         Some(Providers {
@@ -447,6 +504,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // the generated-frame count in it.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        TOTAL_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
     } else {
         g.error.store(code, Ordering::Relaxed);
     }
@@ -715,8 +773,8 @@ impl Presentation {
             present_user: null_mut(),
             generate_callback: generator.map(|_| generate as Callback),
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
-            enabled: armed,
-            allow_async: armed && async_enabled(),
+            enabled: armed && runtime_enabled(),
+            allow_async: armed && runtime_enabled() && runtime_async(),
             hudless,
             flags: 0,
             only_generated: false,

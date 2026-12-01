@@ -130,7 +130,7 @@ fn kept() -> u64 {
         Some(mb) => mb.saturating_mul(1 << 20),
         None if on_card() => 256 << 20,
         None if crate::residency::limited_host_ram() => 256 << 20,
-        None => 1024 << 20,
+        None => 512 << 20,
     }
 }
 
@@ -168,8 +168,10 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     }
     // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // submissions send differs from frame to frame. At least 1 MiB (was
+    // 8 MiB: a submission sends ~0.4 MB on average, and hundreds in the air
+    // multiplied by 8 MiB wasted gigabytes of shared memory & commit).
+    let size = size.max(1 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -356,9 +358,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
     if !direct_moves.is_empty() {
         let _p2_sd = crate::phase2_prof::span(crate::phase2_prof::t::SEND_DIRECT);
-        const CHUNK: usize = 256 << 10;
+        const CHUNK: usize = 64 << 10;
         let direct_bytes = direct_total as usize;
-        if direct_bytes >= CHUNK {
+        if direct_bytes >= CHUNK || direct_moves.len() >= 16 {
             let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(direct_moves.len() + direct_bytes / CHUNK);
             for (src, dst, len) in direct_moves {
                 let mut off = 0;

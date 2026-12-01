@@ -2442,6 +2442,27 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
+    /// Whether a texture of about `bytes` made for slot `index` would take
+    /// the place of the one the slot shows now, no smaller than it, with a
+    /// full card: the slot lets the old one go when the new one shows, so
+    /// the card holds about as much as before.
+    pub(crate) fn texture_slot_swaps(&self, index: u32, bytes: u64) -> bool {
+        bytes > 0 && self.kept_in(index).is_some_and(|old| crate::resource::host_bytes(&old) >= bytes)
+    }
+
+    /// Lock-free check that host slot `index` already holds the view described
+    /// by title record `words` (single atomic load).
+    #[inline]
+    pub(crate) fn is_quick_made(&self, index: u32, words: [u32; 3]) -> bool {
+        if index >= self.count || words[0] != VIEW_TAG || !quick_mirror() {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made
@@ -3211,7 +3232,6 @@ impl HostHeap {
                 }
                 if let View::Constant(address, size) = view {
                     if !crate::port_cbv::on() {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FAIL_PORT_OFF);
                         return None;
                     }
                     if !crate::port_cbv::in_place_on() {
@@ -5054,10 +5074,13 @@ fn make_twinned(
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
             if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
-                );
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::debug!(
+                        address = format_args!("{address:#x}"),
+                        "constant buffer not 256-byte aligned on the host"
+                    );
+                });
                 return None;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {

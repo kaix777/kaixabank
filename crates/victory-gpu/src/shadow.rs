@@ -1799,15 +1799,6 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, and the word that there
-/// is something.
-struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
-    more: std::sync::Condvar,
-    /// How many jobs there are, for [`spin`].
-    there: std::sync::atomic::AtomicUsize,
-}
-
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
 /// most (0, the default: not at all): asleep, a thread is woken in 50 us and
 /// more, 95 times a frame.
@@ -1837,47 +1828,175 @@ fn wide_thread_count(asked: Option<usize>, processors: usize) -> usize {
 
 /// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`).
 fn wide_threads() -> usize {
-    let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
-    let procs = std::thread::available_parallelism().map_or(8, |n| n.get());
-    wide_thread_count(asked, procs)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        let procs = std::thread::available_parallelism().map_or(8, |n| n.get());
+        wide_thread_count(asked, procs)
+    })
 }
 
-fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
+#[derive(Clone, Copy)]
+struct EachWork(*const (dyn Fn(usize) + Sync));
+
+// SAFETY: the closure is `Sync` and `EachPool::each` waits for every worker
+// before returning.
+unsafe impl Send for EachWork {}
+unsafe impl Sync for EachWork {}
+
+struct EachState {
+    work: Option<EachWork>,
+    running: usize,
+    panicked: bool,
+}
+
+/// Zero-allocation work-stealing pool shared by [`wide_each`] and [`wide`].
+struct EachPool {
+    state: Mutex<EachState>,
+    more: std::sync::Condvar,
+    idle: std::sync::Condvar,
+    turn: Mutex<()>,
+    next: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
+    /// Nonzero while a batch may still have work, for [`spin`].
+    there: std::sync::atomic::AtomicUsize,
+    threads: usize,
+}
+
+thread_local! {
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_wide() -> bool {
+    IN_WIDE.get()
+}
+
+fn each_pool() -> &'static EachPool {
+    static POOL: std::sync::OnceLock<EachPool> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
-    let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(std::collections::VecDeque::new()),
+    let threads = wide_threads();
+    let pool = POOL.get_or_init(|| EachPool {
+        state: Mutex::new(EachState {
+            work: None,
+            running: 0,
+            panicked: false,
+        }),
         more: std::sync::Condvar::new(),
+        idle: std::sync::Condvar::new(),
+        turn: Mutex::new(()),
+        next: std::sync::atomic::AtomicUsize::new(0),
+        count: std::sync::atomic::AtomicUsize::new(0),
         there: std::sync::atomic::AtomicUsize::new(0),
+        threads,
     });
     STARTED.call_once(|| {
-        for i in 0..wide_threads() {
+        for i in 0..threads {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                IN_WIDE.set(true);
+                let pool = POOL.get().expect("made above");
                 let mut priority = crate::cores::Priority::new();
-                let workers = WORKERS.get().expect("made above");
                 loop {
                     priority.keep();
-                    let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    spin(|| pool.there.load(Ordering::Acquire) > 0);
+                    let (work, first, batch_count) = {
+                        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                            if let Some(work) = state.work {
+                                let batch_count = pool.count.load(Ordering::Acquire);
+                                let i = pool.next.fetch_add(1, Ordering::AcqRel);
+                                if i < batch_count {
+                                    state.running += 1;
+                                    break (work, i, batch_count);
+                                }
                             }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            state = pool.more.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: `state.work` stays valid until `state.running == 0` after `each` waits.
+                        unsafe {
+                            (*work.0)(first);
+                            loop {
+                                let i = pool.next.fetch_add(1, Ordering::AcqRel);
+                                if i >= batch_count {
+                                    break;
+                                }
+                                (*work.0)(i);
+                            }
+                        }
+                    }));
+                    let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.running -= 1;
+                    state.panicked |= ran.is_err();
+                    if state.running == 0 {
+                        pool.idle.notify_all();
+                    }
                 }
             });
         }
     });
-    workers
+    pool
+}
+
+impl EachPool {
+    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count < 2 || self.threads == 0 || IN_WIDE.get() {
+            (0..count).for_each(f);
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_WIDE.set(false);
+            }
+        }
+        IN_WIDE.set(true);
+        let _reset = Reset;
+        let _wide = crate::timeline::span("work spread over threads");
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `f` outlives all workers because `each` waits for `state.running == 0` before returning.
+        let work = EachWork(unsafe {
+            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+        });
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.next.store(0, Ordering::Release);
+            self.count.store(count, Ordering::Release);
+            state.work = Some(work);
+            state.panicked = false;
+            self.there.store(count, Ordering::Release);
+        }
+        if count > self.threads {
+            self.more.notify_all();
+        } else {
+            (1..count).for_each(|_| self.more.notify_one());
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let i = self.next.fetch_add(1, Ordering::AcqRel);
+                if i >= count {
+                    break;
+                }
+                f(i);
+            }
+        }));
+        self.next.store(count, Ordering::Release);
+        self.there.store(0, Ordering::Release);
+        spin(|| self.state.try_lock().is_ok_and(|s| s.running == 0));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.work = None;
+        while state.running > 0 {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let panicked = state.panicked;
+        drop(state);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!panicked, "a job of shadow::wide_each panicked");
+    }
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -1889,40 +2008,12 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
-    let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+    let slots: Vec<Mutex<Option<Job>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+    each_pool().each(slots.len(), &|i| {
+        if let Some(job) = slots[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            job();
         }
-    }
-    workers.more.notify_all();
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
+    });
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1931,43 +2022,11 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
-thread_local! {
-    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn in_wide() -> bool {
-    IN_WIDE.get()
-}
-
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
-pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    struct ClearInWide(bool);
-    impl Drop for ClearInWide {
-        fn drop(&mut self) {
-            IN_WIDE.set(self.0);
-        }
-    }
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                let _in_wide = ClearInWide(IN_WIDE.replace(true));
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
-                }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync) {
+    each_pool().each(n, &work);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -3408,6 +3467,20 @@ fn window_idle_ms() -> Option<u64> {
     })
 }
 
+/// How long a window in the card's memory nothing asked for is kept while
+/// the card has room, in milliseconds (`VICTORY_CARD_WINDOW_IDLE_MS`; 60 s by
+/// default so stale map sectors drain instead of pinning VRAM + commit for 10 min).
+fn card_window_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOW_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(60_000)
+            .max(2_000)
+    })
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3448,18 +3521,22 @@ pub(crate) fn let_go_idle() {
         }
     }
     let vmem = host().and_then(|h| h.video_memory());
-    if let Some([_, _, shared_budget, shared_used]) = vmem
-        && shared_budget > 0
-        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 70
-    {
-        idle_ms = idle_ms.min(2_000);
-        keep = keep.min(budget.unwrap_or(256 << 20) / 2);
+    if let Some([_, _, shared_budget, shared_used]) = vmem {
+        if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 70 {
+            idle_ms = idle_ms.min(2_000);
+            keep = keep.min(budget.unwrap_or(256 << 20) / 2);
+        } else if shared_used >= (3 << 30) + (512 << 20) {
+            // On 32 GB RAM hosts `shared_budget` is ~15 GiB, so 70% (>10.6 GiB)
+            // never triggers before commit explodes: trim idle shared windows
+            // back to `window_budget` once shared GPU memory passes 3.5 GiB.
+            idle_ms = idle_ms.min(5_000);
+            keep = keep.min(budget.unwrap_or(384 << 20));
+        }
     }
     // Separate VRAM-resident windows (direct card windows / BAR windows) from
     // NON_LOCAL Shared-RAM windows: the RAM window budget only governs
-    // Shared-RAM windows, while VRAM windows stay resident until local VRAM
-    // crosses (keep_pct + 5)% and are then evicted incrementally (max 8 per
-    // 1-second sweep) so there are zero burst-eviction frame spikes.
+    // Shared-RAM windows, while VRAM windows trim once idle past
+    // `card_window_idle_ms()` (or faster as VRAM approaches keep/room lines).
     let vram_critical = vmem.is_some_and(|[v_budget, v_used, ..]| {
         let line = crate::residency::vram_policy().texture_room_percent.min(96);
         v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
@@ -3469,14 +3546,19 @@ pub(crate) fn let_go_idle() {
             let line = (crate::residency::base_texture_keep_percent() + 4).min(96);
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
         });
+    let vram_warm = vmem.is_some_and(|[v_budget, v_used, ..]| {
+        v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 85
+    });
     let vram_idle_ms = if vram_critical {
         2_000
     } else if vram_emergency {
         5_000
+    } else if vram_warm {
+        card_window_idle_ms().min(30_000)
     } else {
-        600_000
+        card_window_idle_ms()
     };
-    let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
+    let max_vram_evict: usize = if vram_critical { 32 } else if vram_emergency { 16 } else { 8 };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4784,8 +4866,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 256 << 10;
+        const PART: usize = 64 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() || in_wide() {
             for (from, to, known) in runs {
@@ -4906,6 +4988,11 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
+        let mut stats_total = 0u64;
+        let mut stats_same = 0u64;
+        let mut stats_changed = 0u64;
+        let mut stats_runs = 0u64;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4920,24 +5007,48 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                stats_total += n as u64;
+                if whole {
+                    held.copy_from_slice(title);
+                    self.changed(at - start, at - start + n);
+                    batched_card_runs.push((at - start, at - start + n));
+                    stats_changed += n as u64;
+                    stats_runs += 1;
+                } else {
+                    // Single fused AVX2 compare-and-copy pass (falls back to
+                    // `dword_runs` + copy for unaligned slices); unchanged
+                    // pages allocate nothing and skip `changed` + `card.dirty`.
+                    let runs = word_runs_put(at, title, held);
+                    if runs.is_empty() {
+                        stats_same += n as u64;
+                    } else {
+                        self.changed_runs(at - start, &runs);
+                        for &(a, len) in &runs {
+                            batched_card_runs.push((at - start + a, at - start + a + len));
+                            stats_changed += len as u64;
+                        }
+                        stats_runs += runs.len() as u64;
+                    }
                 }
-                self.changed_runs(at - start, &runs);
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
+        if !batched_card_runs.is_empty() {
+            self.card_changed_runs(batched_card_runs.into_iter());
+        }
+        SEND[0].fetch_add(stats_total, Ordering::Relaxed);
+        if stats_same > 0 {
+            SEND[1].fetch_add(stats_same, Ordering::Relaxed);
+        }
+        if stats_changed > 0 {
+            SEND[2].fetch_add(stats_changed, Ordering::Relaxed);
+        }
+        if stats_runs > 0 {
+            SEND[3].fetch_add(stats_runs, Ordering::Relaxed);
+        }
         to - from
     }
 
@@ -5353,7 +5464,7 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        let ranges = joined(std::mem::take(&mut *dirty));
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
         sent.note(number, ranges.clone());
@@ -5362,7 +5473,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 

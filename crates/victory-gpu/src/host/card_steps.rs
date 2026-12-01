@@ -1002,11 +1002,13 @@ impl Host {
         match taken {
             Ok(taken) => taken,
             Err(why) => {
-                DONE[3].fetch_add(1, Ordering::Relaxed);
+                let n = DONE[3].fetch_add(1, Ordering::Relaxed) + 1;
                 crate::port_cbv::TRACE_CARD_STEPS[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::debug!(refused_total = n, why, "card_steps refused submission");
+                }
                 None
             }
         }

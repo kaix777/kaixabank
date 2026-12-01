@@ -538,9 +538,11 @@ fn staging_nonlocal_cap_bytes(shared_budget: u64) -> u64 {
         return bytes;
     }
     const EIGHT_HALF_GIB: u64 = (8 << 30) + (512 << 20);
+    let cap_mb = crate::residency::vram_policy().staging_nonlocal_cap_mb;
     if shared_budget > 0 && shared_budget <= EIGHT_HALF_GIB {
-        let cap_mb = crate::residency::vram_policy().staging_nonlocal_cap_mb;
-        if cap_mb == u64::MAX { 512 << 20 } else { cap_mb << 20 }
+        if cap_mb == u64::MAX { 512 << 20 } else { (cap_mb << 20).min(512 << 20) }
+    } else if cap_mb != u64::MAX {
+        cap_mb << 20
     } else {
         u64::MAX
     }

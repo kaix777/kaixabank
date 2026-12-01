@@ -243,6 +243,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
             "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
         );
     }
+    victory_gpu::external::upscaler_selected(if is_fsr_4_1_2(&version) { 4 } else { 3 });
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     // AMD frame generation on the upscaled frames
     // (`VICTORY_FIDELITYFX_FRAMEGEN=1` analytical 3.x, `4` ML 4.0.2 with title camera).
@@ -250,7 +251,15 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
         && matches!(mode.as_str(), "1" | "4")
     {
-        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+        // ML (4) on a card the driver does not give it (RX 6000/7000 may lack it): FSR 3 FG instead.
+        let made = victory_gpu::external::use_frame_generation(dir, mode == "4").or_else(|why| {
+            if mode != "4" {
+                return Err(why);
+            }
+            tracing::warn!("FidelityFX frame generation 4: {why}; trying FSR 3 frame generation");
+            victory_gpu::external::use_frame_generation(dir, false)
+        });
+        match made {
             Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
             Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
         }
@@ -375,7 +384,14 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
 /// 4.1.2 where there is one, otherwise the newest FSR 3.1 (which runs on any
 /// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
 fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
-    if let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
+    // `VICTORY_FSR_VERSION=3`: FSR 3.1 even where 4 is offered.
+    let want_3 = std::env::var("VICTORY_FSR_VERSION").is_ok_and(|v| v.trim() == "3");
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+        want_3,
+        "FidelityFX: upscalers offered for this card"
+    );
+    if !want_3 && let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
         return Ok(offered.into_iter().nth(at).unwrap());
     }
     let newest = offered
@@ -686,9 +702,12 @@ fn parse_sharpness(raw: Option<&str>) -> Option<f32> {
 
 fn sharpness_override() -> Option<f32> {
     static SHARP: OnceLock<Option<f32>> = OnceLock::new();
-    *SHARP.get_or_init(|| {
-        parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref())
-    })
+    let base = *SHARP.get_or_init(|| {
+        let parsed = parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref());
+        victory_gpu::external::set_base_sharpness(parsed);
+        parsed
+    });
+    victory_gpu::external::runtime_sharpness().or(base)
 }
 
 fn apply_sharpness(settings: &mut [u32; 10], override_val: Option<f32>) {
@@ -776,6 +795,7 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        victory_gpu::external::upscaled(dispatch.render_size, output_size);
         #[cfg(windows)]
         {
             let frame = frame_inputs(&title, ctx.creation.description.flags);

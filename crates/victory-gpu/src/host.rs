@@ -266,6 +266,18 @@ pub(crate) fn available_commit_bytes() -> Option<u64> {
 
 const EMERGENCY_COMMIT_BYTES: u64 = 2560 << 20;
 const ELEVATED_COMMIT_BYTES: u64 = 3584 << 20;
+/// Below this much free commit a reclaim is wanted even right after one that
+/// gave nothing back.
+const FLOOR_COMMIT_BYTES: u64 = 1024 << 20;
+/// A commit reclaim that gave back less than this was for nothing.
+const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
+/// For this long after a futile one, low commit alone (above the floor) is
+/// only elevated pressure. Without it a PC whose commit settles near
+/// `EMERGENCY_COMMIT_BYTES` (32 GB RAM, small page file) trimmed every pool
+/// to nothing every 250 ms, got ~5-50 MB back each time and recorded lists
+/// on one thread: minutes at 8 fps instead of 30.
+const FUTILE_BACKOFF_MS: u64 = 10_000;
+static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -317,7 +329,18 @@ pub(crate) fn current_pressure_level() -> u8 {
         return 2;
     }
     let (commit, shared_pct) = sample_pressure(false);
-    classify_pressure(commit, 100, u64::from(shared_pct))
+    let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
+    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+}
+
+/// `level` lowered to elevated when only commit (not shared GPU memory, not
+/// the floor) makes it an emergency and reclaiming has just proved futile.
+fn soften_futile(level: u8, commit_bytes: u64, shared_pct: u32, futile: bool) -> u8 {
+    if level >= 2 && futile && commit_bytes >= FLOOR_COMMIT_BYTES && shared_pct < 88 {
+        1
+    } else {
+        level
+    }
 }
 
 pub(crate) fn emergency_pressure() -> bool {
@@ -818,25 +841,51 @@ fn sweep() {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let forced_trim = TRIM_NOW_REQUESTED.swap(false, Ordering::AcqRel);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
+    if !forced_trim
+        && (now < last + 1000
+            || LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err())
     {
         return;
+    }
+    if forced_trim {
+        LAST.store(now, Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     let mem = host().and_then(|h| h.video_memory());
+    if forced_trim {
+        trim_spare_chunks_to(0);
+        trim_upload_pool(0);
+        trim_preludes_to(0);
+        send::trim();
+        card_steps::trim();
+        crate::shadow::let_go_idle();
+        crate::texture::let_go_idle();
+        crate::resource::let_go_idle();
+        crate::pool::room(mem, true);
+        tracing::info!("manual VRAM/pool trim executed from F1 menu");
+        return;
+    }
+    // On 32 GiB systems Shared GPU budget can exceed 15 GiB, so 70% waits until ~10.6 GiB
+    // of Shared spilling; also trim earlier once shared usage passes 3.5 GiB.
     let shared_pressure = mem.is_some_and(|[_, _, s_budget, s_used]| {
-        s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70
+        (s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70)
+            || s_used >= (3 << 30) + (512 << 20)
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
-        trim_spare_chunks();
-        trim_upload_pool(0);
+        trim_spare_chunks_to(if crate::residency::critical_commit() { 0 } else { WARM_SPARE });
+        let pool_cap = if shared_pressure {
+            upload_pool_budget().min(64 << 20)
+        } else {
+            upload_pool_budget()
+        };
+        trim_upload_pool(pool_cap);
         trim_preludes();
         send::trim();
         card_steps::trim();
@@ -1848,6 +1897,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Like `epoch`, but NOT bumped on `Vacant` read-only (`SHADER_RESOURCE` /
+    /// `DEPTH_READ`) first-use texture transitions: reading a new texture does
+    /// not invalidate already-ready SRV caches in the same pass.
+    write_epoch: std::sync::atomic::AtomicU64,
     resets: std::sync::atomic::AtomicU32,
     oom_retired: AtomicBool,
     /// Set when `pass_plane` runs mid-list inside `twin_use` so the next draw
@@ -2560,7 +2613,7 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+const SCRATCH_CHUNK: u64 = 1 << 20;
 /// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -2701,16 +2754,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>, shared: bool) {
     drop(freed);
 }
 
-/// Releases cached scratch chunks when the system is short of memory.
-fn trim_spare_chunks() {
+/// Scratch chunks kept under host pressure ([`sweep`]).
+const WARM_SPARE: u64 = 128 << 20;
+
+/// Releases cached scratch chunks, oldest first, down to `keep` bytes, when
+/// the system is short of memory.
+fn trim_spare_chunks_to(keep: u64) {
     for shared in [false, true] {
+        let target = if shared { 0 } else { keep };
         let freed: Vec<(Chunk, u64)> = {
             let mut spare = spare_for(shared).lock().unwrap_or_else(|e| e.into_inner());
-            if spare.kept.is_empty() {
+            let mut n = 0;
+            while n < spare.kept.len() && spare.bytes > target {
+                spare.bytes -= spare.kept[n].1;
+                n += 1;
+            }
+            if n == 0 {
                 continue;
             }
-            spare.bytes = 0;
-            std::mem::take(&mut spare.kept)
+            spare.kept.drain(..n).collect()
         };
         let count = freed.len() as u64;
         let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -3014,12 +3076,12 @@ struct UploadPool {
 static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new(), bytes: 0 });
 
 fn upload_pool_budget() -> u64 {
-    if crate::residency::critical_commit() || crate::residency::pressured() {
+    if crate::residency::critical_commit() {
         0
-    } else if crate::residency::limited_host_ram() {
+    } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
-        384 << 20
+        192 << 20
     }
 }
 
@@ -3191,6 +3253,14 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // What still holds a clone of an upload buffer goes first, or
+        // `give_uploads` sees two references and never pools it (fields drop
+        // only after this returns; every `Step::Fill` holds one). Issue #13.
+        self.closed_front = None;
+        self.copies.clear();
+        self.kept.clear();
+        self.backs.clear();
+        self.texture_backs.clear();
         let uploads = std::mem::take(&mut self.uploads);
         let mut reusable = Vec::new();
         for u in uploads {
@@ -5093,7 +5163,7 @@ impl Host {
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
-        trim_spare_chunks();
+        trim_spare_chunks_to(0);
         trim_batch_buffers();
         trim_upload_pool(0);
         send::trim();
@@ -5119,6 +5189,15 @@ impl Host {
         }
         let (commit_after, shared_pct) = sample_pressure(true);
         let commit_after_mb = if commit_after == u64::MAX { 0 } else { commit_after >> 20 };
+        if !force_settle && commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20 {
+            let was = FUTILE_UNTIL_MS.swap(now_ms() + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+            if was <= now_ms() {
+                tracing::info!(
+                    commit_after_mb,
+                    "commit reclaim gave nothing back: low commit alone is no emergency for 10 s"
+                );
+            }
+        }
         tracing::warn!(
             reason,
             force_settle,
@@ -5239,6 +5318,7 @@ impl Host {
             batch_args: Mutex::default(),
             coming: Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
             resets: std::sync::atomic::AtomicU32::new(0),
             oom_retired: AtomicBool::new(false),
             plane_clobbered: AtomicBool::new(false),
@@ -8028,12 +8108,29 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
+        let e = next_epoch();
+        self.epoch.store(e, Ordering::Relaxed);
+        self.write_epoch.store(e, Ordering::Relaxed);
+    }
+
+    /// Bumps only `epoch` (not `write_epoch`), for `Vacant` read-only texture
+    /// transitions that cannot invalidate any already-ready SRV in this list.
+    #[inline]
+    fn changed_read_only(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic epoch bumped only on writes, non-read-only transitions, or
+    /// state changes of already-tracked resources (stable across pure-SRV
+    /// draws in a pass).
+    #[inline]
+    pub(crate) fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Relaxed)
     }
 
     /// Returns true once if a mid-list `pass_plane` clobbered command-list
@@ -8053,6 +8150,8 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        // DEPTH_READ (0x20) | NON_PIXEL_SHADER_RESOURCE (0x40) | PIXEL_SHADER_RESOURCE (0x80)
+        const READ_ONLY_STATES: u32 = 0x20 | 0x40 | 0x80;
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -8062,7 +8161,11 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
+                    self.changed_read_only();
+                } else {
+                    self.changed_something();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8678,7 +8781,7 @@ impl HostList {
         if known.is_some() {
             return known;
         }
-        if card_steps::stage() > 1 && len <= SCRATCH_CHUNK {
+        if card_steps::stage() > 1 && len <= (4 << 20) {
             let (buffer, at, data) = self.scratch_in(&self.shared_scratch, len)?;
             // SAFETY: a live shared buffer allocated by `take_chunk`.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
@@ -10852,13 +10955,50 @@ fn allow_tearing_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOW_TEARING").is_some_and(|v| v == "1"))
 }
 
-fn vsync_asked() -> Option<bool> {
+static VSYNC_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TRIM_NOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Requests an immediate idle VRAM/pool sweep on the next frame tick (from F1 menu).
+pub(crate) fn request_trim_now() {
+    TRIM_NOW_REQUESTED.store(true, Ordering::Release);
+}
+
+pub(crate) fn vsync_override_label() -> &'static str {
+    match vsync_asked() {
+        Some(true) => "ON",
+        Some(false) => "OFF (TEARING)",
+        None => "AUTO",
+    }
+}
+
+pub(crate) fn cycle_vsync_override() {
+    let cur = VSYNC_OVERRIDE.load(Ordering::Relaxed);
+    let next = match cur {
+        0 => match vsync_asked_env() {
+            Some(true) => 1,
+            _ => 2,
+        },
+        1 => 2,
+        _ => 1,
+    };
+    VSYNC_OVERRIDE.store(next, Ordering::Relaxed);
+}
+
+fn vsync_asked_env() -> Option<bool> {
     static MODE: OnceLock<Option<bool>> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_VSYNC").ok().as_deref() {
         Some("1") => Some(true),
         Some("0") => Some(false),
         _ => None,
     })
+}
+
+fn vsync_asked() -> Option<bool> {
+    match VSYNC_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => vsync_asked_env(),
+    }
 }
 
 fn tearing_supported(factory: &IDXGIFactory2) -> bool {
@@ -11342,6 +11482,15 @@ impl Meter {
                         crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
                 }
+                tracing::info!(
+                    "textures blurry instead of black (VICTORY_PRESSURE_LEVELS={}), since start: {} made without largest levels, {} upgraded, {} still no room; stale decommitted evicted: {} ({} MB)",
+                    crate::resource::pressure_levels(),
+                    crate::resource::REDUCED_COUNTS[0].load(Ordering::Relaxed),
+                    crate::resource::REDUCED_COUNTS[1].load(Ordering::Relaxed),
+                    crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed),
+                    crate::resource::STALE_GONE[0].load(Ordering::Relaxed),
+                    crate::resource::STALE_GONE[1].load(Ordering::Relaxed) >> 20,
+                );
                 {
                     let mode = crate::watch::page_writes();
                     let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
@@ -11965,6 +12114,12 @@ impl Host {
                     None,
                 ),
             };
+            // DXGI's own Alt+Enter (exclusive fullscreen) can freeze the title; the
+            // window code switches to borderless instead (Alt+Enter / F11).
+            if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
+                let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13457,7 +13612,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn the_default_keep_lines_are_as_before() {
-        // Unset, the lines are 85 / 93, trimming back to 80 and 84 %.
+        // Unset, the lines are 85 / 93, trimming back to 80 and 76 %.
         let gib = 1u64 << 30;
         let budget = 100 * gib;
         assert_eq!(super::vram_keep(budget, 84 * gib), (600_000, u64::MAX));
@@ -13466,7 +13621,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(most, 90 * gib - budget / 100 * 80);
         let (idle, most) = super::vram_keep(budget, 95 * gib);
         assert_eq!(idle, 3_000);
-        assert_eq!(most, 95 * gib - budget / 100 * 84);
+        assert_eq!(most, 95 * gib - budget / 100 * 76);
     }
 
     #[test]
@@ -13509,8 +13664,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down.
         assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
-        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 36 * gib));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 19 * gib));
+        // Over budget the short line is still used − 76 % of budget (120 − 76).
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 44 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 
@@ -13542,6 +13698,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::classify_pressure(8 * gib, 100, 82), 1);
         assert_eq!(super::classify_pressure(2 * gib, 8 * gib, 4 * gib), 2);
         assert_eq!(super::classify_pressure(8 * gib, 100, 90), 2);
+        // Futile reclaim: commit-only emergency above the floor is elevated.
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, true), 1);
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, false), 2);
+        assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
+        assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
+        assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
     }
 
     #[test]

@@ -693,6 +693,7 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        let new_pages = pages.iter().filter(|&&p| !self.refused.contains(&p)).count();
         let mut made = 0;
         for &page in &pages {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
@@ -702,6 +703,15 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        if made == 0 && new_pages == 0 {
+            tracing::debug!(
+                frame = self.frame,
+                pages = pages.len(),
+                held = self.pages.len(),
+                "title memory by address: shaders touched refused/unmapped pages (suppressed repeated warn)"
+            );
+            return;
+        }
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -754,6 +764,7 @@ impl Memory {
             {
                 self.copies[k].refresh(list, at, n);
                 self.copies[k].gpu_writes(list, at, n);
+                crate::draw::note_write(at, n);
                 self.stats.back += 1;
             }
             at += n;

@@ -13,6 +13,7 @@
 //! alone, times the executions that read them.
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::{Clamp, uav_barrier};
 use crate::host::transition;
@@ -100,8 +101,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // The counts after the first mean nothing (`super::one_dim`).
+            bool one = ONE_DIM && record[0] > 0;
+            record[1] = one ? 1u : min(record[1], 1u);
+            record[2] = one ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
@@ -257,6 +260,29 @@ impl Table {
     }
 }
 
+/// `VICTORY_CLAMP_ENHANCED` (on unless `0`, where the card has them): the
+/// batched clamp's barriers are enhanced ones scoped to compute work and
+/// argument reads instead of state changes, which wait for every stage.
+fn enhanced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_CLAMP_ENHANCED").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
@@ -268,19 +294,29 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    wait: bool,
 ) {
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let list7 = enhanced().then(|| l.cast::<ID3D12GraphicsCommandList7>().ok()).flatten();
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        if let Some(l7) = &list7 {
+            // Each batch clamps into its own slots of the scratch buffer: no
+            // earlier execution reads where this one writes, so only the
+            // title's writes are waited for (and not after its own wait).
+            if wait {
+                l.ResourceBarrier(&[uav_barrier()]);
+            }
+            let _ = (l7, before);
+        } else {
+            let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            l.ResourceBarrier(&first[usize::from(!wait)..]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -292,6 +328,26 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        // An enhanced barrier waits for compute work only: draws already
+        // sent keep running (a state change waits for every stage on AMD).
+        if let Some(l7) = &list7 {
+            let records = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: records.as_ptr() },
+            }]);
+            drop(std::mem::ManuallyDrop::into_inner(records.into_iter().next().unwrap().pResource));
+        } else {
+            l.ResourceBarrier(&[after]);
+        }
     }
 }
