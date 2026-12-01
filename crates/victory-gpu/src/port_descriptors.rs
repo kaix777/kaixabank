@@ -463,14 +463,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(rip).or_default() += 1;
     }
-    if n < 4 {
-        tracing::warn!(
-            slot = index,
-            handle = format_args!("{handle:#x}"),
-            writer = %writer_name(rip),
-            "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
-        );
-    } else if should_warn_missed(n) {
+    if n < 4 || should_warn_missed(n) {
         tracing::debug!(
             slot = index,
             handle = format_args!("{handle:#x}"),

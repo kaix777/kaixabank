@@ -1816,7 +1816,8 @@ impl State {
             })
         });
         let dsv = if self.incompatible_depth_target {
-            once!("ignoring a depth target smaller than the color target; depth-dependent draws are skipped");
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::debug!("ignoring a depth target smaller than the color target; depth-dependent draws are skipped"));
             self.depth = 0;
             None
         } else {
@@ -3259,31 +3260,22 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
-                    if elsewhere.is_empty() {
-                        tracing::warn!(
-                            first_level = first,
-                            blocks_shown_elsewhere = elsewhere.len(),
-                            slot = index,
-                            address = format_args!("{at:#x}"),
-                            bytes = len,
-                            frames_after_upload = frame.saturating_sub(uploaded),
-                            looks = unchanged_looks,
-                            changed = n + 1,
-                            "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
-                        );
+                    let label = if elsewhere.is_empty() {
+                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     } else {
-                        tracing::debug!(
-                            first_level = first,
-                            blocks_shown_elsewhere = elsewhere.len(),
-                            slot = index,
-                            address = format_args!("{at:#x}"),
-                            bytes = len,
-                            frames_after_upload = frame.saturating_sub(uploaded),
-                            looks = unchanged_looks,
-                            changed = n + 1,
-                            "a texture picked by index changed via aliased pages: uploaded again"
-                        );
-                    }
+                        "a texture picked by index changed via aliased pages: uploaded again"
+                    };
+                    tracing::debug!(
+                        first_level = first,
+                        blocks_shown_elsewhere = elsewhere.len(),
+                        slot = index,
+                        address = format_args!("{at:#x}"),
+                        bytes = len,
+                        frames_after_upload = frame.saturating_sub(uploaded),
+                        looks = unchanged_looks,
+                        changed = n + 1,
+                        "{label}"
+                    );
                 }
             }
             let schedule_recheck = |address, bytes| {

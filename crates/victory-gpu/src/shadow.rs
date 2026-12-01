@@ -1630,7 +1630,7 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    let kept = if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 };
+    let kept = if crate::residency::limited_host_ram() { 128 << 20 } else { 256 << 20 };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -2741,7 +2741,7 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
-fn under_wide() -> bool {
+pub(crate) fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
 }
 
@@ -3625,17 +3625,19 @@ pub(crate) fn let_go_idle() {
 
 fn evict_idle_buffers(idle_ms: u64) {
     const IDLE_FRAMES: u64 = 4;
-    const MAX_SCAN: usize = 512;
-    const MAX_EVICT: usize = 64;
+    const MAX_SCAN: usize = 1024;
+    const MAX_EVICT: usize = 128;
     static CURSOR: AtomicU64 = AtomicU64::new(0);
-    let gone: Vec<Arc<Shadow>> = {
-        let mut map = buffers();
+    // Step 1: collect candidate keys under a brief read lock so VirtualQuery
+    // (`texture::committed`) never stalls concurrent `lookup` / `buffers()` callers.
+    let candidates: Vec<((u64, usize), bool)> = {
+        let map = buffers_read();
         if map.is_empty() {
             return;
         }
         let cursor = CURSOR.load(Ordering::Relaxed);
         let mut scanned = 0usize;
-        let mut keys = Vec::new();
+        let mut out = Vec::new();
         let mut next_cursor = 0u64;
         for (&key, entry) in map.range((cursor, 0)..) {
             scanned += 1;
@@ -3645,27 +3647,54 @@ fn evict_idle_buffers(idle_ms: u64) {
                 && Arc::strong_count(s) == 1
                 && crate::host::references(&s.buffer) == 1
             {
-                let decommitted = !crate::texture::committed(key.0 as *const u8, 1);
                 let idle_ro = !s.written.load(Ordering::Relaxed)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES);
-                if decommitted || idle_ro {
-                    keys.push(key);
-                    if keys.len() >= MAX_EVICT {
-                        break;
-                    }
-                }
+                out.push((key, idle_ro));
             }
             if scanned >= MAX_SCAN {
                 break;
             }
         }
-        if scanned < MAX_SCAN && keys.len() < MAX_EVICT {
+        if scanned < MAX_SCAN {
             CURSOR.store(0, Ordering::Relaxed);
         } else {
             CURSOR.store(next_cursor, Ordering::Relaxed);
         }
-        keys.into_iter()
-            .filter_map(|k| map.get_mut(&k).and_then(|e| e.shadow.take()))
+        out
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    // Step 2: probe OS commit state completely lock-free.
+    let mut confirmed = Vec::new();
+    for (key, idle_ro) in candidates {
+        if idle_ro || !crate::texture::committed(key.0 as *const u8, 1) {
+            confirmed.push(key);
+            if confirmed.len() >= MAX_EVICT {
+                break;
+            }
+        }
+    }
+    if confirmed.is_empty() {
+        return;
+    }
+    // Step 3: briefly re-acquire write lock only for verified victims.
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        confirmed
+            .into_iter()
+            .filter_map(|k| {
+                let entry = map.get_mut(&k)?;
+                let s = entry.shadow.as_ref()?;
+                if s.place.is_none()
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    entry.shadow.take()
+                } else {
+                    None
+                }
+            })
             .collect()
     };
     if !gone.is_empty() {
@@ -3716,6 +3745,21 @@ pub(crate) fn memory() -> [u64; 6] {
 unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
+
+/// Appends `[from, to)` into `runs`, merging overlaps and bridging tiny unchanged
+/// gaps up to `max_gap` bytes (safe where adjacent bytes in the reference already
+/// match title memory, e.g. [`Shadow::copy_stale`]).
+fn push_coalesced_run(runs: &mut Vec<(usize, usize)>, from: usize, to: usize, max_gap: usize) {
+    if from >= to {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if from <= last.1.saturating_add(max_gap) && to >= last.0 => {
+            *last = (last.0.min(from), last.1.max(to));
+        }
+        _ => runs.push((from, to)),
+    }
+}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
@@ -4402,7 +4446,28 @@ impl Shadow {
     /// Whether the caller must still settle the flights: the journal
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
+    #[cfg(test)]
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
+        let settle = self.merge_under_writes_parallel(address, len, &left, true);
+        *runs_left = left.into_inner().max(0) as usize;
+        settle
+    }
+
+    /// Parallel-friendly variant of [`Shadow::merge_under_writes`] sharing an
+    /// atomic run budget `left` across concurrent shadows. When `parallel_pages`
+    /// is `false`, pages within this shadow run on the calling thread so an outer
+    /// [`crate::land::each_under`] fan-out never nests into `victory-under`.
+    pub(crate) fn merge_under_writes_parallel(
+        &self,
+        address: usize,
+        len: usize,
+        left: &std::sync::atomic::AtomicI64,
+        parallel_pages: bool,
+    ) -> bool {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -4476,40 +4541,55 @@ impl Shadow {
             // changed; none for a page that is not there (left as it is, and
             // looked at again next time) or that had too many.
             type Done = Option<Vec<(usize, usize)>>;
-            let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
-            let one = |i: usize| {
-                let (lo, hi) = page_of(i);
-                if lo < hi && !over.load(Ordering::Relaxed) {
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
-                    match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
-                        Err(()) => over.store(true, Ordering::Relaxed),
+            let done_runs: Vec<Done> = if parallel_pages && stale.len() > 2 && under_wide() {
+                let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+                let one = |i: usize| {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        // SAFETY: the reference holds the copy's bytes at the
+                        // copy's offsets, and these are in a declared range; the
+                        // locks held above keep out what else writes them, and
+                        // no two pages are the same.
+                        let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, left) };
+                        match runs {
+                            Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                            Err(()) => over.store(true, Ordering::Relaxed),
+                        }
+                    }
+                };
+                // (Not on the threads of `wide`: the thread that waits there
+                // takes whatever work comes, and a landing's takes the lock.)
+                crate::land::each_under(stale.len(), &one);
+                done.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+            } else {
+                let mut done = Vec::with_capacity(stale.len());
+                for i in 0..stale.len() {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        // SAFETY: as above.
+                        match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, left) } {
+                            Ok(runs) => done.push(runs),
+                            Err(()) => {
+                                over.store(true, Ordering::Relaxed);
+                                done.push(None);
+                            }
+                        }
+                    } else {
+                        done.push(None);
                     }
                 }
+                done
             };
-            // (Not on the threads of `wide`: the thread that waits there
-            // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
-                crate::land::each_under(stale.len(), &one);
-            } else {
-                (0..stale.len()).for_each(one);
-            }
             let t = under_ns(3, t);
-            *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             // The runs of all the pages, noted at once (`card.dirty` is
             // sorted and joined when it is taken).
             let mut changed: Vec<(usize, usize)> = Vec::new();
             let (mut runs_in, mut bytes_in) = (0u64, 0u64);
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+            for (i, runs) in done_runs.into_iter().enumerate() {
+                let Some(runs) = runs else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
@@ -5085,8 +5165,14 @@ impl Shadow {
                         stats_same += n as u64;
                     } else {
                         self.changed_runs(at - start, &runs);
+                        // In `copy_stale` (outside shader writes), every dword in
+                        // `[at .. at + n]` already matches `title` inside `self.data`,
+                        // so bridging tiny unchanged gaps (<= 32B) slashes fragmented
+                        // dirty/pair scatter ranges without risking stale overwrites.
+                        const COALESCE_GAP: usize = 32;
                         for &(a, len) in &runs {
-                            batched_card_runs.push((at - start + a, at - start + a + len));
+                            let lo = at - start + a;
+                            push_coalesced_run(&mut batched_card_runs, lo, lo + len, COALESCE_GAP);
                             stats_changed += len as u64;
                         }
                         stats_runs += runs.len() as u64;
@@ -5182,10 +5268,7 @@ impl Shadow {
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         dirty.reserve(most);
         for (from, to) in runs {
-            match dirty.last_mut() {
-                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-                _ => dirty.push((from, to)),
-            }
+            push_coalesced_run(&mut dirty, from, to, 0);
         }
         // Under `card.dirty` lock (same lock `card_dirty` takes before clearing
         // `touched`): enqueue into `DIRTY_CARDED` exactly once on false -> true.
@@ -6824,6 +6907,15 @@ mod window_tests {
         assert_eq!(super::wide_thread_count(None, 16), 8);
         assert_eq!(super::wide_thread_count(Some(10), 16), 10);
         assert_eq!(super::wide_thread_count(Some(0), 16), 1);
+    }
+
+    #[test]
+    fn push_coalesced_run_bridges_small_gaps_without_merging_wide_ones() {
+        let mut runs = Vec::new();
+        super::push_coalesced_run(&mut runs, 16, 28, 32);
+        super::push_coalesced_run(&mut runs, 44, 60, 32); // gap = 16 <= 32 -> merge
+        super::push_coalesced_run(&mut runs, 128, 144, 32); // gap = 68 > 32 -> separate
+        assert_eq!(runs, vec![(16, 60), (128, 144)]);
     }
 }
 

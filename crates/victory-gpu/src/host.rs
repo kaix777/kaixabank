@@ -931,12 +931,22 @@ fn sweep() {
     }
     let high_vram_pressure = host_pressure
         || mem.is_some_and(|[v_budget, v_used, ..]| {
-            v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 94
+            v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 90
         });
+    static LAST_DECOMMIT_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if high_vram_pressure {
-        let trimmed = crate::descriptor::trim_decommitted_heaps();
+        LAST_DECOMMIT_TRIM_MS.store(now, Ordering::Relaxed);
+        let trimmed = crate::descriptor::trim_decommitted_heaps_budget(1024, 512);
         if trimmed > 0 {
             trail(|| format!("sweep: {trimmed} decommitted texture descriptor slots unpinned"));
+        }
+    } else if now.saturating_sub(LAST_DECOMMIT_TRIM_MS.load(Ordering::Relaxed)) >= 2_000 {
+        // Incrementally unpin decommitted placed-texture descriptor slots even
+        // below 90% VRAM so stale textures release commit/VRAM continuously.
+        LAST_DECOMMIT_TRIM_MS.store(now, Ordering::Relaxed);
+        let trimmed = crate::descriptor::trim_decommitted_heaps_budget(256, 64);
+        if trimmed > 0 {
+            trail(|| format!("sweep: {trimmed} decommitted texture descriptor slots unpinned (incremental)"));
         }
     }
     let incremental = sweep_async() && !host_pressure;
@@ -4059,6 +4069,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 fn filter_stale_spans(
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -4066,11 +4077,46 @@ fn filter_stale_spans(
         // copy of its own there. With [`card_steps`] the pages of the
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
-        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        let budget = if card_steps::stage() > 0 { 4096 } else { 512 };
+        let runs_left = AtomicI64::new(budget);
+        if spans.len() >= 4 && crate::shadow::under_wide() {
+            let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
+            crate::land::each_under(spans.len(), &|i| {
+                let (ref shadow, from, to) = spans[i];
+                if shadow.merge_under_writes_parallel(from, to - from, &runs_left, false) {
+                    keep[i].store(true, Ordering::Relaxed);
+                }
+            });
+            let mut idx = 0usize;
+            spans.retain(|_| {
+                let k = keep[idx].load(Ordering::Relaxed);
+                idx += 1;
+                k
+            });
+        } else {
+            spans.retain(|(shadow, from, to)| {
+                shadow.merge_under_writes_parallel(*from, *to - *from, &runs_left, true)
+            });
+        }
         return spans;
     }
-    spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
+    if spans.len() >= 4 && crate::shadow::under_wide() {
+        let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
+        crate::land::each_under(spans.len(), &|i| {
+            let (ref shadow, from, to) = spans[i];
+            if shadow.stale_under_writes(from, to - from) {
+                keep[i].store(true, Ordering::Relaxed);
+            }
+        });
+        let mut idx = 0usize;
+        spans.retain(|_| {
+            let k = keep[idx].load(Ordering::Relaxed);
+            idx += 1;
+            k
+        });
+    } else {
+        spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
+    }
     spans
 }
 
@@ -11810,16 +11856,18 @@ impl Host {
                 // behind async CPU readbacks (`FINISHED` / `victory-relay`).
                 if p.framegen.is_some() {
                     let completed = self.fence.GetCompletedValue();
-                    let active: Vec<u64> = p
-                        .ahead
-                        .iter()
-                        .filter(|&&(_, flown, fence)| flown != 0 && fence > completed)
-                        .map(|&(_, _, fence)| fence)
-                        .collect();
-                    if active.len() >= MAX_FRAMEGEN_AHEAD {
-                        let mut sorted = active;
+                    let mut active = [0u64; MAX_PRESENT_LISTS];
+                    let mut n = 0usize;
+                    for &(_, flown, fence) in &p.ahead {
+                        if flown != 0 && fence > completed && n < active.len() {
+                            active[n] = fence;
+                            n += 1;
+                        }
+                    }
+                    if n >= MAX_FRAMEGEN_AHEAD {
+                        let sorted = &mut active[..n];
                         sorted.sort_unstable();
-                        let wait_fence = sorted[sorted.len() - MAX_FRAMEGEN_AHEAD];
+                        let wait_fence = sorted[n - MAX_FRAMEGEN_AHEAD];
                         static EVENT: OnceLock<usize> = OnceLock::new();
                         let ev = *EVENT.get_or_init(|| {
                             CreateEventW(None, false, false, None)

@@ -958,7 +958,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// Unpins placed-texture descriptor slots whose title virtual memory has already
 /// been decommitted across active shader-visible view heaps.
 #[cfg(windows)]
-pub(crate) fn trim_decommitted_heaps() -> usize {
+pub(crate) fn trim_decommitted_heaps_budget(max_scan: usize, max_clear: usize) -> usize {
     let Ok(heaps) = SHADER_HEAPS.try_read() else {
         return 0;
     };
@@ -970,7 +970,7 @@ pub(crate) fn trim_decommitted_heaps() -> usize {
             continue;
         }
         if let Some(Some(host)) = heap.host.get() {
-            cleared += host.trim_decommitted_slots(512, 256);
+            cleared += host.trim_decommitted_slots(max_scan, max_clear);
         }
     }
     cleared
@@ -1641,7 +1641,7 @@ fn words_for(view: View) -> [u32; 2] {
                 }
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Relaxed) {
-                    tracing::warn!(
+                    tracing::debug!(
                         address = format_args!("{address:#x}"),
                         size,
                         "inline constant view overflowed record bits; spilling to Views::list"
@@ -1674,7 +1674,7 @@ fn words_for(view: View) -> [u32; 2] {
                     }
                     static WARNED_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !WARNED_SHAPES.swap(true, Relaxed) {
-                        tracing::warn!(
+                        tracing::debug!(
                             max_shapes = SHAPES,
                             "inline placed view shape table full; spilling to Views::list"
                         );
@@ -1682,7 +1682,7 @@ fn words_for(view: View) -> [u32; 2] {
                 } else {
                     static WARNED_ADDR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !WARNED_ADDR.swap(true, Relaxed) {
-                        tracing::warn!(
+                        tracing::debug!(
                             address = format_args!("{address:#x}"),
                             bits = PLACED_ADDRESS_BITS + PLACED_ADDR_SHIFT,
                             "inline placed view address exceeded inline range/alignment; spilling to Views::list"

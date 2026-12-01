@@ -58,9 +58,30 @@ const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const RGBA8_UNORM: u32 = 10;
+/// Async workload support (`FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`).
+const ASYNC_WORKLOAD_FLAG: u32 = 1 << 0;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
 const MOTION_DEPTH_FLAGS: u32 = 0b11110;
+
+/// Sanitizes camera parameters (`[near, far, fov_y, view_space_to_meters]`)
+/// before `Prepare`: `amd_fidelityfx_framegeneration_dx12.dll` swaps `near`/`far`
+/// cleanly on inverted depth, but multiplies `fDeviceToViewDepth[1]` directly by
+/// `viewSpaceToMetersFactor` (`camera[3]`) without guarding `0.0`, which zeros
+/// linearized depth for every pixel and breaks disocclusion masking behind the
+/// player's vehicle.
+fn sanitize_camera_for_fg3(camera: [f32; 4]) -> [f32; 4] {
+    let [near_raw, far_raw, fov, meters] = camera;
+    let valid_nf = near_raw.is_finite() && far_raw.is_finite() && near_raw > 0.0 && far_raw > 0.0;
+    let (near, far) = if valid_nf {
+        (near_raw.min(far_raw), near_raw.max(far_raw))
+    } else {
+        (near_raw, far_raw)
+    };
+    let fov = if fov.is_finite() && fov > 0.0 { fov } else { 0.85 };
+    let meters = if meters.is_finite() && meters > 0.0 { meters } else { 1.0 };
+    [near, far, fov, meters]
+}
 /// The FidelityFX resource state of compute reads, and the host's.
 const FFX_COMPUTE_READ: u32 = 1 << 2;
 const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
@@ -825,7 +846,8 @@ impl Presentation {
         } else {
             camera::Pose::LEGACY
         };
-        let flags = input.frame.flags & MOTION_DEPTH_FLAGS;
+        let async_flag = if runtime_async() { ASYNC_WORKLOAD_FLAG } else { 0 };
+        let flags = (input.frame.flags & MOTION_DEPTH_FLAGS) | async_flag;
         let key = (display, input.frame.render, flags);
         if self.key != Some(key) {
             self.renew(chain, device, key);
@@ -901,7 +923,7 @@ impl Presentation {
             scale: input.frame.motion_scale,
             time_ms,
             reset,
-            camera: input.frame.camera,
+            camera: sanitize_camera_for_fg3(input.frame.camera),
             depth,
             motion,
             camera_position: pose.position,
@@ -1073,5 +1095,21 @@ mod tests {
 
         assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(31));
         assert_eq!(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."), Some(32));
+    }
+
+    #[test]
+    fn sanitize_camera_restores_zero_meters_and_orders_near_far() {
+        assert_eq!(
+            sanitize_camera_for_fg3([10000.0, 0.05, 0.85, 0.0]),
+            [0.05, 10000.0, 0.85, 1.0]
+        );
+        assert_eq!(
+            sanitize_camera_for_fg3([0.1, 5000.0, 1.0, 2.0]),
+            [0.1, 5000.0, 1.0, 2.0]
+        );
+        assert_eq!(
+            sanitize_camera_for_fg3([0.05, 1000.0, f32::NAN, -1.0]),
+            [0.05, 1000.0, 0.85, 1.0]
+        );
     }
 }
