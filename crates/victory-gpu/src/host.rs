@@ -929,6 +929,16 @@ fn sweep() {
             "gpu memory heartbeat"
         );
     }
+    let high_vram_pressure = host_pressure
+        || mem.is_some_and(|[v_budget, v_used, ..]| {
+            v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 94
+        });
+    if high_vram_pressure {
+        let trimmed = crate::descriptor::trim_decommitted_heaps();
+        if trimmed > 0 {
+            trail(|| format!("sweep: {trimmed} decommitted texture descriptor slots unpinned"));
+        }
+    }
     let incremental = sweep_async() && !host_pressure;
     crate::pool::room(mem, host_pressure);
     if incremental {
@@ -1577,7 +1587,7 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!(
                     adapter = adapter_name,
                     vendor = format_args!("{:#06x}", desc.VendorId),
-                    "non-AMD GPU detected: RAZDA4A XEN is built for AMD RDNA GPUs; \
+                    "non-AMD GPU detected: kaixabank is built for AMD RDNA GPUs; \
                      NVIDIA/Intel adapters may experience black screens or pre-scene crashes"
                 );
             }
@@ -9634,9 +9644,9 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
-    /// Hot 1-slot cache for the most recently hit `(copy_key, from, to)` in `ahead`,
-    /// avoiding repeated HashMap lookups for consecutive `Step::Refresh` on the 174 MB heap.
-    last_ahead: (usize, usize, usize),
+    /// Hot 4-slot MRU cache for recently hit `(copy_key, from, to)` entries in
+    /// `ahead`, avoiding repeated HashMap lookups across interleaved buffers.
+    last_ahead: [(usize, usize, usize); 4],
     /// Hot 1-slot cache for the most recently pushed `(copy_key, refreshes_idx)`.
     last_index: (usize, usize),
     /// `ahead` holds everything the submission refreshes
@@ -10042,16 +10052,19 @@ impl Batch {
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_CALLS);
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
-            crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_LAST);
-            return;
+        for &(k, from, to) in &self.last_ahead {
+            if k == key && from <= address && end <= to {
+                crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_LAST);
+                return;
+            }
         }
         if let Some(&(from, to)) = self.ahead.get(&key)
             && from <= address
             && end <= to
         {
             crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_AHEAD);
-            self.last_ahead = (key, from, to);
+            self.last_ahead.rotate_right(1);
+            self.last_ahead[0] = (key, from, to);
             return;
         }
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_PUSHED);
@@ -10083,8 +10096,10 @@ impl Batch {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
             self.ahead.remove(&key);
-            if self.last_ahead.0 == key {
-                self.last_ahead = (0, 0, 0);
+            for slot in &mut self.last_ahead {
+                if slot.0 == key {
+                    *slot = (0, 0, 0);
+                }
             }
         }
         let Some(at) = self.index.remove(&key) else {
@@ -10140,7 +10155,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
-        self.last_ahead = (0, 0, 0);
+        self.last_ahead = [(0, 0, 0); 4];
         self.last_index = (0, 0);
         self.textures.clear();
     }
@@ -10150,7 +10165,7 @@ impl Batch {
     /// `refresh_front` entries across mid-submission CPU copies.
     fn title_written_range(&mut self, from: usize, to: usize) {
         self.flush();
-        self.last_ahead = (0, 0, 0);
+        self.last_ahead = [(0, 0, 0); 4];
         self.last_index = (0, 0);
         self.textures.clear();
         if crate::watch::has_views(from, to.saturating_sub(from)) {
@@ -10287,7 +10302,7 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 12;
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
@@ -11593,9 +11608,9 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let text = if crate::framegen::active() {
-            format!(" | VIctory {:.0} fps ({fps:.1}x2 FG) {ms:.1} ms/frame {draws:.0} draws/frame", fps * 2.0)
+            format!(" | kaixabank {:.0} fps ({fps:.1}x2 FG) {ms:.1} ms/frame {draws:.0} draws/frame", fps * 2.0)
         } else {
-            format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+            format!(" | kaixabank {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -12688,7 +12703,7 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
+    const CLASS: PCWSTR = w!("kaixabank");
     let borderless = std::env::var("VICTORY_WINDOW_MODE")
         .ok()
         .is_some_and(|m| matches!(m.trim().to_ascii_lowercase().as_str(), "borderless" | "fullscreen"));
@@ -12711,7 +12726,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
                 return CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     CLASS,
-                    w!("VIctory"),
+                    w!("kaixabank"),
                     WS_POPUP | WS_VISIBLE,
                     0,
                     0,
@@ -12734,7 +12749,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("kaixabank"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

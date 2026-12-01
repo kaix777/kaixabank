@@ -110,7 +110,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     let start = Instant::now();
     let (all, unread) = schedule(&list);
     for entry in unread {
-        eprintln!("VIctory: a profile was not understood and is skipped: {entry}");
+        eprintln!("kaixabank: a profile was not understood and is skipped: {entry}");
     }
     std::thread::spawn(move || {
         for one in all {
@@ -128,13 +128,13 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
             // not claim the name is empty.
             if std::path::Path::new(&file).exists() {
                 eprintln!(
-                    "VIctory: no new profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came; the file there is from an earlier run and was not touched",
+                    "kaixabank: no new profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came; the file there is from an earlier run and was not touched",
                     from.as_secs_f64(),
                     to.as_secs_f64()
                 );
             } else {
                 eprintln!(
-                    "VIctory: no profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came",
+                    "kaixabank: no profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came",
                     from.as_secs_f64(),
                     to.as_secs_f64()
                 );
@@ -143,7 +143,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         }
         Turn::Late => {
             eprintln!(
-                "VIctory: the profile in {file} begins late (at {:.3} s of {:.3} to {:.3} s): it covers only the rest of its window",
+                "kaixabank: the profile in {file} begins late (at {:.3} s of {:.3} to {:.3} s): it covers only the rest of its window",
                 start.elapsed().as_secs_f64(),
                 from.as_secs_f64(),
                 to.as_secs_f64()
@@ -151,7 +151,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         }
         Turn::OnTime => {}
     }
-    eprintln!("VIctory: the profile begins");
+    eprintln!("kaixabank: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -180,9 +180,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     }
     choose(&mut threads, &mut chosen);
     if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
-        eprintln!("VIctory: the profile was not written: {e}");
+        eprintln!("kaixabank: the profile was not written: {e}");
     } else {
-        eprintln!("VIctory: the profile is in {file}");
+        eprintln!("kaixabank: the profile is in {file}");
     }
 }
 

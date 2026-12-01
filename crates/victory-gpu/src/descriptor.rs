@@ -955,6 +955,27 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Unpins placed-texture descriptor slots whose title virtual memory has already
+/// been decommitted across active shader-visible view heaps.
+#[cfg(windows)]
+pub(crate) fn trim_decommitted_heaps() -> usize {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut cleared = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            cleared += host.trim_decommitted_slots(512, 256);
+        }
+    }
+    cleared
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.

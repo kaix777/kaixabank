@@ -511,10 +511,12 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     code
 }
 
-/// Whether frame generation uses async compute (`VICTORY_FRAMEGEN_ASYNC=0` disables).
+/// Whether frame generation uses async compute (`VICTORY_FRAMEGEN_ASYNC=1`
+/// enables). Default off so FG3/FG4 optical flow stays locked to the graphics
+/// queue pacing instead of drifting on fast moving objects at low base FPS.
 fn async_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ASYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ASYNC").is_some_and(|v| v == "1"))
 }
 
 /// Whether HUD-less scene capture is passed to FidelityFX Frame Generation
@@ -544,6 +546,8 @@ pub(crate) struct Presentation {
     logged: bool,
     last_logged_gen: u64,
     first_gen_at: Option<std::time::Instant>,
+    last_prepare_at: Option<std::time::Instant>,
+    ema_dt_ms: f32,
     missing_camera_warning: camera::MissingCameraWarning,
     hudless_ring: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
     hudless_size: [u32; 2],
@@ -632,6 +636,8 @@ impl Presentation {
                 logged: false,
                 last_logged_gen: 0,
                 first_gen_at: None,
+                last_prepare_at: None,
+                ema_dt_ms: 0.0,
                 missing_camera_warning: camera::MissingCameraWarning::default(),
                 hudless_ring: Vec::new(),
                 hudless_size: [0, 0],
@@ -851,14 +857,30 @@ impl Presentation {
             self.disable(chain);
             return false;
         }
+        let now = std::time::Instant::now();
+        let wall_dt_ms = self
+            .last_prepare_at
+            .replace(now)
+            .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
+            .filter(|dt| dt.is_finite() && *dt > 1.0 && *dt <= 200.0);
         let bad_dt = !input.frame.frame_time_ms.is_finite()
             || input.frame.frame_time_ms <= 0.0
-            || input.frame.frame_time_ms > 135.0;
+            || input.frame.frame_time_ms > 200.0;
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || bad_dt;
-        let time_ms = if input.frame.frame_time_ms.is_finite() {
-            input.frame.frame_time_ms.clamp(1.0, 135.0)
+        let raw_dt = if input.frame.frame_time_ms.is_finite() && input.frame.frame_time_ms > 1.0 {
+            input.frame.frame_time_ms.clamp(4.0, 120.0)
         } else {
-            16.667
+            wall_dt_ms.unwrap_or(16.667).clamp(4.0, 120.0)
+        };
+        let blended_dt = wall_dt_ms.map_or(raw_dt, |w| raw_dt * 0.5 + w.clamp(4.0, 120.0) * 0.5);
+        let time_ms = if reset || self.ema_dt_ms <= 0.0 {
+            self.ema_dt_ms = blended_dt;
+            blended_dt
+        } else {
+            // Smooth frame-to-frame dt spikes so motion-vector interpolation in
+            // fast vehicles does not lurch between short and long frames.
+            self.ema_dt_ms = (self.ema_dt_ms * 0.65 + blended_dt * 0.35).clamp(4.0, 110.0);
+            self.ema_dt_ms
         };
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);

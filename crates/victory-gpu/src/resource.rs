@@ -2256,7 +2256,7 @@ const STALE_MS: u64 = 5_000;
 /// The most such textures whose memory is asked about per sweep (one
 /// `VirtualQuery` each).
 #[cfg(windows)]
-const STALE_CHECKS: usize = 1024;
+const STALE_CHECKS: usize = 4096;
 /// Since the start: placed textures let go because their title memory went,
 /// and their bytes.
 #[cfg(windows)]
@@ -2304,8 +2304,8 @@ pub(crate) fn let_go_idle() {
     };
     // Bounded pressured sweep (from commit 6430d57): eliminates 850+ ms
     // full-table eviction spikes over 100k+ resident bound-slot textures.
-    const PRESSURE_SWEEP_WINDOW: usize = 16_384;
-    const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
+    const PRESSURE_SWEEP_WINDOW: usize = 32_768;
+    const PRESSURE_MAX_LOCK_CHECKS: usize = 8_192;
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

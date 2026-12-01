@@ -712,7 +712,20 @@ impl Memory {
             );
             return;
         }
-        // Each is an access that read 0 or was dropped.
+        // Each is an access that read 0 or was dropped. When `made == 0`
+        // (for instance because `ready()` cleared `self.refused` on the new
+        // frame before the same unmapped address faulted again), log WARN at
+        // most twice to avoid flooding logs with 170+ identical warnings.
+        static WARNED_ZERO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if made == 0 && WARNED_ZERO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 {
+            tracing::debug!(
+                frame = self.frame,
+                pages = pages.len(),
+                held = self.pages.len(),
+                "title memory by address: shaders touched unmapped pages (made=0, suppressed repeated warn)"
+            );
+            return;
+        }
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if said < 40 || said.is_multiple_of(100) {
