@@ -19,7 +19,7 @@ $env:RUSTFLAGS = "-C target-cpu=znver4"
 try {
     Push-Location $repoRoot
     try {
-        Write-Host "[1/3] Compiling victory (--release --locked, RUSTFLAGS='$env:RUSTFLAGS')..." -ForegroundColor Yellow
+        Write-Host "[1/4] Compiling victory (--release --locked, RUSTFLAGS='$env:RUSTFLAGS')..." -ForegroundColor Yellow
         & cargo build --release --locked -p victory
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
@@ -39,7 +39,7 @@ if (-not (Test-Path -LiteralPath $srcExe -PathType Leaf)) {
     throw "Built binary not found at: $srcExe"
 }
 
-Write-Host "[2/3] Checking for running kaixabank.exe processes..." -ForegroundColor Yellow
+Write-Host "[2/4] Checking for running kaixabank.exe processes..." -ForegroundColor Yellow
 $running = @(Get-Process -Name "kaixabank", "RAZDA4A_XEN" -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
     $pids = ($running | ForEach-Object { $_.Id }) -join ", "
@@ -51,7 +51,7 @@ if (-not (Test-Path -LiteralPath $RunDir -PathType Container)) {
     throw "Run directory not found: $RunDir"
 }
 
-Write-Host "[3/3] Syncing $srcExe -> $destExe..." -ForegroundColor Yellow
+Write-Host "[3/4] Syncing $srcExe -> $destExe..." -ForegroundColor Yellow
 Copy-Item -LiteralPath $srcExe -Destination $destExe -Force
 
 $srcHash = (Get-FileHash -LiteralPath $srcExe -Algorithm SHA256).Hash
@@ -60,5 +60,21 @@ if ($srcHash -ne $destHash) {
     throw "SHA-256 mismatch after copy ($srcHash vs $destHash)"
 }
 
+Write-Host "[4/4] Syncing presets/*.bat, launcher/*, and kaixabank-launcher.exe -> $RunDir..." -ForegroundColor Yellow
+$runPresets = Join-Path $RunDir "presets"
+if (-not (Test-Path -LiteralPath $runPresets -PathType Container)) {
+    New-Item -ItemType Directory -Path $runPresets -Force | Out-Null
+}
+foreach ($pf in (Get-ChildItem -LiteralPath (Join-Path $repoRoot "presets") -Filter "*.bat" -File)) {
+    Copy-Item -LiteralPath $pf.FullName -Destination (Join-Path $runPresets $pf.Name) -Force
+}
+foreach ($lf in (Get-ChildItem -LiteralPath (Join-Path $repoRoot "launcher") -File | Where-Object { $_.Extension -in ".bat", ".ps1" })) {
+    Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $RunDir $lf.Name) -Force
+}
+$builtLauncher = Join-Path $repoRoot "launcher\app\target\release\kaixabank-launcher.exe"
+if (Test-Path -LiteralPath $builtLauncher -PathType Leaf) {
+    Copy-Item -LiteralPath $builtLauncher -Destination (Join-Path $RunDir "kaixabank-launcher.exe") -Force
+}
+
 $sizeMb = [math]::Round((Get-Item -LiteralPath $destExe).Length / 1MB, 2)
-Write-Host ("[OK] Synced kaixabank.exe ({0} MB, SHA-256: {1})" -f $sizeMb, $destHash) -ForegroundColor Green
+Write-Host ("[OK] Synced kaixabank.exe ({0} MB, SHA-256: {1}) + presets/launcher" -f $sizeMb, $destHash) -ForegroundColor Green
