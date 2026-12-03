@@ -78,7 +78,7 @@ All figures below come directly from recorded logs on the reference testbed:
 | Release Build (`znver4`) | **Passing** | `cargo build --release --locked -p victory` compiles with **0 warnings** |
 | Asset Policy (`cargo xtask policy`) | **Passing** | Static allowlist verified across all tracked files |
 | Runtime & Compiler Unit Tests | **Passing** | **1,187 passed, 0 failed** (47 ignored benchmarks/optional) across `victory` + all `victory-*` crates (`--test-threads=1`) |
-| `xtask` Self-Tests | **10 / 11 passing** | `policy::tests::repository_passes_policy` passes; `switches::documented_switches_are_read` flags only a pre-existing upstream reference in [`docs/integration-community-prs.md`](docs/integration-community-prs.md) |
+| `xtask` Self-Tests | **11 / 11 passing** | `policy::tests::repository_passes_policy` and `switches::documented_switches_are_read` pass cleanly |
 
 ### Measured Runtime Baseline vs. Milestone Targets ([`ESTADO.md`](ESTADO.md) & [`ROADMAP.md`](ROADMAP.md))
 

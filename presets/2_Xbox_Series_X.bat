@@ -3,20 +3,20 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================================
-REM  kaixabank - Perfil: Xbox Series X (Modo Consola | Fidelidad Nativa)
+REM  kaixabank - Profile: Xbox Series X (Console Mode | Native Fidelity)
 REM ============================================================================
 
 set "ROOT=%~dp0.."
 for %%I in ("%ROOT%") do set "ROOT=%%~fI"
 
 if not exist "%ROOT%\config.bat" (
-    echo [ERROR] No se encontro config.bat. Abre "kaixabank Launcher.bat" para elegir tu ejecutable.
+    echo [ERROR] config.bat not found. Open "kaixabank-launcher.exe" or "kaixabank Launcher.bat" to select your game executable.
     pause
     exit /b 1
 )
 call "%ROOT%\config.bat"
 if not exist "%GAME_EXE%" (
-    echo [ERROR] Ejecutable no encontrado: "%GAME_EXE%"
+    echo [ERROR] Game executable not found: "%GAME_EXE%"
     pause
     exit /b 1
 )
@@ -123,9 +123,9 @@ set "VICTORY_PANEL=1"
 set "VICTORY_PANEL_POS=top-right"
 
 echo ============================================================================
-echo  kaixabank - Xbox Series X (Modo Consola ^| Fidelidad Nativa)
-echo  Controles: F2 o ~ = raton ^| F3 = HUD ^| F1 = menu en vivo
-echo  Ctrl+C en esta consola cierra el juego limpiamente y exporta logs.
+echo  kaixabank - Xbox Series X (Console Mode ^| Native Fidelity)
+echo  Controls: F2 or ~ = mouse-look ^| F3 = HUD ^| F1 = live menu
+echo  Press Ctrl+C in this console to exit cleanly and export logs.
 echo ============================================================================
 pushd "%ROOT%"
 if exist "%ROOT%\run_session.ps1" (

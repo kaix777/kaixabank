@@ -5,13 +5,13 @@ set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 call "%ROOT%\config.bat"
 if not exist "%GAME_EXE%" (
-    echo [ERROR] Edita config.bat primero. No encontrado: "%GAME_EXE%"
+    echo [ERROR] Edit config.bat first. Executable not found: "%GAME_EXE%"
     pause
     exit /b 1
 )
 echo ============================================================================
-echo  kaixabank - Precompilacion de shaders usados (8 hilos)
-echo  Asegurate de que kaixabank.exe NO este ejecutandose.
+echo  kaixabank - Used shader pre-compilation (8 threads)
+echo  Make sure kaixabank.exe is NOT running.
 echo ============================================================================
 set "VICTORY_GAME_DIR=%GAME_DIR%"
 set "VICTORY_CACHE_DIR=%ROOT%\cache"
