@@ -2228,7 +2228,14 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            let depth_write = self.depth_state != DEPTH_READ;
+            list.twin_use(self.depth as This, false, depth_write);
+            if list.take_plane_clobbered() {
+                self.restore_after_plane_pass(list);
+                if !self.bind(list, p, false) {
+                    return None;
+                }
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state

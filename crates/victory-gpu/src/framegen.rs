@@ -887,7 +887,7 @@ impl Presentation {
             .filter(|dt| dt.is_finite() && *dt > 1.0 && *dt <= 200.0);
         let bad_dt = !input.frame.frame_time_ms.is_finite()
             || input.frame.frame_time_ms <= 0.0
-            || input.frame.frame_time_ms > 200.0;
+            || input.frame.frame_time_ms > 2000.0;
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || bad_dt;
         let raw_dt = if input.frame.frame_time_ms.is_finite() && input.frame.frame_time_ms > 1.0 {
             input.frame.frame_time_ms.clamp(4.0, 120.0)

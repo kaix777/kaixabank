@@ -43,7 +43,7 @@
   3. **Coalescencia real de `CopyBatch` y eliminación de `CopyDescriptorsSimple(1)` por CBVs (`PORT_CBV=0`):** Ampliar `CopyBatch` (`CAP = 256`), diferir su `flush` a través de todas las tablas de un mismo draw, y enrutar los CBVs inline (`PORT_CBV=0`) creando el CBV dentro del heap temporal TLS (`ListViews` / anillo scratch de descriptores no-visible) para empujarlos al mismo `CopyBatch` contiguo en lugar de emitir 2 `CopyDescriptorsSimple(1)` directos que parten las corridas contiguas de `CopyDescriptors`.
 
 ### Hito 2 — Fidelidad Gráfica, Barreras DX12, `victory-shader` y Pipeline FSR4 / FG3
-- **Estado:** `[ ] Pendiente`
+- **Estado:** `[x] Completado` (`SHA-256 E41227508C03459A9B6A50CD72A8EF2DDA7C5B133D24E93669CFD8B0FBDC3B06`)
 - **Archivos:** `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/list.rs`, `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/framegen.rs`, `crates/victory-hle/src/modules/fidelityfx.rs`, `crates/victory-shader/src/lib.rs`, `crates/victory-shader/src/emit/lower.rs`
 - **Rediseño arquitectónico:**
   1. **Orden estricto de `twin_use` / `pass_plane` antes de `State::bind` (`draw.rs`):** Evaluar `twin_use(self.depth, false, write)` *antes* de `self.bind()` (respetando `self.depth_state == DEPTH_READ` vs `DEPTH_WRITE`), o restaurar inmediatamente los heaps/root-sig/PSO/RTs si `bind()` dispara un `pass_plane`, eliminando el clobbering de estado en draws tras `pass_plane`.

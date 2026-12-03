@@ -2122,17 +2122,30 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            let mut aborted_reach = vec![false; p.blocks.len()];
+            let mut queue = Vec::new();
+            for (b, e) in x.st.exits.iter().enumerate() {
+                if let LaneExit::Jump(t) = *e
+                    && back(b, t)
+                    && !aborted_reach[t]
+                {
+                    aborted_reach[t] = true;
+                    queue.push(t);
+                }
+            }
+            while let Some(u) = queue.pop() {
+                for v in p.blocks[u].exit.successors() {
+                    if !aborted_reach[v] {
+                        aborted_reach[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
             let all = all_lane_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
-                    cut_short
+                    aborted_reach[b]
                         || all
                             .as_ref()
                             .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
@@ -12382,6 +12395,11 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        let integer = if *d16 && !sample {
+            self.integer_view(src)?
+        } else {
+            None
+        };
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
@@ -12389,11 +12407,17 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
                 let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                let mut h = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                if let Some((int, _)) = integer {
+                    let bits = self.as_int(x);
+                    let low = self.s.m.i32(0xFFFF);
+                    let low = self.s.m.bin(c, Bin::And, bits, low);
+                    h = self.s.m.select(c, int, low, h);
+                }
+                h
             } else {
                 self.as_int(x)
             });
@@ -12439,6 +12463,9 @@ impl<'a> Lower<'a> {
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        // CubeArray encodes `face_id + 8 * slice`; mask the face id to 0..7.
+        let face_mask = self.s.m.i32(7);
+        let f = self.s.m.bin(c, Bin::And, f, face_mask);
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
