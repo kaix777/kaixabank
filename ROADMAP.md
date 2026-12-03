@@ -81,5 +81,9 @@
 > - **Bloque 30 (`725315c`):** Corregida la regresión GPU 10x tras Hitos 1–5 (`gpu[work]=363–1158 ms`): en `draw.rs` (`State::tables`), `list.defer_constants` aún recibía `&HostHeap` en vez de `&Heap` rompiendo el 100% de `FillTo::Slot`; y en `pool.rs` (`pool::buffer`), las piezas recicladas de `Upload`/`Shared`/`MappedCard` ahora se inicializan a cero y quedan protegidas por fence GPU (`BUFFER_REST = 1000 ms`, `FINISHED` watermark), mientras `BufferClass::CardUav` vuelve a `CreateCommittedResource` OS-zeroed.
 
 ## Próximos pasos (Post-Bloque 30)
-- [ ] Re-medición completa en autopista y ciudad tras `725315c` (Bloques 29–30) para validar las metas de `draw_bind`, `PHASE2_SUB`, `d3d[alloc]`, `relay_wait` y `texlate` sobre la línea base del Bloque 23.
-- [ ] Evaluación del cuello residual de `victory-thin` / `async_submit` en escenas `>= 9000` draws una vez confirmada la estabilidad de los Hitos 1–5.
+- [x] Re-medición en gameplay activo tras `725315c` (`last_run.log` — 46,215 líneas, 118 ventanas activas `draws >= 2500`, `0 ERROR`, `1 WARN`).
+- [ ] Evaluación del cuello residual de `victory-thin` (`draw_bind`) y `ref_front` en `victory-submit`.
+
+## Próximo objetivo — Bloque 31
+- **Medición real post-Bloque 30 (`118` ventanas activas, media `7,875` draws/f):** `22.63 FPS` nativos (`1% low` `13.61 FPS`, últimos tramos `24.6–25.1 FPS`, `0` spikes `>100 ms`), `gpu[work] = 45.18 ms`, `PHASE2_SUB = 36.21 ms` (`ref_front = 15.74 ms`), `draw_bind = 206.36 ms` (`tables = 146.76 ms`), `heap_sync = 8.92 ms`, **`d3d[alloc] = 0.89 ms`** (objetivo cumplido) y `texlate` (`memory there`) `86 ms`.
+- **Cuello #1 a atacar:** **`draw_bind` (`206.36 ms/f`, con `tables = 146.76 ms`, `fresh_miss = 9,691/f`, `listed = 43.26 ms`, `read = 25.40 ms`, `cpDesc = 13,018`)** junto a **`ref_front` (`15.74 ms/f` de `36.21 ms` en `PHASE2_SUB`, `rf[buf = 32.82 ms]`, `69%` páginas sin cambios)**. Atacar los misses de `fresh_tables` (`n > 64` / invalidaciones de `LIST_VIEWS`) y el coste de `read`/`listed` + `ref_front` es el camino directo a superar los `30 FPS` nativos sostenidos.
