@@ -11,6 +11,7 @@
 /target/
 target/
 /tests/fixtures/*/target/
+/launcher/app/target/
 /dist/
 dist/
 

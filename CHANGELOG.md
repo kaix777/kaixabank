@@ -6,6 +6,11 @@ All notable architectural milestones and optimization blocks for the **`kaixaban
 
 ## Post-Milestone 5 Fixes
 
+### Graphical Launcher (`launcher/app`) — `kaixabank-launcher.exe` (Edge WebView2 GUI)
+- **`launcher/app` (`kaixabank-launcher.exe`):** Standalone Windows 11 native GUI launcher compiled offline into a single binary (~388 KiB) using direct `EmbeddedBrowserWebView.dll` COM bindings (`windows-sys`) with zero external DLLs and zero changes to the workspace `Cargo.lock`.
+- **Visuals & UX:** Frameless rounded window with custom drag/minimize/close titlebar, procedural HTML5 Canvas / SVG Neon Sunset backdrop (animated 3D grid, coastal palms, horizon glow, floating particles), splash intro, animated `RX 7800 XT` / `Xbox Series X` profile cards, live `kaixabank.exe` / shader cache / `config.bat` health indicators, running-state timer + clean stop trigger (`Local\KAIXABANK_STOP_<pid>`), `Open Logs`, integrated Changelog modal, and GitHub Releases update check.
+- **`publish_release.ps1`:** Updated to build and bundle `kaixabank-launcher.exe` alongside `kaixabank.exe` in both `kaixabank-win64-znver4.zip` and `kaixabank-win64-generic.zip`.
+
 ### Block 30 (`725315c`) — `FillTo::Slot` Restoration & Fence-Gated Arena Recycling
 - **`crates/victory-gpu/src/draw.rs` (`State::tables`):** Fixed both `list.defer_constants(...)` calls to pass the title `Heap` pointer (`std::ptr::from_ref(heap) as usize`) instead of `&HostHeap`, restoring 100% of `FillTo::Slot` constant buffer updates under `VICTORY_CARD_STEPS=2` and resolving the post-Milestone 1–5 10x GPU stall.
 - **`crates/victory-gpu/src/pool.rs` (`Pool::give`, `Pool::reclaim`, `pool::buffer`):** Increased `BUFFER_REST` from `250 ms` to `1000 ms`, gated slot reuse behind the GPU `FINISHED` submission watermark (`STARTED + queued`), zero-initialized recycled `Upload` / `Shared` / `MappedCard` slots, and kept `BufferClass::CardUav` (`DEFAULT`) on OS-zeroed `CreateCommittedResource`.
