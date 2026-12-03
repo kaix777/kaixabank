@@ -2298,6 +2298,16 @@ impl HostHeap {
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
+    /// when capped.
+    #[cfg(test)]
+    pub(crate) fn free_dynamic(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_dynamic(&self) -> u32 {
+        self.dynamic
+    }
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
