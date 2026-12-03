@@ -406,7 +406,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             let default = if records {
                 std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 8).clamp(2, 8))
             } else {
-                std::thread::available_parallelism().map_or(3, |n| (n.get() / 4).clamp(2, 4))
+                std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 8).clamp(2, 8))
             };
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             Pool::with_priority(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16), records)

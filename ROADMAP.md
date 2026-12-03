@@ -55,7 +55,7 @@
   4. **Sanitización FSR 4.1.2 + FG3 limpio + swizzles:** Sanitizar `settings[5..=8]` (`viewSpaceToMetersFactor`, `near`, `far`, `fov`) y `frame_time_ms` antes de `host.dispatch` en `fidelityfx.rs`; corregir etiquetado sRGB vs lineal (`DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`) y soportar `R10G10B10A2_UNORM` / `B8G8R8A8_*` en `framegen.rs::capture_hudless` (con histéresis de `bad_dt` en `reset`); preservar `Shader4ComponentMapping` válido de D3D12 en `buffer_srv` salvo máscaras inválidas.
 
 ### Hito 3 — Arquitectura Event-Driven de Texturas (`heap_textures`), `heap_buffer_pass` y `heap_sync`
-- **Estado:** `[ ] Pendiente`
+- **Estado:** `[x] Completado` (`SHA-256 DA70DCAE63B0478AAA81A822BFC4F312FC3F68013F7334F8C2911BED653852E5`)
 - **Archivos:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/land.rs`
 - **Rediseño arquitectónico:**
   1. **Cola `TextureQueue` por cubos de frame / bucketed queue `O(due)` (`descriptor/host.rs`):** Sustituir el escaneo completo de `37,784` entradas en `BTreeMap` por cubos indexados por `due_frame` + contadores incrementales de censo `O(1)`.
