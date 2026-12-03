@@ -78,10 +78,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
             pool.reclaim(tick, buf_limit, true);
         }
     }
-    let card_buf_limit = if limit == SPARE { buf_limit.min(1) } else { buf_limit };
-    if let Ok(mut pool) = CARD_BUFFERS.try_lock() {
-        pool.reclaim(tick, card_buf_limit, true);
-    }
 }
 
 fn buffer_spares(host_pressure: bool, critical_commit: bool) -> usize {
@@ -125,7 +121,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 const STAGING_REST: u64 = 250;
-const BUFFER_REST: u64 = 250;
+const BUFFER_REST: u64 = 1000;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -278,8 +274,8 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: `(ready_ms, submitted_flight, piece)`.
+    resting: VecDeque<(u64, u64, Piece)>,
     /// Bytes reserved by pieces, including those still resting after release.
     unavailable: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -289,6 +285,17 @@ struct Pool<B> {
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
     rest: u64,
+}
+
+fn in_flight_watermark() -> u64 {
+    #[cfg(windows)]
+    {
+        crate::host::submissions().0.saturating_add(crate::queue::queued())
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 impl<B: Clone> Pool<B> {
@@ -455,7 +462,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + self.rest, piece));
+        self.resting.push_back((now + self.rest, in_flight_watermark(), piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -467,9 +474,11 @@ impl<B: Clone> Pool<B> {
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
     /// empty blocks are looked at even if no piece came back.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        let finished = crate::host::submissions().1;
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        while let Some(&(ready, flight, piece)) = self.resting.front()
             && ready <= now
+            && (flight <= finished || now == u64::MAX)
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -527,8 +536,7 @@ enum ReclaimTarget {
     Textures = 0,
     UploadBuffers = 1,
     SharedBuffers = 2,
-    CardBuffers = 3,
-    MappedCardBuffers = 4,
+    MappedCardBuffers = 3,
 }
 
 #[derive(Clone, Copy)]
@@ -543,7 +551,6 @@ static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
 static UPLOAD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
 static SHARED_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
-static CARD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
 static MAPPED_CARD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -747,7 +754,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 ReclaimTarget::Textures => lock(&TEXTURES).give(gone.piece, tick),
                 ReclaimTarget::UploadBuffers => lock(&UPLOAD_BUFFERS).give(gone.piece, tick),
                 ReclaimTarget::SharedBuffers => lock(&SHARED_BUFFERS).give(gone.piece, tick),
-                ReclaimTarget::CardBuffers => lock(&CARD_BUFFERS).give(gone.piece, tick),
                 ReclaimTarget::MappedCardBuffers => lock(&MAPPED_CARD_BUFFERS).give(gone.piece, tick),
             }
         }
@@ -940,7 +946,6 @@ fn buffer_pool(target: ReclaimTarget) -> &'static Mutex<Pool<BufferHeap>> {
     match target {
         ReclaimTarget::UploadBuffers => &UPLOAD_BUFFERS,
         ReclaimTarget::SharedBuffers => &SHARED_BUFFERS,
-        ReclaimTarget::CardBuffers => &CARD_BUFFERS,
         ReclaimTarget::MappedCardBuffers => &MAPPED_CARD_BUFFERS,
         ReclaimTarget::Textures => unreachable!("texture target is not a buffer pool"),
     }
@@ -1013,17 +1018,14 @@ pub(crate) fn buffer(
             D3D12_RESOURCE_STATE_COMMON,
             true,
         ),
-        BufferClass::CardUav => (
-            ReclaimTarget::CardBuffers,
-            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON,
-            false,
-        ),
+        // Unmapped `DEFAULT` heaps cannot be synchronously zero-initialized on CPU
+        // when recycled; callers like `Shadow` and `card_make_before` expect OS
+        // zero-fill, so `CardUav` falls back to `CreateCommittedResource`.
+        BufferClass::CardUav => return None,
     };
     let device_raw = device.as_raw() as usize;
     let pool = buffer_pool(target);
-    let (piece, block, _) = lock(pool).take_matching(
+    let (piece, block, again) = lock(pool).take_matching(
         placed_len,
         align,
         now(),
@@ -1061,7 +1063,12 @@ pub(crate) fn buffer(
             lock(pool).give(piece, now());
             return None;
         }
-        Some(data.cast::<u8>())
+        let p = data.cast::<u8>();
+        if again {
+            // SAFETY: `p` maps `width` bytes of an exclusive piece whose prior GPU uses have retired.
+            unsafe { std::ptr::write_bytes(p, 0, width as usize) };
+        }
+        Some(p)
     } else {
         None
     };
@@ -1446,22 +1453,32 @@ mod tests {
     #[test]
     fn buffer_arena_places_and_recycles_all_buffer_classes() {
         let Some(host) = crate::host::host() else { return };
+        // `CardUav` stays on OS-zeroed committed allocation (`None` from `buffer`).
+        assert!(buffer(&host.device, 4096, BufferClass::CardUav).is_none());
         let classes = [
-            ("upload", BufferClass::Upload, true),
-            ("shared", BufferClass::Shared, true),
-            ("card_uav", BufferClass::CardUav, false),
+            ("upload", BufferClass::Upload, &UPLOAD_BUFFERS),
+            ("shared", BufferClass::Shared, &SHARED_BUFFERS),
+            ("mapped_card_ro", BufferClass::MappedCard { written: false }, &MAPPED_CARD_BUFFERS),
+            ("mapped_card_rw", BufferClass::MappedCard { written: true }, &MAPPED_CARD_BUFFERS),
         ];
-        for (name, class, expect_ptr) in classes {
-            let (buf, ptr) = buffer(&host.device, 4096, class).expect(name);
-            assert_eq!(ptr.is_some(), expect_ptr, "{name} mapping mismatch");
+        for (name, class, pool) in classes {
+            let Some((buf, ptr)) = buffer(&host.device, 4096, class) else {
+                assert!(matches!(class, BufferClass::MappedCard { .. }), "{name} must succeed");
+                continue;
+            };
+            let p = ptr.expect("mapped buffer class must return CPU pointer");
             // SAFETY: live D3D12 resource.
             let desc = unsafe { buf.GetDesc() };
             assert_eq!(desc.Width, 4096, "{name} exact width preserved");
-            if let Some(p) = ptr {
-                // SAFETY: `p` maps `Width` bytes of `buf`.
-                unsafe { std::ptr::write_bytes(p, 0x5A, 4096) };
-            }
+            // SAFETY: `p` maps `Width` bytes of `buf`.
+            unsafe { std::ptr::write_bytes(p, 0x5A, 4096) };
             drop(buf);
+            lock(pool).rested(u64::MAX);
+            let (recycled, rptr) = buffer(&host.device, 4096, class).expect(name);
+            let rp = rptr.expect("recycled buffer must return CPU pointer");
+            // SAFETY: `rp` maps `4096` zero-initialized bytes.
+            assert!(unsafe { (0..4096).all(|i| *rp.add(i) == 0) }, "{name} recycled buffer must be zeroed");
+            drop(recycled);
         }
         // Exhausting > 32 MiB returns `None` so callers fall back cleanly to committed allocation.
         assert!(buffer(&host.device, (BLOCK / 2) + 65536, BufferClass::Upload).is_none());
