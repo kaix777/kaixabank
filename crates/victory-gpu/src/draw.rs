@@ -878,16 +878,6 @@ impl BufferSweep {
     }
 
     #[inline]
-    fn has_slot(&self, slot: u32) -> bool {
-        self.slot_info.get(slot as usize).is_some_and(Option::is_some)
-    }
-
-    #[inline]
-    fn meta(&self, slot: u32) -> (u64, bool) {
-        self.slot_meta.get(slot as usize).copied().unwrap_or((0, false))
-    }
-
-    #[inline]
     fn cached_range(&self, slot: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         let (key, from, to) = self.slot_info.get(slot as usize).copied().flatten()?;
         let entry = self.copies.get(&key)?;
@@ -1339,7 +1329,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let picked_on = crate::picked::on();
     let slots = {
         let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
-        let mut slots = if all {
+        if all {
             kept.clear_all();
             host.buffer_slots()
         } else if spread {
@@ -1354,42 +1344,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             slots
         } else {
             changed
-        };
-        // Pre-filter slots owned by a draw table (`copied_tabled`) AND slots
-        // whose descriptor record + host mirror + live generation are completely
-        // unchanged since the last pass (skipping ~85% of `mirror()` + `buffer_copy()`!).
-        let mut skipped = 0u64;
-        slots.retain(|&index| {
-            if host.copied_tabled(index, frame) {
-                if kept.has_slot(index) {
-                    kept.set(index, None, 0, false);
-                }
-                skipped += 1;
-                return false;
-            }
-            let (expected_key, was_uav) = kept.meta(index);
-            if expected_key != 0
-                && heap
-                    .handle(index)
-                    .is_some_and(|h| host.quick_record_matches(index, h, expected_key))
-            {
-                if was_uav
-                    && picked_on
-                    && let Some(r) = kept.cached_range(index)
-                {
-                    unordered.push(r);
-                }
-                skipped += 1;
-                return false;
-            }
-            true
-        });
-        if skipped > 0 {
-            crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED, skipped);
         }
-        slots
     };
-    crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SCANNED, slots.len() as u64);
     kept.passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
@@ -1409,16 +1365,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
     let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
-            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
-            return None;
-        }
         let handle = heap.handle(index)?;
         let rkey = crate::descriptor::record_key(handle);
         let view = {
             let _p2_m = crate::phase2_prof::span(crate::phase2_prof::t::HBP_MIRROR);
-            host.mirror(index, handle, true)?
+            host.mirror_sweep(index, handle)?
         };
         crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_MIRRORED);
         // The copy the slot shows (`buffer_copy`), not the one the
@@ -1435,14 +1386,54 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let written = picked_on && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), rkey, written))
     };
-    // Some slots at a time, on several threads.
-    const AT_A_TIME: usize = 256;
+    enum SweepAction {
+        Clear,
+        KeepUav,
+        Set((std::sync::Arc<crate::shadow::Shadow>, u64, u64), u64, bool),
+    }
+    // Filter tabled/unchanged slots AND look up changed slots in parallel across threads.
+    const AT_A_TIME: usize = 64;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+    let found: Vec<std::sync::OnceLock<(u64, u64, Vec<(u32, SweepAction)>)>> =
+        parts.iter().map(|_| Default::default()).collect();
     if !parts.is_empty() {
         let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
+        let meta_snapshot: &[(u64, bool)] = &kept.slot_meta;
         crate::land::each_view(false, parts.len(), &|n| {
-            let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+            let mut skipped = 0u64;
+            let mut looked_count = 0u64;
+            let mut updates = Vec::new();
+            for &index in parts[n] {
+                let had_meta = meta_snapshot.get(index as usize).copied().unwrap_or((0, false));
+                if host.copied_tabled(index, frame) {
+                    if had_meta.0 != 0 {
+                        updates.push((index, SweepAction::Clear));
+                    }
+                    skipped += 1;
+                    continue;
+                }
+                if had_meta.0 != 0
+                    && heap
+                        .handle(index)
+                        .is_some_and(|h| host.quick_record_matches(index, h, had_meta.0))
+                {
+                    if had_meta.1 && picked_on {
+                        updates.push((index, SweepAction::KeepUav));
+                    }
+                    skipped += 1;
+                    continue;
+                }
+                looked_count += 1;
+                match look(index) {
+                    Some((range, rkey, written)) => {
+                        updates.push((index, SweepAction::Set(range, rkey, written)));
+                    }
+                    None if had_meta.0 != 0 => {
+                        updates.push((index, SweepAction::Clear));
+                    }
+                    None => {}
+                }
+            }
             // (After each piece while the device lives: a cheap query.)
             if alive
                 && let Some(why) = crate::descriptor::host::device_removed()
@@ -1456,21 +1447,36 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
                 crate::host::log_removal_context();
             }
-            let _ = found[n].set(looked);
+            let _ = found[n].set((skipped, looked_count, updates));
         });
     }
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        match shows {
-            Some((range, rkey, written)) => {
-                if written {
-                    unordered.push(range.clone());
+    let mut skipped_total = 0u64;
+    let mut scanned_total = 0u64;
+    for (skipped, looked_count, updates) in found.into_iter().filter_map(std::sync::OnceLock::into_inner) {
+        skipped_total += skipped;
+        scanned_total += looked_count;
+        for (index, action) in updates {
+            match action {
+                SweepAction::Clear => kept.set(index, None, 0, false),
+                SweepAction::KeepUav => {
+                    if let Some(r) = kept.cached_range(index) {
+                        unordered.push(r);
+                    }
                 }
-                kept.set(index, Some(range), rkey, written);
-            }
-            None => {
-                kept.set(index, None, 0, false);
+                SweepAction::Set(range, rkey, written) => {
+                    if written {
+                        unordered.push(range.clone());
+                    }
+                    kept.set(index, Some(range), rkey, written);
+                }
             }
         }
+    }
+    if skipped_total > 0 {
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED, skipped_total);
+    }
+    if scanned_total > 0 {
+        crate::phase2_prof::inc_by(crate::phase2_prof::c::HBP_SLOTS_SCANNED, scanned_total);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -3125,15 +3131,15 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due_batched(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let known: std::collections::HashSet<u32> = due.iter().map(|d| d.index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let (ahead, _) = host.texture_slots_due_batched(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            due.extend(ahead.into_iter().filter(|d| !known.contains(&d.index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -3222,7 +3228,10 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
+        let mut outcomes: Vec<(u32, u64, crate::descriptor::host::TextureOutcome)> =
+            Vec::with_capacity(due.len().min(512));
+        for slot in due {
+            let (index, write) = (slot.index, slot.write);
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -3255,7 +3264,7 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
-            if let Some(mut checked) = host.texture_slot_checked(index, write) {
+            if let Some(mut checked) = slot.checked {
                 let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
                     checked;
                 if crate::texture::fingerprint(at, len) == fingerprint {
@@ -3263,9 +3272,12 @@ impl State {
                     match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
-                            host.texture_slot_recheck(index, write, frame + wait, checked);
+                            outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Recheck {
+                                due: frame + wait,
+                                checked,
+                            }));
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        None => outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Done)),
                     }
                     continue;
                 }
@@ -3300,28 +3312,31 @@ impl State {
                     );
                 }
             }
-            let schedule_recheck = |address, bytes| {
-                // Aliased textures (physical pages mapped at another virtual address where
-                // the title writes/streams in place) are marked `changed_in_place` up front
-                // so they recheck within 4 frames instead of staying black for 192-968 frames.
-                let aliased = !changed_in_place
-                    && !crate::inplace::shown_elsewhere(address as usize & !0xffff, (address + bytes) as usize)
-                        .is_empty();
-                let wait = if aliased { RECHECK_FRAMES[0].min(4) } else { again_in };
-                host.texture_slot_recheck(
-                    index,
-                    write,
-                    frame + wait,
-                    TextureRecheck {
-                        address,
-                        bytes,
-                        fingerprint: crate::texture::fingerprint(address, bytes),
-                        unchanged_looks: 0,
-                        uploaded: frame,
-                        changed_in_place: changed_in_place || aliased,
-                    },
-                );
-            };
+            let push_recheck =
+                |outcomes: &mut Vec<(u32, u64, crate::descriptor::host::TextureOutcome)>, address, bytes| {
+                    // Aliased textures (physical pages mapped at another virtual address where
+                    // the title writes/streams in place) are marked `changed_in_place` up front
+                    // so they recheck within 4 frames instead of staying black for 192-968 frames.
+                    let aliased = !changed_in_place
+                        && !crate::inplace::shown_elsewhere(address as usize & !0xffff, (address + bytes) as usize)
+                            .is_empty();
+                    let wait = if aliased { RECHECK_FRAMES[0].min(4) } else { again_in };
+                    outcomes.push((
+                        index,
+                        write,
+                        crate::descriptor::host::TextureOutcome::Recheck {
+                            due: frame + wait,
+                            checked: TextureRecheck {
+                                address,
+                                bytes,
+                                fingerprint: crate::texture::fingerprint(address, bytes),
+                                unchanged_looks: 0,
+                                uploaded: frame,
+                                changed_in_place: changed_in_place || aliased,
+                            },
+                        },
+                    ));
+                };
             let mut partly = None;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
@@ -3331,17 +3346,25 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go.
+                    // Streamed out: what the slot showed is let go. If it has already been
+                    // checked 3 times and is tracked in `host.placed` (`is_spanned`), put it
+                    // into a long backoff (`1024` frames) so `REMAPPED`/`PAGE_WRITTEN` wake it
+                    // on arrival instead of polling `mapped_bytes()` endlessly.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    let later_most = if slot.looks >= 3 && host.is_spanned(index) {
+                        most.max(1024)
+                    } else {
+                        most
+                    };
+                    outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Later { most: later_most }));
                     continue;
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if mapped <= slot.mapped {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most.min(4));
+                        outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Later { most: most.min(4) }));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -3358,7 +3381,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
+                outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Done));
                 continue;
             }
             // From here on a host texture is made: not without room. The
@@ -3429,7 +3452,7 @@ impl State {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Held { due: frame + most }));
                         if refused > 1024 {
                             break;
                         }
@@ -3480,7 +3503,7 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
-                    host.texture_slot_done(index, write, None);
+                    outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Done));
                     continue;
                 }
             };
@@ -3489,7 +3512,7 @@ impl State {
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
-                host.texture_slot_done(index, write, None);
+                outcomes.push((index, write, crate::descriptor::host::TextureOutcome::Done));
                 continue;
             }
             // A texture that has a staging buffer now is one draws read
@@ -3518,8 +3541,15 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
-                    Some((at, len)) => schedule_recheck(at, len),
-                    None => host.texture_slot_done(index, write, again),
+                    Some((at, len)) => push_recheck(&mut outcomes, at, len),
+                    None => outcomes.push((
+                        index,
+                        write,
+                        match again {
+                            Some((again_frame, mapped)) => crate::descriptor::host::TextureOutcome::Partly { frame: again_frame, mapped },
+                            None => crate::descriptor::host::TextureOutcome::Done,
+                        },
+                    )),
                 }
                 continue;
             }
@@ -3559,8 +3589,9 @@ impl State {
                 served = false;
                 break;
             }
-            if let Some((since, waited, away)) = host.texture_slot_since(index) {
+            {
                 use crate::texlate::{Kind, note};
+                let (since, waited, away) = slot.since;
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
@@ -3596,6 +3627,7 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
+                host.texture_slots_finish(frame, &outcomes);
                 return;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
@@ -3616,7 +3648,14 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                outcomes.push((
+                    index,
+                    write,
+                    match again {
+                        Some((again_frame, mapped)) => crate::descriptor::host::TextureOutcome::Partly { frame: again_frame, mapped },
+                        None => crate::descriptor::host::TextureOutcome::Done,
+                    },
+                ));
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -3641,10 +3680,18 @@ impl State {
             crate::phase2_prof::inc(crate::phase2_prof::c::HT_UPLOADED);
             match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => schedule_recheck(at, len),
-                None => host.texture_slot_done(index, write, again),
+                Some((at, len)) => push_recheck(&mut outcomes, at, len),
+                None => outcomes.push((
+                    index,
+                    write,
+                    match again {
+                        Some((again_frame, mapped)) => crate::descriptor::host::TextureOutcome::Partly { frame: again_frame, mapped },
+                        None => crate::descriptor::host::TextureOutcome::Done,
+                    },
+                )),
             }
         }
+        host.texture_slots_finish(frame, &outcomes);
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
