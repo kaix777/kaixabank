@@ -2387,6 +2387,25 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+pub(crate) fn test_shader_visible_view_heap(count: u32) -> This {
+    let desc = HeapDesc {
+        kind: 0,
+        count,
+        flags: 1,
+        nodes: 1,
+    };
+    let mut h = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &desc, &HEAP_IIDS[0], &mut h);
+    assert_eq!(hr, crate::object::S_OK);
+    h
+}
+
+#[cfg(test)]
+pub(crate) fn test_release_heap(this: This) {
+    assert_eq!(release(this), 0);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};

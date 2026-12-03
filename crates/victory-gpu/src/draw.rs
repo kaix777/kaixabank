@@ -568,10 +568,11 @@ impl State {
 
     fn alloc_dynamic(
         &mut self,
-        heap_ptr: usize,
+        heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         n: u32,
     ) -> Option<u32> {
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
         if let Some((slab_heap, next, rem)) = &mut self.dynamic_slab
             && *slab_heap == heap_ptr
             && *rem >= n
@@ -2690,7 +2691,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
                 if let Some((a, s)) = &shadow {
@@ -2760,7 +2761,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
                 self.root_srv_slots
@@ -4703,7 +4704,7 @@ impl State {
             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_MISS);
             let first = {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let Some(first) = self.alloc_dynamic(std::ptr::from_ref(host) as usize, host, n) else {
+                let Some(first) = self.alloc_dynamic(heap, host, n) else {
                     // No room: the draw must not run with the title's own
                     // offsets (slots never made for it); `bind` drops it.
                     made.push((slot, u32::MAX));
@@ -6310,5 +6311,91 @@ mod record_hash_tests {
         assert_eq!(cleared.len(), 8);
         cleared.clear();
         assert!(cleared.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dynamic_table_slots_recycle_across_lists_and_never_leak_host_heap_ptr() {
+        let h = crate::descriptor::test_shader_visible_view_heap(64);
+        let heap = crate::descriptor::heap(h);
+        let Some(host) = heap.host() else {
+            crate::descriptor::test_release_heap(h);
+            return;
+        };
+        let initial_free = host.free_dynamic();
+        assert_eq!(initial_free, host.total_dynamic());
+
+        // Passing `std::ptr::from_ref(host)` as `release_dynamic_batch`'s first tuple
+        // element used to miss `SHADER_HEAPS` completely and leak 100% of slots; repeat
+        // slab allocations over multiple list resets (`> 2x` capacity if unfreed).
+        let cycles = (initial_free / super::State::DYNAMIC_SLAB).max(64) * 2 + 16;
+        let mut state = super::State::default();
+        for _ in 0..cycles {
+            let slot = state.alloc_dynamic(heap, host, 16);
+            assert!(slot.is_some(), "dynamic allocation must succeed when lists recycle");
+            assert!(
+                host.free_dynamic() < initial_free,
+                "allocated slab must consume dynamic slots until tables_done"
+            );
+            state.tables_done();
+            assert_eq!(
+                host.free_dynamic(),
+                initial_free,
+                "tables_done must release every dynamic slot back to HostHeap"
+            );
+        }
+
+        // Also verify `Drop for State` releases pending slabs/ranges via `release_dynamic_batch`.
+        {
+            let mut dropped_state = super::State::default();
+            assert!(dropped_state.alloc_dynamic(heap, host, 8).is_some());
+            assert!(dropped_state.alloc_dynamic(heap, host, 1).is_some());
+            assert!(host.free_dynamic() < initial_free);
+        }
+        assert_eq!(
+            host.free_dynamic(),
+            initial_free,
+            "Drop for State must release dynamic slots back to HostHeap"
+        );
+
+        crate::descriptor::test_release_heap(h);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dynamic_alloc_falls_back_below_slab_and_recovers_after_release() {
+        let h = crate::descriptor::test_shader_visible_view_heap(64);
+        let heap = crate::descriptor::heap(h);
+        let Some(host) = heap.host() else {
+            crate::descriptor::test_release_heap(h);
+            return;
+        };
+        let total = host.total_dynamic();
+        // Leave only 24 free slots (`< DYNAMIC_SLAB = 128`) held by another list.
+        let mut holder = super::State::default();
+        let reserved = total.saturating_sub(24);
+        assert!(holder.alloc_dynamic(heap, host, reserved).is_some());
+        assert_eq!(host.free_dynamic(), 24);
+
+        // Even with `< DYNAMIC_SLAB` remaining, both table draws (`n = 8`) and
+        // by-address memory tables (`9` slots) must succeed via direct fallback.
+        let mut waiter = super::State::default();
+        assert!(
+            waiter.alloc_dynamic(heap, host, 8).is_some(),
+            "small table alloc must fall back when full DYNAMIC_SLAB does not fit"
+        );
+        let mem_base = host.dynamic(9);
+        assert!(
+            mem_base.is_some(),
+            "by-address memory table must still allocate when <128 slots remain"
+        );
+        if let Some(base) = mem_base {
+            host.release(base, 9);
+        }
+
+        waiter.tables_done();
+        holder.tables_done();
+        assert_eq!(host.free_dynamic(), total);
+        crate::descriptor::test_release_heap(h);
     }
 }

@@ -69,9 +69,11 @@
   1. **Arena/Ring suballocator D3D12 para buffers de CPU/GPU (`UPLOAD`, `DEFAULT`, `SHARED`):** Reemplazar las llamadas dinámicas a `CreateCommittedResource` + `MakeResident` en `take_chunk`, `take_upload`, `send::memory`, `upq::Slot::bounce`, `RelayFetch::buffer`, `indirect_scratch` y el fallback de `texture::upload` / `prefill_levels` por subasignación (`CreatePlacedResource` sobre `ID3D12Heap` persistentes o sub-rangos dentro de buffers maestros de 64–256 MiB con reciclaje por fence), eliminando los hitches WDDM de `10.74 ms/f` medios y picos `>=50 ms`.
 
 ### Hito 5 — Pipeline Asíncrono Multi-Slot en `victory-relay`, `Shadow::copy_stale` Sub-Página y Desbloqueo de `victory-submit`
-- **Estado:** `[ ] Pendiente`
+- **Estado:** `[x] Completado` (`a7b24e4` + Hotfix Bloque 29 `SHA-256 3670C00EE1AFD0874590118AF98CA4DFECC4E9DF8CFBE5BB3ABA5B9935A3B731`)
 - **Archivos:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/host/fetchguard.rs`, `crates/victory-gpu/src/host/card_steps.rs`
 - **Rediseño arquitectónico:**
   1. **Anillo multi-buffer de `RelayFetch` + solapamiento DMA/CPU (`host.rs`):** Usar 3 slots independientes (`list` + `fence` + `buffer`) en `victory-relay` para lanzar el fetch DMA `K+1` y aterrizar `land_back` (CPU shadows) concurrentemente mientras el fetch `K` viaja en GPU, recortando `relay_wait` (`15.56 ms`) y el `15.12 ms` de GPU idle tras `victory-submit`.
   2. **Refinamiento fino en `fetchguard` (`host/fetchguard.rs`):** Mantener la comprobación sobre las piezas reales devueltas por `differs` y evitar que escrituras puntuales en un heap de 174 MB bloqueen la cola de copia para piezas disjuntas.
   3. **Seguimiento sub-página en `Shadow::copy_stale` (`shadow.rs`) y consolidación de `submit_with` (`host.rs`):** Rastrear bloques de 4 KiB / intervalos exactos en vistas desalineadas a 64 KiB (`4,400+` copias frontera/frame) y compartir el snapshot de `line.written` / rangos entre `card_steps` y `late_blocked` en `submit_with` junto a `copy_mapped` paralelo en `run_deferred`.
+
+> **Hotfix post-Hito 5 (Bloque 29):** Corregida la fuga total de descriptores dinámicos introducida en Hito 1 (`7fa355e`) al pasar `&HostHeap` en vez de `&Heap` a `State::alloc_dynamic` (`draw.rs`), que causaba pantalla blanca al entrar al mundo (`n=128`, `12 draws/frame`), y limpiados los 2 warnings `dead_code` de `victory-shader` (`lower` / `lower_counted` en `lower.rs`).
