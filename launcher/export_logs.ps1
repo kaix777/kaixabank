@@ -71,7 +71,7 @@ if (Test-Path -LiteralPath $log) {
     }
 } else {
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("[No logs/last_run.log found yet — launch once via kaixabank Launcher.bat or kaixabank.bat first.]")
+    [void]$sb.AppendLine("[No logs/last_run.log found yet - launch once via kaixabank Launcher.bat or kaixabank.bat first.]")
 }
 
 [System.IO.File]::WriteAllText($out, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
