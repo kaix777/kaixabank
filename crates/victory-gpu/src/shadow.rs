@@ -3541,11 +3541,13 @@ pub(crate) fn let_go_idle() {
     let mut idle_ms =
         crate::texture::idle_ms(window_idle_ms(), crate::host::ram_idle_ms(crate::host::available_physical_ram()));
     let mut keep = u64::MAX;
+    let mut ram_pressure = false;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
     {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
+        ram_pressure = !matches!(*band, crate::host::RamBand::Calm);
         match *band {
             crate::host::RamBand::Calm => {}
             crate::host::RamBand::Watch => {
@@ -3559,13 +3561,16 @@ pub(crate) fn let_go_idle() {
         }
     }
     let vmem = host().and_then(|h| h.video_memory());
+    let mut shared_pressure = false;
     if let Some([_, _, shared_budget, shared_used]) = vmem {
         let moderate_shared = if shared_budget >= (8 << 30) {
             u128::from(shared_used) * 100 >= u128::from(shared_budget) * 55
         } else {
             shared_used >= (3 << 30) + (512 << 20)
         };
-        if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 70 {
+        let high_shared = shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 70;
+        shared_pressure = high_shared || moderate_shared;
+        if high_shared {
             idle_ms = idle_ms.min(2_000);
             keep = keep.min(budget.unwrap_or(256 << 20) / 2);
         } else if moderate_shared {
@@ -3661,9 +3666,12 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
-    // Also trim read-only or decommitted host copies stored in `BUFFERS` (which
-    // are recreated lazily by `lookup` if accessed again) to bound VRAM/COMMIT growth.
-    evict_idle_buffers(vram_idle_ms.min(idle_ms));
+    // Only trim idle read-only buffer copies under genuine RAM, shared, or VRAM
+    // pressure so healthy highway gameplay never takes `BUFFERS.write()` or
+    // recreates live working-set buffers unnecessarily.
+    if ram_pressure || shared_pressure || vram_emergency {
+        evict_idle_buffers(vram_idle_ms.min(idle_ms));
+    }
 }
 
 fn evict_idle_buffers(idle_ms: u64) {
@@ -6162,8 +6170,12 @@ struct Entry {
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
+fn buffers_raw() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS)
+}
+
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS);
+    let map = buffers_raw();
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
@@ -6173,7 +6185,7 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+const FOUND_MOST: usize = 2048;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -6194,7 +6206,7 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> 53) as usize % FOUND_MOST
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
@@ -6228,18 +6240,36 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let end = start + len;
+    let mut map = buffers_raw();
+    // An unshadowed buffer cannot yet be in any worker's `FOUND` cache; only
+    // flush `FOUND` when inserting over/inside an already-shadowed neighbor.
+    let flush = map
+        .range(..=(end, usize::MAX))
+        .rev()
+        .take(8)
+        .any(|(_, e)| e.end > start && e.shadow.is_some());
+    map.insert(
         (start, resource),
         Entry {
-            end: start + len,
+            end,
             shadow: None,
         },
     );
+    if flush {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers_raw();
+    if map
+        .remove(&(start, resource))
+        .is_some_and(|e| e.shadow.is_some())
+    {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
