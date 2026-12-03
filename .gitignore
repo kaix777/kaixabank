@@ -7,10 +7,12 @@
 # See docs/asset-policy.md.
 # ---------------------------------------------------------------------------
 
-# Build output
+# Build output & release staging
 /target/
 target/
 /tests/fixtures/*/target/
+/dist/
+dist/
 
 # Local configuration & agent context (contains paths/notes for YOUR machine)
 /victory.toml

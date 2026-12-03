@@ -124,7 +124,11 @@ cargo build --release --locked -p victory
 
 Output binary: `target\release\victory.exe` (local sync helper [`build_and_sync.ps1`](build_and_sync.ps1) copies it as `kaixabank.exe` and verifies SHA-256).
 
-### Launch Presets (`presets/`)
+### Packaging & GitHub Releases
+
+Prebuilt Windows x64 archives (`kaixabank-win64-znver4.zip` for Zen 4/5 AVX-512 CPUs and `kaixabank-win64-generic.zip` for portable `x86-64-v3` AVX2 CPUs) are generated cleanly via [`publish_release.ps1`](publish_release.ps1) containing only `kaixabank.exe`, the [`launcher/`](launcher/) suite (`kaixabank Launcher.bat` + helpers), `presets/`, `README.md`, and `LICENSE`.
+
+### Launch Presets (`presets/`) & Launcher (`launcher/`)
 
 Both presets use UTF-8 without BOM + CRLF (`\r\n`), fix `VICTORY_PORT_CBV=0`, preserve the disk shader cache (`cache/`), and assume an external `config.bat` pointing to your local `GAME_EXE` and `GAME_DIR`:
 
