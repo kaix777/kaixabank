@@ -255,7 +255,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                                 <TextBlock Text="VICE EDITION" FontSize="10" FontWeight="Bold" Foreground="#FFFFC9DE"/>
                             </Border>
                         </StackPanel>
-                        <TextBlock x:Name="TxtHwStatus" Text="Detectando hardware..." FontSize="12" Foreground="#C8B6E2" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="TxtHwStatus" Text="Detecting hardware..." FontSize="12" Foreground="#C8B6E2" Margin="0,4,0,0"/>
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
@@ -274,17 +274,17 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
 
                     <!-- Left Column: ONLY 2 Profiles + Executable -->
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="PERFIL DE RENDIMIENTO" FontSize="11" FontWeight="Bold" Foreground="#FF9AE6" Margin="2,0,0,10"/>
+                        <TextBlock Text="PERFORMANCE PROFILE" FontSize="11" FontWeight="Bold" Foreground="#FF9AE6" Margin="2,0,0,10"/>
 
                         <RadioButton x:Name="RbRx7800Xt" GroupName="ProfileGroup" Style="{StaticResource ViceRadio}" Margin="0,0,0,12">
                             <StackPanel>
                                 <Grid>
-                                    <TextBlock Text="RX 7800 XT  (Base Xbox Series S)" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
+                                    <TextBlock Text="RX 7800 XT  (Xbox Series S Base)" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
                                     <Border HorizontalAlignment="Right" CornerRadius="6" Padding="7,2" Background="#4400E5FF">
-                                        <TextBlock Text="RECOMENDADO" FontSize="9.5" FontWeight="Bold" Foreground="#7CF3FF"/>
+                                        <TextBlock Text="RECOMMENDED" FontSize="9.5" FontWeight="Bold" Foreground="#7CF3FF"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="1920x1080 · Menor consumo VRAM/RAM/COMMIT · Optimizaciones ciudad RDNA3"
+                                <TextBlock Text="1920x1080 · Lower VRAM/RAM/COMMIT · RDNA3 city streaming optimizations"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
@@ -294,15 +294,15 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                                 <Grid>
                                     <TextBlock Text="Xbox Series X" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
                                     <Border HorizontalAlignment="Right" CornerRadius="6" Padding="7,2" Background="#44FF9E5E">
-                                        <TextBlock Text="MODO CONSOLA" FontSize="9.5" FontWeight="Bold" Foreground="#FFD4AE"/>
+                                        <TextBlock Text="CONSOLE MODE" FontSize="9.5" FontWeight="Bold" Foreground="#FFD4AE"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="Perfil nativo Xbox Series X · Maxima fidelidad visual original"
+                                <TextBlock Text="Native Xbox Series X profile · Original visual fidelity reference"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
 
-                        <TextBlock Text="EJECUTABLE DEL JUEGO" FontSize="11" FontWeight="Bold" Foreground="#FF9AE6" Margin="2,4,0,8"/>
+                        <TextBlock Text="GAME EXECUTABLE" FontSize="11" FontWeight="Bold" Foreground="#FF9AE6" Margin="2,4,0,8"/>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -312,53 +312,53 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                             <TextBox x:Name="TxtExePath" Height="36" VerticalContentAlignment="Center" Padding="10,0"
                                      Background="#99140826" Foreground="#FFFFFF" BorderBrush="#66FF5EB3" BorderThickness="1"
                                      FontSize="12"/>
-                            <Button x:Name="BtnBrowse" Grid.Column="2" Content="Examinar..." Style="{StaticResource GlassBtn}" Height="36"/>
+                            <Button x:Name="BtnBrowse" Grid.Column="2" Content="Browse..." Style="{StaticResource GlassBtn}" Height="36"/>
                         </Grid>
 
-                        <TextBlock x:Name="TxtAssetsHint" Text="Tip: puedes poner fotos (.jpg/.png) en la carpeta assets\ para usarlas de fondo."
+                        <TextBlock x:Name="TxtAssetsHint" Text="Tip: place images (.jpg/.png) in assets\ to use as background."
                                    FontSize="11" Foreground="#A996C8" Margin="2,10,0,0"/>
                     </StackPanel>
 
                     <!-- Right Column: Modern FSR / Frame Generation / Utilities -->
                     <Border Grid.Column="2" CornerRadius="16" Padding="18,16" Background="#8816092A" BorderBrush="#44FF7E36" BorderThickness="1.2">
                         <StackPanel>
-                            <TextBlock Text="GRAFICOS Y FRAME PACING" FontSize="11" FontWeight="Bold" Foreground="#FFB878" Margin="0,0,0,14"/>
+                            <TextBlock Text="GRAPHICS &amp; FRAME PACING" FontSize="11" FontWeight="Bold" Foreground="#FFB878" Margin="0,0,0,14"/>
 
-                            <TextBlock Text="Escalador (AMD FidelityFX)" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
+                            <TextBlock Text="Upscaler (AMD FidelityFX)" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbFsr" Height="34" Margin="0,0,0,12" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="FSR 4.1.2 ML (Activado)"/>
-                                <ComboBoxItem Content="Escalado base del juego (Desactivado)"/>
+                                <ComboBoxItem Content="FSR 4.1.2 ML (Enabled)"/>
+                                <ComboBoxItem Content="Title Base Upscaler (Disabled)"/>
                             </ComboBox>
 
-                            <TextBlock Text="Nitidez FSR" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
+                            <TextBlock Text="FSR Sharpness" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbSharp" Height="34" Margin="0,0,0,12" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="0.35 — Equilibrado (Recomendado)"/>
-                                <ComboBoxItem Content="0.50 — Nitido"/>
-                                <ComboBoxItem Content="0.70 — Extra nitido"/>
-                                <ComboBoxItem Content="0.20 — Suave"/>
+                                <ComboBoxItem Content="0.35 — Balanced (Recommended)"/>
+                                <ComboBoxItem Content="0.50 — Sharp"/>
+                                <ComboBoxItem Content="0.70 — Extra Sharp"/>
+                                <ComboBoxItem Content="0.20 — Soft"/>
                             </ComboBox>
 
                             <TextBlock Text="Frame Generation" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbFg" Height="34" Margin="0,0,0,12" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="FG 2x HUD-less Sync (Fluido sin desfase)"/>
-                                <ComboBoxItem Content="Desactivado (Solo FPS nativos)"/>
+                                <ComboBoxItem Content="FG 2x HUD-less Sync (Smooth pacing)"/>
+                                <ComboBoxItem Content="Disabled (Native FPS only)"/>
                             </ComboBox>
 
-                            <TextBlock Text="Sincronizacion" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
+                            <TextBlock Text="Synchronization" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbVsync" Height="34" Margin="0,0,0,16" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="Baja latencia (Tearing permitido)"/>
-                                <ComboBoxItem Content="VSync activado"/>
+                                <ComboBoxItem Content="Low Latency (Allow Tearing)"/>
+                                <ComboBoxItem Content="VSync Enabled"/>
                             </ComboBox>
 
-                            <TextBlock Text="UTILIDADES RAPIDAS" FontSize="10.5" FontWeight="Bold" Foreground="#00E5FF" Margin="0,2,0,8"/>
+                            <TextBlock Text="QUICK UTILITIES" FontSize="10.5" FontWeight="Bold" Foreground="#00E5FF" Margin="0,2,0,8"/>
                             <UniformGrid Columns="3">
                                 <Button x:Name="BtnWarm" Content="Warm Shaders" Style="{StaticResource GlassBtn}" Margin="0,0,6,0" Padding="8,7"/>
-                                <Button x:Name="BtnLogs" Content="Abrir Logs" Style="{StaticResource GlassBtn}" Margin="3,0,3,0" Padding="8,7"/>
-                                <Button x:Name="BtnCleanTemp" Content="Limpiar Temp" Style="{StaticResource GlassBtn}" Margin="6,0,0,0" Padding="8,7"/>
+                                <Button x:Name="BtnLogs" Content="Open Logs" Style="{StaticResource GlassBtn}" Margin="3,0,3,0" Padding="8,7"/>
+                                <Button x:Name="BtnCleanTemp" Content="Clean Temp" Style="{StaticResource GlassBtn}" Margin="6,0,0,0" Padding="8,7"/>
                             </UniformGrid>
                         </StackPanel>
                     </Border>
@@ -371,11 +371,11 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="TxtStatusMsg" Text="Listo para iniciar · F2/~ raton · F3 HUD · F1 menu"
+                        <TextBlock x:Name="TxtStatusMsg" Text="Ready · F2/~ mouse-look · F3 HUD · F1 live menu"
                                    FontSize="12" Foreground="#DCD0F0"/>
                         <TextBlock x:Name="TxtSlideStatus" Text="" FontSize="10.5" Foreground="#9A88BD" Margin="0,2,0,0"/>
                     </StackPanel>
-                    <Button x:Name="BtnPlay" Grid.Column="1" Content="JUGAR AHORA" Style="{StaticResource PlayBtn}" MinWidth="220"/>
+                    <Button x:Name="BtnPlay" Grid.Column="1" Content="PLAY NOW" Style="{StaticResource PlayBtn}" MinWidth="220"/>
                 </Grid>
             </Grid>
         </Grid>
@@ -501,7 +501,7 @@ $saveSettings = {
         $chosenName = Split-Path -Path $chosenExe -Leaf
         $cfgText = @(
             '@echo off',
-            'REM kaixabank - ruta del juego',
+            'REM kaixabank - game path',
             ('set "GAME_DIR={0}"' -f $chosenDir),
             ('set "GAME_EXE=%GAME_DIR%\{0}"' -f $chosenName)
         ) -join "`r`n"
@@ -518,14 +518,14 @@ $btnClose.Add_Click({
 
 $btnBrowse.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "kaixabank — Seleccionar ejecutable (.exe)"
-    $dlg.Filter = "Ejecutables (*.exe)|*.exe|Todos (*.*)|*.*"
+    $dlg.Title = "kaixabank — Select game executable (.exe)"
+    $dlg.Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
     if ($txtExe.Text -and (Test-Path (Split-Path $txtExe.Text -Parent))) {
         $dlg.InitialDirectory = Split-Path $txtExe.Text -Parent
     }
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $txtExe.Text = $dlg.FileName
-        $txtStatus.Text = "Ejecutable seleccionado: $(Split-Path $dlg.FileName -Leaf)"
+        $txtStatus.Text = "Selected executable: $(Split-Path $dlg.FileName -Leaf)"
     }
 })
 
@@ -533,7 +533,7 @@ $btnWarm.Add_Click({
     $warmBat = Join-Path $RootDir "warm_shaders.bat"
     if (Test-Path -LiteralPath $warmBat) {
         Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$warmBat`"" -WorkingDirectory $RootDir
-        $txtStatus.Text = "Precompilador de shaders iniciado."
+        $txtStatus.Text = "Shader pre-compiler started."
     }
 })
 
@@ -555,13 +555,13 @@ $btnClean.Add_Click({
             $removed++
         }
     }
-    $txtStatus.Text = "Limpieza temporal completada ($removed archivos en logs\). Cache de shaders intacta."
+    $txtStatus.Text = "Temp cleanup completed ($removed files removed in logs\). Shader cache intact."
 })
 
 $btnPlay.Add_Click({
     $chosenExe = $txtExe.Text.Trim()
     if (-not $chosenExe -or -not (Test-Path -LiteralPath $chosenExe -PathType Leaf)) {
-        [System.Windows.MessageBox]::Show("Selecciona un ejecutable valido (.exe) antes de iniciar.", "kaixabank", "OK", "Warning") | Out-Null
+        [System.Windows.MessageBox]::Show("Select a valid executable (.exe) before launching.", "kaixabank", "OK", "Warning") | Out-Null
         return
     }
     & $saveSettings

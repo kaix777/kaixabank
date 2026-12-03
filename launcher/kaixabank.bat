@@ -3,8 +3,8 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================================
-REM  kaixabank - Ejecucion directa sin dialogos heredados
-REM  Solo 2 perfiles: rx_7800_xt (Base Xbox Series S) y series_x (Xbox Series X)
+REM  kaixabank - Direct launch without legacy prompts
+REM  2 Profiles only: rx_7800_xt (Xbox Series S Base) and series_x (Xbox Series X)
 REM ============================================================================
 
 set "ROOT=%~dp0"
@@ -18,8 +18,8 @@ set "KAIXABANK_VSYNC=0"
 if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"
 
 if not exist "%ROOT%\config.bat" (
-    echo [ERROR] No se encontro config.bat junto a kaixabank.bat.
-    echo Abre "kaixabank Launcher.bat" para seleccionar tu ejecutable.
+    echo [ERROR] config.bat not found next to kaixabank.bat.
+    echo Open "kaixabank-launcher.exe" or "kaixabank Launcher.bat" to select your game executable.
     pause
     exit /b 1
 )
@@ -27,8 +27,8 @@ call "%ROOT%\config.bat"
 
 if not exist "%GAME_EXE%" (
     echo ============================================================================
-    echo  [!] Ejecutable no encontrado: "%GAME_EXE%"
-    echo  Abre "kaixabank Launcher.bat" para elegir tu .exe o edita config.bat.
+    echo  [!] Executable not found: "%GAME_EXE%"
+    echo  Open "kaixabank-launcher.exe" or "kaixabank Launcher.bat" to pick your .exe or edit config.bat.
     echo ============================================================================
     pause
     exit /b 1
@@ -236,9 +236,9 @@ set "VICTORY_PANEL_POS=top-right"
 
 echo ============================================================================
 echo  kaixabank
-echo  Perfil: %KAIXABANK_PROFILE% (%KAIXABANK_CONSOLE%) ^| FSR ML: %KAIXABANK_FSR_ML% ^| FG: %KAIXABANK_FG%
-echo  Controles: F2 o ~ = raton ^| F3 = HUD ^| F1 = menu en vivo
-echo  Ctrl+C en esta consola cierra el juego limpiamente y exporta logs.
+echo  Profile: %KAIXABANK_PROFILE% (%KAIXABANK_CONSOLE%) ^| FSR ML: %KAIXABANK_FSR_ML% ^| FG: %KAIXABANK_FG%
+echo  Controls: F2 or ~ = mouse-look ^| F3 = HUD ^| F1 = live menu
+echo  Press Ctrl+C in this console to exit cleanly and export logs.
 echo ============================================================================
 pushd "%ROOT%"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\run_session.ps1" -RootDir "%ROOT%" -ConsoleMode "%KAIXABANK_CONSOLE%" -GameExe "%GAME_EXE%"

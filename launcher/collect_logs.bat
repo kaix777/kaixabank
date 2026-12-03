@@ -13,5 +13,5 @@ if /I "%~1"=="--auto" (
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\export_logs.ps1" -RootDir "%ROOT%" -OpenExplorer
 echo.
-echo [kaixabank] Reporte generado en logs\.
+echo [kaixabank] Report saved in logs\.
 pause

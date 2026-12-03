@@ -75,7 +75,7 @@ if (Test-Path -LiteralPath $log) {
 }
 
 [System.IO.File]::WriteAllText($out, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-Write-Host ("[kaixabank] Reporte guardado: logs\{0}" -f (Split-Path $out -Leaf)) -ForegroundColor Green
+Write-Host ("[kaixabank] Report saved: logs\{0}" -f (Split-Path $out -Leaf)) -ForegroundColor Green
 
 if ($OpenExplorer) {
     Start-Process explorer.exe ('/select,"' + $out + '"')
