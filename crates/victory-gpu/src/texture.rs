@@ -1023,13 +1023,21 @@ fn prefill_levels(
     if total as usize > bytes.len() {
         return false;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
-        return false;
+    let (buffer, base_offset, data) = match host_list.upload_scratch(total, 512) {
+        Some((buffer, offset, data)) => (buffer, offset, data),
+        None => {
+            let Some((buffer, data)) = host.upload_buffer(total) else {
+                return false;
+            };
+            host_list.keep(&buffer);
+            (buffer, 0, data)
+        }
     };
-    // SAFETY: the mapping holds `total` bytes.
+    // SAFETY: the mapping holds `total` bytes from `data`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
-    host_list.keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
+        let mut shifted = *footprint;
+        shifted.Offset += base_offset;
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1040,7 +1048,7 @@ fn prefill_levels(
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: shifted },
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };

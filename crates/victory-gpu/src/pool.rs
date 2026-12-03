@@ -50,13 +50,19 @@ pub(crate) fn reclaim_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RECLAIM").is_none_or(|v| v != "0"))
 }
 
-/// Sets the empty texture block limit and sweeps idle upload memory once a second.
+/// Empty blocks kept per buffer arena class (kept compact so RAM/VRAM stays bounded).
+const BUFFER_SPARE: usize = 2;
+static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(BUFFER_SPARE);
+
+/// Sets the empty texture and buffer block limits and sweeps idle memory once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
     let policy = crate::residency::vram_policy();
     let limit = spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept);
     SPARES.store(limit, Ordering::Relaxed);
+    let buf_limit = buffer_spares(host_pressure, crate::residency::critical_commit());
+    BUFFER_SPARES.store(buf_limit, Ordering::Relaxed);
     let tick = now();
     if (residency || (reclaim_on() && limit < policy.pool_spare_kept))
         && let Ok(mut pool) = TEXTURES.try_lock()
@@ -66,6 +72,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_spares(limit, host_pressure, crate::residency::critical_commit());
         pool.reclaim(tick, staging_limit, true);
+    }
+    for arena in [&UPLOAD_BUFFERS, &SHARED_BUFFERS, &MAPPED_CARD_BUFFERS] {
+        if let Ok(mut pool) = arena.try_lock() {
+            pool.reclaim(tick, buf_limit, true);
+        }
+    }
+    let card_buf_limit = if limit == SPARE { buf_limit.min(1) } else { buf_limit };
+    if let Ok(mut pool) = CARD_BUFFERS.try_lock() {
+        pool.reclaim(tick, card_buf_limit, true);
+    }
+}
+
+fn buffer_spares(host_pressure: bool, critical_commit: bool) -> usize {
+    if critical_commit {
+        0
+    } else if host_pressure {
+        1
+    } else {
+        BUFFER_SPARE
     }
 }
 
@@ -100,6 +125,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 const STAGING_REST: u64 = 250;
+const BUFFER_REST: u64 = 250;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -108,6 +134,11 @@ fn now() -> u64 {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn buffer_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_none_or(|v| v != "0"))
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -272,17 +303,40 @@ impl<B: Clone> Pool<B> {
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe_matching(len, align, now, Ripe::ALL, |_| true, make)
     }
 
-    /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
+    fn take_matching(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        matches: impl Fn(&B) -> bool,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_matching(len, align, now, Ripe::ALL, matches, make)
+    }
+
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_matching(len, align, now, ripe, |_| true, make)
+    }
+
+    /// The same from a block that is ripe and satisfies `matches`, if one has room;
+    /// `make` makes one ahead too, when few are empty.
+    fn take_ripe_matching(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        matches: impl Fn(&B) -> bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -301,7 +355,8 @@ impl<B: Clone> Pool<B> {
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
-                (ripe.is(b) && b.free_bytes >= len).then_some((b.free.whole(BLOCK), b.free_bytes, i))
+                (ripe.is(b) && matches(&b.memory) && b.free_bytes >= len)
+                    .then_some((b.free.whole(BLOCK), b.free_bytes, i))
             })
             .collect();
         candidates.sort_unstable();
@@ -317,8 +372,15 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    matches(&b.memory).then_some((b.made, i))
+                })
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| {
                 let block = self.blocks[i].as_mut()?;
@@ -451,8 +513,38 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
+#[derive(Clone)]
+struct BufferHeap {
+    heap: ID3D12Heap,
+    device_raw: usize,
+}
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for BufferHeap {}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum ReclaimTarget {
+    Textures = 0,
+    UploadBuffers = 1,
+    SharedBuffers = 2,
+    CardBuffers = 3,
+    MappedCardBuffers = 4,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BufferClass {
+    Upload,
+    Shared,
+    MappedCard { written: bool },
+    CardUav,
+}
+
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+static UPLOAD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
+static SHARED_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
+static CARD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
+static MAPPED_CARD_BUFFERS: Mutex<Pool<BufferHeap>> = Mutex::new(Pool::with_rest(BUFFER_SPARE, BUFFER_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -606,12 +698,13 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
-/// An object the host texture holds and releases when it goes: its piece
-/// is free then.
+/// An object a placed resource holds and releases when it goes: its piece
+/// is returned to its owning [`Pool`] then.
 #[repr(C)]
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
+    target: ReclaimTarget,
     piece: Piece,
 }
 
@@ -649,7 +742,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            lock(&TEXTURES).give(gone.piece, now());
+            let tick = now();
+            match gone.target {
+                ReclaimTarget::Textures => lock(&TEXTURES).give(gone.piece, tick),
+                ReclaimTarget::UploadBuffers => lock(&UPLOAD_BUFFERS).give(gone.piece, tick),
+                ReclaimTarget::SharedBuffers => lock(&SHARED_BUFFERS).give(gone.piece, tick),
+                ReclaimTarget::CardBuffers => lock(&CARD_BUFFERS).give(gone.piece, tick),
+                ReclaimTarget::MappedCardBuffers => lock(&MAPPED_CARD_BUFFERS).give(gone.piece, tick),
+            }
         }
         left
     }
@@ -811,20 +911,162 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+/// Makes `resource` give `piece` back to `target` when its last reference goes.
+fn give_back_with_target(resource: &ID3D12Resource, piece: Piece, target: ReclaimTarget) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        target,
+        piece,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
+    // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a resource that may be alive.
             std::mem::forget(object);
         }
     }
+}
+
+fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    give_back_with_target(texture, piece, ReclaimTarget::Textures);
+}
+
+fn buffer_pool(target: ReclaimTarget) -> &'static Mutex<Pool<BufferHeap>> {
+    match target {
+        ReclaimTarget::UploadBuffers => &UPLOAD_BUFFERS,
+        ReclaimTarget::SharedBuffers => &SHARED_BUFFERS,
+        ReclaimTarget::CardBuffers => &CARD_BUFFERS,
+        ReclaimTarget::MappedCardBuffers => &MAPPED_CARD_BUFFERS,
+        ReclaimTarget::Textures => unreachable!("texture target is not a buffer pool"),
+    }
+}
+
+fn make_buffer_heap(device: &ID3D12Device, props: D3D12_HEAP_PROPERTIES) -> Option<BufferHeap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: props,
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain heap creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::debug!(error = %e, kind = ?props.Type, "no buffer arena heap; falling back to committed allocation");
+        return None;
+    }
+    let heap = heap?;
+    if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
+        tracing::debug!(error = %e, "buffer arena heap could not be made resident");
+        return None;
+    }
+    Some(BufferHeap { heap, device_raw: device.as_raw() as usize })
+}
+
+/// Suballocates a placed D3D12 buffer of `size` bytes from a persistent 64 MiB
+/// `ID3D12Heap` arena matching `class`. Returns `None` for allocations > 32 MiB
+/// (`BLOCK / 2`), when `VICTORY_BUFFER_POOL=0`, or if the driver rejects heap
+/// placement (caller falls back to `CreateCommittedResource`).
+pub(crate) fn buffer(
+    device: &ID3D12Device,
+    size: u64,
+    class: BufferClass,
+) -> Option<(ID3D12Resource, Option<*mut u8>)> {
+    if !buffer_pool_on() {
+        return None;
+    }
+    let width = size.max(1);
+    let align = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    let placed_len = width.checked_next_multiple_of(align)?;
+    if placed_len > BLOCK / 2 {
+        return None;
+    }
+    let (target, props, flags, state, map) = match class {
+        BufferClass::Upload => (
+            ReclaimTarget::UploadBuffers,
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            true,
+        ),
+        BufferClass::Shared => (
+            ReclaimTarget::SharedBuffers,
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            true,
+        ),
+        BufferClass::MappedCard { written } => (
+            ReclaimTarget::MappedCardBuffers,
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            D3D12_RESOURCE_STATE_COMMON,
+            true,
+        ),
+        BufferClass::CardUav => (
+            ReclaimTarget::CardBuffers,
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            false,
+        ),
+    };
+    let device_raw = device.as_raw() as usize;
+    let pool = buffer_pool(target);
+    let (piece, block, _) = lock(pool).take_matching(
+        placed_len,
+        align,
+        now(),
+        |b| b.device_raw == device_raw,
+        || make_buffer_heap(device, props),
+    )?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: align,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: `piece` is uniquely reserved in `block.heap` and 64 KiB aligned.
+    let result = unsafe { device.CreatePlacedResource(&block.heap, piece.start, &desc, state, None, &mut made) };
+    let Ok(()) = result else {
+        lock(pool).give(piece, now());
+        return None;
+    };
+    let Some(made) = made else {
+        lock(pool).give(piece, now());
+        return None;
+    };
+    let ptr = if map {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: buffer is host-mappable; mapped once cleanly before reclaim hook.
+        if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() {
+            drop(made);
+            lock(pool).give(piece, now());
+            return None;
+        }
+        Some(data.cast::<u8>())
+    } else {
+        None
+    };
+    give_back_with_target(&made, piece, target);
+    Some((made, ptr))
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -1199,5 +1441,31 @@ mod tests {
         assert!(staging_bar_has_room(None));
         assert!(staging_bar_has_room(Some([14 * gib, 10 * gib, 0, 0])));
         assert!(!staging_bar_has_room(Some([14 * gib, 12 * gib, 0, 0])));
+    }
+
+    #[test]
+    fn buffer_arena_places_and_recycles_all_buffer_classes() {
+        let Some(host) = crate::host::host() else { return };
+        let classes = [
+            ("upload", BufferClass::Upload, true),
+            ("shared", BufferClass::Shared, true),
+            ("card_uav", BufferClass::CardUav, false),
+        ];
+        for (name, class, expect_ptr) in classes {
+            let (buf, ptr) = buffer(&host.device, 4096, class).expect(name);
+            assert_eq!(ptr.is_some(), expect_ptr, "{name} mapping mismatch");
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { buf.GetDesc() };
+            assert_eq!(desc.Width, 4096, "{name} exact width preserved");
+            if let Some(p) = ptr {
+                // SAFETY: `p` maps `Width` bytes of `buf`.
+                unsafe { std::ptr::write_bytes(p, 0x5A, 4096) };
+            }
+            drop(buf);
+        }
+        // Exhausting > 32 MiB returns `None` so callers fall back cleanly to committed allocation.
+        assert!(buffer(&host.device, (BLOCK / 2) + 65536, BufferClass::Upload).is_none());
+        // SAFETY: plain device check.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

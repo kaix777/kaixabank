@@ -8988,12 +8988,24 @@ impl HostList {
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        self.scratch_in(&self.scratch, len)
+        self.scratch_in_aligned(&self.scratch, len, 256)
+    }
+
+    /// Sub-allocates `len` bytes from the list's upload scratch arena aligned
+    /// to `align` (e.g. `512` bytes for `CopyTextureRegion` placed footprints),
+    /// eliminating per-upload `CreateCommittedResource` calls on `prefill_levels`.
+    pub(crate) fn upload_scratch(&self, len: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_in_aligned(&self.scratch, len, align.max(256))
     }
 
     fn scratch_in(&self, target: &Mutex<Scratch>, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_in_aligned(target, len, 256)
+    }
+
+    fn scratch_in_aligned(&self, target: &Mutex<Scratch>, len: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
         let mut s = target.lock().unwrap_or_else(|e| e.into_inner());
+        let align = align.max(256);
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             if len <= UPLOAD_POOL_MAX_ONE {
@@ -9006,9 +9018,9 @@ impl HostList {
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
         }
-        // The chunk in use while `len` fits in what is left of it, else the
-        // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        // The chunk in use while `len` fits from the `align`-rounded cursor,
+        // else the next one (a list's first chunk may be a small one).
+        while s.current < s.chunks.len() && s.used.next_multiple_of(align) + len > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
@@ -9022,8 +9034,8 @@ impl HostList {
             s.used = 0;
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
-        let at = s.used;
-        s.used += len;
+        let at = s.used.next_multiple_of(align);
+        s.used = at + len;
         Some((buffer, at, (data + at as usize) as *mut u8))
     }
 
@@ -11018,6 +11030,11 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        if let Some((b, Some(d))) = crate::pool::buffer(&self.device, size, crate::pool::BufferClass::Upload) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "an upload buffer".into());
+            return Some((b, d));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -12421,6 +12438,11 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if let Some((b, Some(d))) = crate::pool::buffer(&self.device, size, crate::pool::BufferClass::Shared) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "a shared buffer".into());
+            return Some((b, d));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -12510,6 +12532,11 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some((b, Some(d))) =
+            crate::pool::buffer(&self.device, size, crate::pool::BufferClass::MappedCard { written })
+        {
+            return Some((b, d));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
@@ -12568,6 +12595,11 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some((b, _)) = crate::pool::buffer(&self.device, size, crate::pool::BufferClass::CardUav) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "an unordered access buffer".into());
+            return Some(b);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
