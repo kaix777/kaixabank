@@ -1,0 +1,62 @@
+# Changelog
+
+All notable architectural milestones and optimization blocks for the **`kaixabank`** (`win11-7800xt-opt`) branch are documented below. Detailed per-session telemetry logs and commit-level diagnostics live in [`ESTADO.md`](ESTADO.md).
+
+---
+
+## Post-Milestone 5 Fixes
+
+### Block 30 (`725315c`) — `FillTo::Slot` Restoration & Fence-Gated Arena Recycling
+- **`crates/victory-gpu/src/draw.rs` (`State::tables`):** Fixed both `list.defer_constants(...)` calls to pass the title `Heap` pointer (`std::ptr::from_ref(heap) as usize`) instead of `&HostHeap`, restoring 100% of `FillTo::Slot` constant buffer updates under `VICTORY_CARD_STEPS=2` and resolving the post-Milestone 1–5 10x GPU stall.
+- **`crates/victory-gpu/src/pool.rs` (`Pool::give`, `Pool::reclaim`, `pool::buffer`):** Increased `BUFFER_REST` from `250 ms` to `1000 ms`, gated slot reuse behind the GPU `FINISHED` submission watermark (`STARTED + queued`), zero-initialized recycled `Upload` / `Shared` / `MappedCard` slots, and kept `BufferClass::CardUav` (`DEFAULT`) on OS-zeroed `CreateCommittedResource`.
+- **`crates/victory-gpu/src/descriptor/host.rs` (`copy_runs`):** Replaced unchecked span subtraction with `checked_sub` for non-contiguous descriptor copy batches.
+
+### Block 29 (`0358e7f`) — Dynamic Descriptor Leak Fix & Shader Warning Cleanup
+- **`crates/victory-gpu/src/draw.rs` (`State::alloc_dynamic`):** Changed signature to accept `&crate::descriptor::Heap` directly and derive its pointer internally, preventing `&HostHeap` mismatches that exhausted all dynamic descriptor slots (`n=128`) on world load. Added unit tests for slot recycling and fallback recovery.
+- **`crates/victory-shader/src/emit/lower.rs`:** Marked test-only `lower` and `lower_counted` helpers with `#[cfg(test)]`, eliminating remaining `dead_code` warnings without changing `TRANSLATOR_VERSION = 4` or invalidating the disk shader cache.
+
+---
+
+## Architectural Milestones ([`ROADMAP.md`](ROADMAP.md))
+
+### Milestone 5 (`a7b24e4`, Block 28) — 3-Slot `RelayFetch` Ring, 4 KiB `copy_stale`, & Snapshot Unification
+- **`crates/victory-gpu/src/host.rs` & `host/card_steps.rs`:** Converted `RelayFetch` into a 3-slot ring (`[RelayFetchSlot; 3]`) to overlap DMA fetches with CPU shadow landing (`relay_land`), and unified `line.written` / `card_steps::copies` snapshots inside `submit_with` (`card_steps_with_snapshot`).
+- **`crates/victory-gpu/src/shadow.rs`:** Added lazy 4 KiB (`KERNEL_PAGE`) sub-page tracking in `CopiedState::sub` for unaligned 64 KiB boundary pages, replaced the fixed 16-slot `RangedCache` ring with `(largest, exact: HashMap<(usize, usize), u64>)`, and replaced `Peekable` in `by_parts` with direct index slicing.
+
+### Milestone 4 (`ed8320b`, Block 27) — Unified 64 MiB D3D12 Arena Suballocator
+- **`crates/victory-gpu/src/pool.rs`:** Extended 64 MiB `ID3D12Heap` arena suballocation (`CreatePlacedResource`, 64 KiB alignment) and COM `SetPrivateDataInterface` reclamation (`ReclaimTarget`) across `Upload`, `Shared` (`WRITE_BACK` L0), and `MappedCard` (`GPU_UPLOAD`) buffers (`VICTORY_BUFFER_POOL`), keeping `CreateCommittedResource` fallback for allocations `> 32 MiB`.
+- **`crates/victory-gpu/src/host.rs` & `texture.rs`:** Routed `upload_buffer`, `shared_buffer`, `mapped_card_buffer`, and `uav_buffer` through `pool::buffer()`, and added 512-byte aligned `HostList::upload_scratch` for `texture::prefill_levels`.
+
+### Milestone 3 (`e8ece43`, Block 26) — Event-Driven `TextureQueue`, `heap_buffer_pass`, & `heap_sync`
+- **`crates/victory-gpu/src/descriptor/host.rs`:** Rebuilt `TextureQueue` around `slots: HashMap<u32, Waiting>` + frame-bucketed `by_due: BTreeMap<u64, Vec<u32>>` with `O(1)` `swap_remove` and incremental census counters (`count_partly`, `count_again`), cutting `all_due_and_census` from `O(N)` to `O(due)`. Added batched `texture_slots_due_batched` / `texture_slots_finish`, `mirror_sweep`, and vectorized `CopyBatch::copy_runs`.
+- **`crates/victory-gpu/src/draw.rs` & `land.rs`:** Updated `heap_textures` to lock only twice per pass and sleep unmapped `self.placed` slots (`looks >= 3`) until `REMAPPED` / `PAGE_WRITTEN` wakeups; moved `heap_buffer_pass` filtering onto the `victory-views` worker pool (`each_view`, scaled up to 8 threads).
+
+### Milestone 2 (`b48c82c`, Block 25) — Graphics Fidelity, DX12 Barriers, `victory-shader`, & FSR 4 / FG 3
+- **`crates/victory-gpu/src/draw.rs` (`State::prepare_for`):** Passed accurate `depth_write` state to `list.twin_use` and added immediate `restore_after_plane_pass` + re-`bind` when a depth-twin `pass_plane` runs after `State::bind`.
+- **`crates/victory-gpu/src/list.rs`:** Decoded `D3D12_BARRIER_GROUP` (`D3D12_TEXTURE_BARRIER` / `D3D12_BARRIER_LAYOUT`) in `barrier_groups` to emit real texture state transitions alongside `UAV_BARRIER` ordering, and tracked `texture::host_written` in `clear_rtv` / `clear_dsv`.
+- **`crates/victory-shader/src/emit/lower.rs`:** Scoped `fence_only` barrier optimization via BFS reachability from `cut_short` loop headers, masked `cube_direction` (`f & 7`) for `CubeArray` slice indexing, and guarded integer `d16` image loads without bumping `TRANSLATOR_VERSION = 4`.
+- **`crates/victory-hle/src/modules/fidelityfx.rs` & `crates/victory-gpu/src/framegen.rs`:** Sanitized `fov` and `viewSpaceToMetersFactor <= 0.0 -> 1.0` for FSR 4.1.2 dispatches and raised `framegen::prepare` `bad_dt` hysteresis to `2000 ms`.
+
+### Milestone 1 (`7fa355e`, Block 24) — Content-Addressed Descriptor Pipeline (`victory-thin`)
+- **`crates/victory-gpu/src/draw.rs`:** Added content-addressed `fresh_tables` caching (`n <= 64`, `table_key = 0`) independent of transient descriptor-ring virtual addresses, expanded `direct_srv` / `srv_readable` caches from `256` to `1024` entries, and scoped `CopyBatch` + `flush_retired_tls()` to full `State::bind` calls.
+- **`crates/victory-gpu/src/descriptor/host.rs`:** Expanded `CopyBatch::CAP` (`64 -> 256`), added a 512-slot per-thread CPU staging heap (`BatchStage`), and routed inline CBVs (`PORT_CBV=0`), `make_at_into`, `make_null_into`, and `clear_twin_into` through `CopyBatch`.
+
+---
+
+## Earlier Optimization Blocks (`win11-7800xt-opt`)
+
+### Blocks 17–23 — `kaixabank` Rebranding, Two-Preset Cleanup, Commit Containment, & Highway Streaming
+- **Rebranding & Presets (Block 17):** Renamed user-facing runtime titles, `F3` HUD / `F1` live menu, shutdown events (`Local\KAIXABANK_STOP_<pid>`), and logs to `kaixabank`; consolidated launch presets to `presets/1_RX_7800_XT.bat` (`series-s` base, `1920x1080`, `PORT_CBV=0`) and `presets/2_Xbox_Series_X.bat` in UTF-8 without BOM + CRLF.
+- **FG 3.1.6 Ghosting & `d3d[alloc]` Containment (Blocks 18–23):** Fixed FG3 `viewSpaceToMetersFactor = 0.0` camera input (`sanitize_camera_for_fg3`), scaled `shared_pressure` proportionally (`55%` of `s_budget`), replaced size-inverted `send::SPARE` eviction with LRU/FIFO, removed `VirtualQuery` lock contention in `evict_idle_buffers` / `trim_decommitted_slots`, introduced single-pass AVX2 `Shadow::take` (`safecopy::changed`) and lock-free `EachPool` workers, reduced `BUFFERS` lock invalidation, and prioritized `fresh` `4:1` over `again` in `TextureQueue::in_order` under backlog.
+- **Measured Pre-Milestone Baseline (Block 23):** `21.58 FPS` native active (`17.21 FPS` highway `draws >= 9000`), `0 WARN / 0 ERROR` across a 50,820-line session.
+
+### Blocks 11–16 — `victory-submit` Reduction, Fence-Driven `fetchguard`, & VRAM/RAM Guardrails
+- **Submission & Copy-Back (Blocks 11–15):** Moved `Shadow::take()` to AVX2 `word_runs`, offloaded `HostList::fill_scratch` (`<= 4 MiB`) via `FillTo::Buffer` (`VICTORY_CARD_STEPS=2`), decoupled `MAX_FRAMEGEN_AHEAD=2` from CPU relay `FINISHED` onto GPU fences, added fence-aware `CopyPlan::AfterFence` in `fetchguard::plan_copy`, added `VICTORY_DSTORAGE_WORKERS=8`, and expanded `MappedCache` (`512 -> 2048`).
+- **Memory & Diagnostics (Block 16):** Added `STALE_GONE` placed-texture eviction, `VICTORY_PRESSURE_LEVELS`, `VICTORY_OWNERLESS_VIEWS` LRU cap, `F1` interactive live menu + automatic shader compilation banner, `VICTORY_MESH_ONE_DIM=1`, and `VICTORY_CLAMP_ENHANCED=1` (`ID3D12GraphicsCommandList7::Barrier`).
+
+### Blocks 4–10 — GDKX Layout Audit, Lock-Free `watch.rs`, & FG 3.1.6 Pacing
+- **GDKX Header Audit (Block 4):** Stripped uninitialized stack padding and Xbox hardware hints from `Placed` SRV/UAV descriptors (`Views::list` peak dropped from `12,957,187` to `9,023`), implemented `SuspendX`/`ResumeX` (`S_OK`) and `Deserialize*PipelineStateX` (`E_NOTIMPL` DXIL fallback), mapped `MIRROR_ONCE_BORDER` variants, and hooked `GetProcAddress` host imports.
+- **Lock Contention & Streaming (Blocks 5–10):** Switched `watch.rs` (`writing`, `kernel_writing`, `views_mapped`) to shared timed locks under `VICTORY_PORT_GUARD=1`, parallelized `texback::land` per-ticket, expanded `HUDLESS_SLOTS` (`3 -> 8`), prioritized partial-mip slots ahead of unmapped retries, and added `VICTORY_FSR_SHARPNESS`.
+
+### Blocks 1–3 — Ergonomics, 32 GB RAM Thresholds, & Texture Residency
+- Added clean `Ctrl+C` console shutdown (`SetConsoleCtrlHandler` + named event), `build_and_sync.ps1` (`znver4`), >20 GiB host RAM threshold detection (`limited_host_ram`), `remapped()` range compaction (`262,144` cap), `Kin::Same` residency protection, and `VICTORY_UPLOAD_AHEAD` scaling (`192 MiB`, 4 workers).
