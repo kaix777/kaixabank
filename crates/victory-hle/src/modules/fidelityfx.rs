@@ -722,6 +722,17 @@ fn apply_sharpness(settings: &mut [u32; 10], override_val: Option<f32>) {
     }
 }
 
+fn sanitize_upscale_settings(settings: &mut [u32; 10]) {
+    let fov = f32::from_bits(settings[7]);
+    if !fov.is_finite() || fov <= 0.0 {
+        settings[7] = 0.85f32.to_bits();
+    }
+    let meters = f32::from_bits(settings[8]);
+    if !meters.is_finite() || meters <= 0.0 {
+        settings[8] = 1.0f32.to_bits();
+    }
+}
+
 fn record_dispatch(
     list: &victory_gpu::external::Recording<'_>,
     host: &Host,
@@ -731,6 +742,7 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     apply_sharpness(&mut dispatch.settings, sharpness_override());
+    sanitize_upscale_settings(&mut dispatch.settings);
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Depth and motion as the title names them, for frame generation.
     #[cfg(windows)]
@@ -1034,5 +1046,25 @@ mod tests {
         apply_sharpness(&mut settings, Some(0.0));
         assert_eq!(settings[0], 0);
         assert_eq!(f32::from_bits(settings[1]), 0.0);
+    }
+
+    #[test]
+    fn sanitize_upscale_settings_restores_zero_meters_and_invalid_fov() {
+        let mut settings = [0u32; 10];
+        settings[5] = 10000.0f32.to_bits();
+        settings[6] = 0.05f32.to_bits();
+        settings[7] = 0.80f32.to_bits();
+        settings[8] = 0.0f32.to_bits();
+        sanitize_upscale_settings(&mut settings);
+        assert_eq!(f32::from_bits(settings[5]), 10000.0);
+        assert_eq!(f32::from_bits(settings[6]), 0.05);
+        assert!((f32::from_bits(settings[7]) - 0.80).abs() < 1e-6);
+        assert_eq!(f32::from_bits(settings[8]), 1.0);
+
+        settings[7] = f32::NAN.to_bits();
+        settings[8] = (-2.0f32).to_bits();
+        sanitize_upscale_settings(&mut settings);
+        assert!((f32::from_bits(settings[7]) - 0.85).abs() < 1e-6);
+        assert_eq!(f32::from_bits(settings[8]), 1.0);
     }
 }

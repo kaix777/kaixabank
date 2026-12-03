@@ -1565,6 +1565,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv.handle, color, rects);
         }
+        crate::texture::host_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1614,6 +1615,7 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv.handle, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        crate::texture::host_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2315,12 +2317,60 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Enhanced-barrier group (`D3D12_BARRIER_GROUP`, `d3d12_xs.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BarrierGroup {
+    kind: u32,
+    num_barriers: u32,
+    ptr: *const u8,
+}
+
+/// Enhanced texture barrier (`D3D12_TEXTURE_BARRIER`, `d3d12_xs.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextureBarrier {
+    _sync_before: u32,
+    _sync_after: u32,
+    _access_before: u32,
+    _access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+    resource: This,
+    _subresources: [u32; 6],
+    _flags: u32,
+}
+
+const _: () = {
+    assert!(size_of::<BarrierGroup>() == 16);
+    assert!(size_of::<TextureBarrier>() == 64);
+};
+
+/// Maps `D3D12_BARRIER_LAYOUT` (`d3d12_xs.h`) to legacy `D3D12_RESOURCE_STATES`
+/// for tracked host textures, returning `None` for `UNDEFINED` or unknown layouts.
+fn layout_to_state(layout: u32) -> Option<u32> {
+    Some(match layout {
+        0 | 19 | 25 | 31 | 32 => 0,                  // COMMON / PRESENT
+        1 | 20 | 26 | 33 => 0x40 | 0x80 | 0x800,     // GENERIC_READ (texture subset)
+        2 => 0x4,                                    // RENDER_TARGET
+        3 | 21 | 27 => 0x8,                          // UNORDERED_ACCESS
+        4 => 0x10,                                   // DEPTH_STENCIL_WRITE
+        5 => 0x20,                                   // DEPTH_STENCIL_READ
+        6 | 22 | 28 => 0x40 | 0x80,                  // SHADER_RESOURCE
+        7 | 23 | 29 => 0x800,                        // COPY_SOURCE
+        8 | 24 | 30 => 0x400,                        // COPY_DEST
+        9 => 0x2000,                                 // RESOLVE_SOURCE
+        10 => 0x1000,                                // RESOLVE_DEST
+        11 => 0x100_0000,                            // SHADING_RATE_SOURCE
+        _ => return None,
+    })
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// global barriers with layouts instead of states. Decodes `D3D12_BARRIER_GROUP`
+/// texture layout transitions into host state transitions + depth-twin syncs,
+/// alongside a global UAV barrier for memory ordering.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2334,14 +2384,66 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
         with_state(this, |_, state| state.fence());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
+        let mut host_barriers: crate::draw::Few<Barrier, 16> = crate::draw::Few::new_with(UAV_BARRIER);
+        if !groups.is_null() {
+            // SAFETY: title passes `count` valid `D3D12_BARRIER_GROUP` structs.
+            let groups = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+            for g in groups {
+                if g.kind != 1 || g.num_barriers == 0 || g.ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: `num_barriers` valid `D3D12_TEXTURE_BARRIER` structs.
+                let texs = unsafe { std::slice::from_raw_parts(g.ptr.cast::<TextureBarrier>(), g.num_barriers as usize) };
+                for tb in texs {
+                    if tb.resource.is_null() {
+                        continue;
+                    }
+                    let Some(after) = layout_to_state(tb.layout_after) else {
+                        continue;
+                    };
+                    if crate::resource::depth_and_unordered(tb.resource) {
+                        let before = layout_to_state(tb.layout_before).unwrap_or(0);
+                        const UNORDERED: u32 = 0x8;
+                        const SHADER_OR_DEPTH_READ: u32 = 0x20 | 0x40 | 0x80 | 0x800;
+                        if after & UNORDERED != 0 && before & UNORDERED == 0 {
+                            list.twin_use(tb.resource, true, true);
+                        } else if before & UNORDERED != 0 && after & SHADER_OR_DEPTH_READ != 0 {
+                            list.twin_use(tb.resource, false, false);
+                        }
+                    }
+                    let wanted = crate::host::texture_state(after);
+                    if let Some((texture, before)) = list.transition(tb.resource, wanted) {
+                        let before_legal = crate::host::legal_state(texture, before);
+                        let after_legal = crate::host::legal_state(texture, wanted);
+                        if before_legal != after_legal {
+                            use windows::core::Interface;
+                            host_barriers.push(Barrier {
+                                kind: 0,
+                                flags: 0,
+                                first: texture.as_raw().cast_const().cast(),
+                                second: 0xffff_ffff | (u64::from(before_legal) << 32),
+                                last: u64::from(after_legal),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        host_barriers.push(UAV_BARRIER);
+        // SAFETY: same layout; borrowed resource pointers, never released through slice.
+        let host = unsafe {
+            std::slice::from_raw_parts(
+                host_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                host_barriers.len(),
+            )
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { list.list.barriers(host) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2664,5 +2766,19 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn enhanced_barrier_layouts_map_to_expected_legacy_states() {
+        assert_eq!(layout_to_state(0), Some(0));
+        assert_eq!(layout_to_state(2), Some(0x4));
+        assert_eq!(layout_to_state(3), Some(0x8));
+        assert_eq!(layout_to_state(4), Some(0x10));
+        assert_eq!(layout_to_state(5), Some(0x20));
+        assert_eq!(layout_to_state(6), Some(0x40 | 0x80));
+        assert_eq!(layout_to_state(7), Some(0x800));
+        assert_eq!(layout_to_state(8), Some(0x400));
+        assert_eq!(layout_to_state(32), Some(0));
+        assert_eq!(layout_to_state(0xffff_ffff), None);
     }
 }
