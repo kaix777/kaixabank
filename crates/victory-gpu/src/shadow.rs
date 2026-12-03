@@ -41,11 +41,11 @@ pub(crate) struct Shadow {
     start: u64,
     len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Up to eight ranges of title memory taken whole (slot 0: largest seen,
-    /// slots 1..8: recent sub-ranges round-robin) and the asking after which
-    /// each was ([`Shadow::copy_stale`]). Locked inside `copied`'s lock.
+    /// after which it was last copied (0: never), plus lazy 4 KiB sub-page
+    /// timestamps for partially covered 64 KiB boundary pages.
+    copied: Mutex<CopiedState>,
+    /// Largest range plus O(1) exact cache of sub-page ranges taken whole
+    /// and the asking after which each was ([`Shadow::copy_stale`]).
     ranged: Mutex<RangedCache>,
     /// Lock-free flag set once `ranged` holds any sub-range entry, letting
     /// whole-page refreshes skip locking `ranged`.
@@ -383,10 +383,18 @@ pub(crate) fn card_room_kept() -> u64 {
 }
 
 /// Small fixed cache of sub-ranges refreshed whole inside a [`Shadow`].
+#[derive(Clone)]
+struct CopiedState {
+    pages: Vec<u64>,
+    /// Lazily populated 4 KiB (`KERNEL_PAGE`) copy timestamps indexed by
+    /// `page - base` for partially covered 64 KiB boundary pages.
+    sub: std::collections::HashMap<usize, [u64; 16]>,
+}
+
 #[derive(Default)]
 struct RangedCache {
-    slots: [(usize, usize, u64); 16],
-    next: usize,
+    largest: (usize, usize, u64),
+    exact: std::collections::HashMap<(usize, usize), u64>,
 }
 
 /// The copies in the card's memory, with their title `[start, end)` bounds
@@ -813,7 +821,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -3282,14 +3290,20 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
         return runs;
     }
     let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
-    let mut pages = pages.iter().zip(parts).peekable();
+    let mut idx = 0usize;
     for (from, to, known) in runs {
         if !known {
             out.push((from, to, known));
             continue;
         }
-        while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
+        while idx < pages.len() && (pages[idx].0 + 1) * PAGE <= from {
+            idx += 1;
+        }
+        let mut scan = idx;
+        while scan < pages.len() && pages[scan].0 * PAGE < to {
+            let page = pages[scan].0;
+            let mask = parts[scan];
+            for k in (0..16).filter(|k| mask >> k & 1 != 0) {
                 let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
                 if a >= b {
                     continue;
@@ -3299,6 +3313,10 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
                     _ => out.push((a, b, true)),
                 }
             }
+            if (page + 1) * PAGE <= to {
+                idx = scan + 1;
+            }
+            scan += 1;
         }
     }
     out
@@ -3392,6 +3410,44 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+    }
+
+    #[test]
+    fn copy_stale_tracks_4kib_subpages_and_over_16_ranged_views() {
+        let mut backing = vec![3u8; PAGE * 2];
+        let mut side = vec![0u8; PAGE * 2];
+        let start = (backing.as_mut_ptr() as usize).next_multiple_of(PAGE);
+        let shadow = Shadow::unbacked(start as u64, side.as_mut_ptr(), PAGE as u64, false);
+        shadow.watched.store(1, Ordering::Relaxed);
+
+        // Refresh a 4 KiB-aligned sub-range [KERNEL_PAGE, 3 * KERNEL_PAGE) inside page 0:
+        // only those 8 KiB are copied; next refresh at write <= now copies 0 bytes even
+        // though copied.pages[page 0] remains 0.
+        let r_lo = start + KERNEL_PAGE;
+        let r_hi = start + 3 * KERNEL_PAGE;
+        let first = shadow.copy_stale(r_lo, r_hi, 10, &[]);
+        assert_eq!(first, 2 * KERNEL_PAGE);
+        let again = shadow.copy_stale(r_lo, r_hi, 11, &[]);
+        assert_eq!(again, 0);
+
+        // Cache > 16 distinct sub-4 KiB ranges in RangedCache without evicting early entries.
+        for i in 0..32usize {
+            let off = start + i * 256;
+            let _ = shadow.copy_stale(off, off + 128, 12, &[]);
+        }
+        assert_eq!(shadow.ranged(start, start + 128), 12);
+        assert_eq!(shadow.ranged(start + 31 * 256, start + 31 * 256 + 128), 12);
+
+        // `by_parts` handles multiple split true-runs falling inside the same 64 KiB page.
+        const PART: usize = PAGE / 16;
+        let split_runs = vec![
+            (10 * PAGE, 10 * PAGE + PART, true),
+            (10 * PAGE + PART, 10 * PAGE + 2 * PART, false),
+            (10 * PAGE + 2 * PART, 10 * PAGE + 3 * PART, true),
+        ];
+        let filtered = by_parts(split_runs.clone(), &[(10, 5)], &[0b0101]);
+        assert_eq!(filtered, split_runs);
+        drop(backing);
     }
 }
 
@@ -3997,7 +4053,10 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
+            copied: Mutex::new(CopiedState {
+                pages: vec![0; pages as usize],
+                sub: Default::default(),
+            }),
             ranged: Mutex::default(),
             has_ranged: std::sync::atomic::AtomicBool::new(false),
             watched: AtomicU8::new(0),
@@ -4563,7 +4622,7 @@ impl Shadow {
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
             None => true,
         })
     }
@@ -4648,7 +4707,7 @@ impl Shadow {
             let t = under_ns(0, t);
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                stale_pages_in(base, &copied.pages, a, e, &written)
             };
             UNDER_NS[8].fetch_add(stale.len() as u64, Ordering::Relaxed);
             let t = under_ns(1, t);
@@ -4751,7 +4810,7 @@ impl Shadow {
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 for page in taken {
-                    if let Some(at) = copied.get_mut(page - base) {
+                    if let Some(at) = copied.pages.get_mut(page - base) {
                         *at = now;
                     }
                 }
@@ -4964,7 +5023,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4981,7 +5040,14 @@ impl Shadow {
             return 0;
         }
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.slots.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        let mut best = 0;
+        if ranged.largest.0 <= from && to <= ranged.largest.1 {
+            best = ranged.largest.2;
+        }
+        if let Some(&exact) = ranged.exact.get(&(from, to)) {
+            best = best.max(exact);
+        }
+        best
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5073,22 +5139,38 @@ impl Shadow {
 
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
+    /// asking), whole 64 KiB pages and 4 KiB sub-pages within boundary pages.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
+        // Pages the range holds in part are tracked at 4 KiB (`KERNEL_PAGE`)
+        // granularity in `copied.sub`, while sub-4 KiB exact views sit in
+        // `ranged.exact` so repeated refreshes on large unaligned heaps do
+        // not amplify back to 64 KiB boundary copies.
         let ranged = if crate::watch::light() && self.has_ranged.load(Ordering::Acquire) {
             self.ranged(from, to)
         } else {
             0
         };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut active: Option<(usize, usize, bool)> = None;
+        let mut push_seg = |seg_from: usize, seg_to: usize, known: bool| {
+            if seg_from >= seg_to {
+                return;
+            }
+            if let Some((_, a_to, a_known)) = active.as_mut()
+                && *a_to == seg_from
+                && *a_known == known
+            {
+                *a_to = seg_to;
+                return;
+            }
+            if let Some(done) = active.replace((seg_from, seg_to, known)) {
+                runs.push(done);
+            }
+        };
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
@@ -5100,34 +5182,56 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+            let page_idx = page - base;
+            let page_taken = copied.pages[page_idx].max(ranged);
+            let p_lo = (page * PAGE).max(start);
+            let p_hi = ((page + 1) * PAGE).min(end);
+            let c_lo = p_lo.max(from);
+            let c_hi = p_hi.min(to);
+            if c_lo >= c_hi {
+                continue;
+            }
+            if c_lo == p_lo && c_hi == p_hi {
+                if page_taken == 0 || write > page_taken {
+                    copied.pages[page_idx] = now;
+                    copied.sub.remove(&page_idx);
+                    let again = page_taken != 0;
+                    if again {
+                        again_at.push((page, page_taken));
+                    }
+                    push_seg(c_lo, c_hi, again);
                 }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
+            } else if page_taken == 0 || write > page_taken {
+                let sub = copied.sub.entry(page_idx).or_insert([0; 16]);
+                let k_first = (c_lo - page * PAGE) / KERNEL_PAGE;
+                let k_last = (c_hi - 1 - page * PAGE) / KERNEL_PAGE;
+                let mut min_known_taken = u64::MAX;
+                for k in k_first..=k_last {
+                    let s_lo = page * PAGE + k * KERNEL_PAGE;
+                    let s_hi = s_lo + KERNEL_PAGE;
+                    let u_lo = s_lo.max(start);
+                    let u_hi = s_hi.min(end);
+                    let seg_lo = c_lo.max(u_lo);
+                    let seg_hi = c_hi.min(u_hi);
+                    let sub_taken = sub[k].max(page_taken);
+                    if sub_taken == 0 || write > sub_taken {
+                        if c_lo <= u_lo && c_hi >= u_hi {
+                            sub[k] = now;
+                        }
+                        let again = sub_taken != 0;
+                        if again {
+                            min_known_taken = min_known_taken.min(sub_taken);
+                        }
+                        push_seg(seg_lo, seg_hi, again);
+                    }
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
+                if min_known_taken != u64::MAX {
+                    again_at.push((page, min_known_taken));
                 }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        if let Some(done) = active.take() {
+            runs.push(done);
         }
         // Release `self.copied` before `by_parts` / `take_all` so parallel
         // `Batch::refresh_spans` chunks on disjoint 64 KiB pages of the same
@@ -5139,7 +5243,6 @@ impl Shadow {
             by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
         };
         let bytes = self.take_all(runs);
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let all_whole_pages = (from == start || from.is_multiple_of(PAGE)) && (to == end || to.is_multiple_of(PAGE));
         if crate::watch::light() && !all_whole_pages {
             self.record_ranged(from, to, now);
@@ -5149,13 +5252,15 @@ impl Shadow {
 
     /// Records that `[from, to)` is up to date as of asking `now` in `self.ranged`.
     fn record_ranged(&self, from: usize, to: usize, now: u64) {
+        const MAX_EXACT_RANGED: usize = 4096;
         let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        if to - from >= ranged.slots[0].1 - ranged.slots[0].0 {
-            ranged.slots[0] = (from, to, now);
+        if to - from >= ranged.largest.1 - ranged.largest.0 {
+            ranged.largest = (from, to, now);
         } else {
-            let slot = 1 + (ranged.next % (ranged.slots.len() - 1));
-            ranged.slots[slot] = (from, to, now);
-            ranged.next = ranged.next.wrapping_add(1);
+            if ranged.exact.len() >= MAX_EXACT_RANGED && !ranged.exact.contains_key(&(from, to)) {
+                ranged.exact.clear();
+            }
+            ranged.exact.insert((from, to), now);
         }
         self.has_ranged.store(true, Ordering::Release);
     }
@@ -5964,7 +6069,7 @@ impl Shadow {
             return false;
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = copied.get_mut(page) else {
+        let Some(at) = copied.pages.get_mut(page) else {
             return false;
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);

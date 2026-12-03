@@ -998,40 +998,43 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
+    pub(super) fn card_steps_with_snapshot(
+        &self,
+        runs: &[&HostList],
+        written: &[(usize, usize)],
+        copies: &[Writer],
+        prechecked: Option<(Option<usize>, bool)>,
+    ) -> Option<Taken> {
+        if stage() == 0 || !relay_exact() || written.is_empty() {
             return None;
         }
         let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_TOTAL);
         let began = std::time::Instant::now();
-        let written = {
-            let _p2_ll = crate::phase2_prof::span(crate::phase2_prof::t::CS_LOCK_LINE);
-            let line = line();
-            if line.written.is_empty() {
-                return None;
-            }
-            line.written.clone()
-        };
         let looked = crate::timeline::span("steps on the card: whether in the way");
-        {
-            let _p2_bb = crate::phase2_prof::span(crate::phase2_prof::t::CS_BLOCKED_BY);
-            blocked_by(&written, runs, false)?;
-        }
-        let (copies, read) = {
-            let _p2_cp = crate::phase2_prof::span(crate::phase2_prof::t::CS_COPIES);
-            let copies = {
-                let line = line();
-                copies(&line)
-            };
-            let read = copied_read(&copies, runs);
-            (copies, read)
+        let (blocked_any, read) = match prechecked {
+            Some((blocked, read)) => (blocked.is_some(), read),
+            None => {
+                let blocked_any = {
+                    let _p2_bb = crate::phase2_prof::span(crate::phase2_prof::t::CS_BLOCKED_BY);
+                    blocked_by(written, runs, false).is_some()
+                };
+                let read = if blocked_any {
+                    let _p2_cp = crate::phase2_prof::span(crate::phase2_prof::t::CS_COPIES);
+                    copied_read(copies, runs)
+                } else {
+                    false
+                };
+                (blocked_any, read)
+            }
         };
-        let _ = &copies;
+        if !blocked_any {
+            return None;
+        }
         looked.end();
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(written, runs)
         };
         crate::port_cbv::TRACE_US[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         match taken {
