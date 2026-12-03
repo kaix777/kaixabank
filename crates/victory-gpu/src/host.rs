@@ -3767,20 +3767,7 @@ fn flying() -> bool {
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
-/// before they are settled, if so. Preparing reads title memory on the
-/// CPU (the title's buffer copies, fills of upload memory, textures) and
-/// runs steps of ours that may read or write it anywhere; what the
-/// flights' shaders write is not there yet.
-fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let (written, copies) = {
-        let line = line();
-        if line.written.is_empty() {
-            return None;
-        }
-        (line.written.clone(), card_steps::copies(&line))
-    };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
-}
+/// Diagnostics: `late_blocked` snapshot consolidated into `submit_with`.
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
@@ -4500,22 +4487,29 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
-/// What the thread that lands flights fetches card copies' pieces with
-/// ([`relay`]): a list, a fence and an event of its own (the host's are
-/// behind the submission lock), and the memory the pieces come down to.
-struct RelayFetch {
+struct RelayFetchSlot {
     list: Prelude,
-    /// With [`relay_copy`]: the card's copy queue, which `list` is for.
-    queue: Option<ID3D12CommandQueue>,
-    fence: ID3D12Fence,
-    event: HANDLE,
-    /// The last value signalled on `fence`.
-    sent: u64,
     /// With [`relay_copy`]: a list for the drawing queue, for a fetch that
     /// goes there ([`fetchguard`]).
     drawing: Option<Prelude>,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// Fence value signaled when this slot was last submitted (`0` = never used).
+    sent_value: u64,
+}
+
+/// What the thread that lands flights fetches card copies' pieces with
+/// ([`relay`]): a 3-slot ring of lists and shared buffers, plus a fence and
+/// event of its own (the host's are behind the submission lock).
+struct RelayFetch {
+    slots: [RelayFetchSlot; 3],
+    next: usize,
+    /// With [`relay_copy`]: the card's copy queue, which `slots[i].list` is for.
+    queue: Option<ID3D12CommandQueue>,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    /// The last value signalled on `fence`.
+    sent: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -5934,43 +5928,54 @@ impl Host {
         }
     }
 
-    /// The relay's own list, fence, event for [`Host::relay_card_back`].
+    /// The relay's own 3-slot list/buffer ring, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        // SAFETY: plain object creation.
-        let copying = relay_copy().then(|| unsafe {
-            (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
+        let make_copy_list = || -> windows::core::Result<Prelude> {
+            // SAFETY: plain object creation.
+            unsafe {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
-                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Ok((allocator, list))
+            }
+        };
+        let copying = relay_copy().then(|| -> windows::core::Result<([Prelude; 3], ID3D12CommandQueue)> {
+            let lists = [make_copy_list()?, make_copy_list()?, make_copy_list()?];
+            // SAFETY: plain queue creation.
+            let queue: ID3D12CommandQueue = unsafe {
+                self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
                     Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
-                })?;
-                Ok(((allocator, list), queue))
-            })()
+                })
+            }?;
+            Ok((lists, queue))
         });
-        let (list, queue) = match copying {
-            Some(Ok((list, queue))) => (list, Some(queue)),
+        let (lists, queue) = match copying {
+            Some(Ok((lists, queue))) => (lists, Some(queue)),
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
-                (self.make_prelude()?, None)
+                ([self.make_prelude()?, self.make_prelude()?, self.make_prelude()?], None)
             }
-            None => (self.make_prelude()?, None),
+            None => ([self.make_prelude()?, self.make_prelude()?, self.make_prelude()?], None),
         };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
+            let [l0, l1, l2] = lists;
             Some(RelayFetch {
-                list,
+                slots: [
+                    RelayFetchSlot { list: l0, drawing: None, buffer: None, sent_value: 0 },
+                    RelayFetchSlot { list: l1, drawing: None, buffer: None, sent_value: 0 },
+                    RelayFetchSlot { list: l2, drawing: None, buffer: None, sent_value: 0 },
+                ],
+                next: 0,
                 queue,
                 fence,
                 event,
                 sent: 0,
-                drawing: None,
-                buffer: None,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -6132,38 +6137,58 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-        }
-        let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
-        };
-        f.sent += 1;
+        let slot_idx = f.next % f.slots.len();
+        f.next = f.next.wrapping_add(1);
+        let fence = f.fence.clone();
+        let event = f.event;
         let copy_queue = if copying { f.queue.clone() } else { None };
-        let list = match (&f.queue, copying) {
-            // The drawing queue takes a list of its own type.
-            (Some(_), false) => match &f.drawing {
-                Some(list) => list.clone(),
-                None => {
-                    let Some(list) = self.make_prelude() else {
-                        fail(format_args!("no list to fetch what shaders wrote to the card's memory on the drawing queue"));
-                    };
-                    f.drawing = Some(list.clone());
-                    list
-                }
-            },
-            _ => f.list.clone(),
-        };
-        let ((allocator, list), fence, event, sent) = (list, f.fence.clone(), f.event, f.sent);
-        let waiting = std::time::Instant::now();
-        let _p2_fw = crate::phase2_prof::span(crate::phase2_prof::t::RL_FETCH_WAIT);
-        // The flights the fetch runs behind: those in the line by now have
-        // been given to the queue. On the copy queue, those landed here.
         let ahead = match copy_queue {
             Some(_) => 0,
             None => line().target,
         };
+        f.sent += 1;
+        let sent = f.sent;
+        let (buffer, data, list) = {
+            let slot = &mut f.slots[slot_idx];
+            if slot.sent_value != 0 {
+                // SAFETY: `fence` is live and belongs to `RelayFetch`.
+                let completed = unsafe { fence.GetCompletedValue() };
+                if completed < slot.sent_value {
+                    // SAFETY: wait only if this ring slot's prior fetch hasn't landed yet.
+                    let _ = unsafe {
+                        fence
+                            .SetEventOnCompletion(slot.sent_value, event)
+                            .map(|()| WaitForSingleObject(event, INFINITE))
+                    };
+                }
+            }
+            if slot.buffer.as_ref().is_none_or(|b| b.2 < total) {
+                let size = total.next_multiple_of(16 << 20);
+                slot.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            }
+            let Some((buffer, data, _)) = slot.buffer.clone() else {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            };
+            slot.sent_value = sent;
+            let list = match (copy_queue.is_some(), copying) {
+                // The drawing queue takes a list of its own type.
+                (false, _) if f.queue.is_some() => match &slot.drawing {
+                    Some(list) => list.clone(),
+                    None => {
+                        let Some(list) = self.make_prelude() else {
+                            fail(format_args!("no list to fetch what shaders wrote to the card's memory on the drawing queue"));
+                        };
+                        slot.drawing = Some(list.clone());
+                        list
+                    }
+                },
+                _ => slot.list.clone(),
+            };
+            (buffer, data, list)
+        };
+        let (allocator, list) = list;
+        let waiting = std::time::Instant::now();
+        let _p2_fw = crate::phase2_prof::span(crate::phase2_prof::t::RL_FETCH_WAIT);
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -6325,21 +6350,26 @@ impl Host {
                         }
                     }
                 }
-                let mut hand_back = {
+                let hand_back = {
                     let _p2_fa = crate::phase2_prof::span(crate::phase2_prof::t::RL_FIND_ALL);
                     relay_hand_back(&back)
                 };
+                let mut hand_back = Some(hand_back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
-                    if crate::land::on() {
-                        let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
-                        hand_back.look(crate::land::stat::SCAN_BESIDE);
+                    if let Some(mut hb) = hand_back.take() {
+                        if crate::land::on() {
+                            let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                            hb.look(crate::land::stat::SCAN_BESIDE);
+                        }
+                        let _p2_lb = crate::phase2_prof::span(crate::phase2_prof::t::RL_LAND_BACK);
+                        hb.merge();
                     }
                 });
-                stage.next("landing: copies in the PC's memory");
-                {
+                if let Some(hb) = hand_back.take() {
+                    stage.next("landing: copies in the PC's memory");
                     let _p2_lb = crate::phase2_prof::span(crate::phase2_prof::t::RL_LAND_BACK);
-                    hand_back.merge();
+                    hb.merge();
                 }
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
@@ -7094,13 +7124,36 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        let late_snap = if late {
+            let line = line();
+            if line.written.is_empty() {
+                None
+            } else {
+                Some((line.written.clone(), card_steps::copies(&line)))
+            }
+        } else {
+            None
+        };
+        let prechecked = late_snap.as_ref().map(|(written, copies)| {
+            let blocked = {
+                let _p2_bb = crate::phase2_prof::span(crate::phase2_prof::t::CS_BLOCKED_BY);
+                blocked_by(written, runs, false)
+            };
+            let copied_conflict = if blocked.is_some() || (card_steps::stage() == 0 || !relay_exact()) {
+                let _p2_cp = crate::phase2_prof::span(crate::phase2_prof::t::CS_COPIES);
+                card_steps::copied_read(copies, runs)
+            } else {
+                false
+            };
+            (blocked, copied_conflict)
+        });
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late {
+        let own = if let Some((written, copies)) = &late_snap {
             let _p2_own_cs = crate::phase2_prof::span(crate::phase2_prof::t::SUB_OWN_CARD_STEPS);
-            self.card_steps(runs)
+            self.card_steps_with_snapshot(runs, written, copies, prechecked)
         } else {
             None
         };
@@ -7112,7 +7165,15 @@ impl Host {
             if !late {
                 self.settle(&mut submitted, WHY_SYNC);
             } else if own.is_none()
-                && let Some(why) = late_blocked(runs)
+                && let Some((written, _)) = &late_snap
+                && let Some((pre_blocked, copied_conflict)) = prechecked
+                && let Some(why) = if pre_blocked.is_some() {
+                    blocked_by(written, runs, true)
+                } else if copied_conflict {
+                    Some(WHY_READ)
+                } else {
+                    None
+                }
             {
                 if relay_exact() && why == WHY_READ {
                     // Only until the flights that may write what is read have
