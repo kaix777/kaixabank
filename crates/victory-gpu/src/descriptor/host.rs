@@ -1331,57 +1331,62 @@ impl TextureQueue {
     ///
     /// Serves `partly` (`w.mapped > 0`) first so visible partial-mip textures
     /// (such as blurry roads/terrain waiting for their sharp mip pages) upgrade
-    /// immediately instead of waiting behind thousands of unmapped retries, then
-    /// interleaves `again` (unmapped retries) with `fresh` 1:1 newest/oldest.
+    /// immediately. For small queues (`<= 32` entries), interleaves `again`
+    /// and `fresh` 1:1 (newest/oldest). Under streaming backlogs (`> 32` due,
+    /// e.g. high-speed highway driving), prioritizes newly written `fresh`
+    /// slots `4:1` over `again` (biased `3:1` newest-over-oldest) so new road
+    /// and world textures upload immediately instead of starving behind
+    /// thousands of unmapped retries.
     fn in_order([mut partly, mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         partly.sort_unstable_by(newest_first);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(partly.len() + again.len() + fresh.len()));
-        let (mut p_new, mut p_old) = (0, partly.len());
-        let mut p_take_new = true;
-        while order.len() < max && p_new < p_old {
-            let item = if p_take_new {
-                let v = partly[p_new];
-                p_new += 1;
-                v
+        let pop_bi = |slice: &[(u64, u32, u64)], lo: &mut usize, hi: &mut usize, tick: usize, newest_stride: usize| {
+            let take_new = tick % (newest_stride + 1) < newest_stride;
+            if take_new {
+                let v = slice[*lo];
+                *lo += 1;
+                (v.1, v.2)
             } else {
-                p_old -= 1;
-                partly[p_old]
-            };
-            p_take_new = !p_take_new;
-            order.push((item.1, item.2));
-        }
-        let (mut a_new, mut a_old) = (0, again.len());
-        let (mut f_new, mut f_old) = (0, fresh.len());
-        let mut a_take_new = true;
-        let mut f_take_new = true;
-        while order.len() < max && (a_new < a_old || f_new < f_old) {
-            if a_new < a_old {
-                let item = if a_take_new {
-                    let v = again[a_new];
-                    a_new += 1;
-                    v
-                } else {
-                    a_old -= 1;
-                    again[a_old]
-                };
-                a_take_new = !a_take_new;
-                order.push((item.1, item.2));
+                *hi -= 1;
+                let v = slice[*hi];
+                (v.1, v.2)
             }
-            if order.len() < max && f_new < f_old {
-                let item = if f_take_new {
-                    let v = fresh[f_new];
-                    f_new += 1;
-                    v
-                } else {
-                    f_old -= 1;
-                    fresh[f_old]
-                };
-                f_take_new = !f_take_new;
-                order.push((item.1, item.2));
+        };
+        let (mut p_new, mut p_old, mut p_tick) = (0, partly.len(), 0usize);
+        while order.len() < max && p_new < p_old {
+            order.push(pop_bi(&partly, &mut p_new, &mut p_old, p_tick, 1));
+            p_tick += 1;
+        }
+        let backlog = again.len() + fresh.len() > 32;
+        let (mut a_new, mut a_old, mut a_tick) = (0, again.len(), 0usize);
+        let (mut f_new, mut f_old, mut f_tick) = (0, fresh.len(), 0usize);
+        if !backlog {
+            while order.len() < max && (a_new < a_old || f_new < f_old) {
+                if a_new < a_old {
+                    order.push(pop_bi(&again, &mut a_new, &mut a_old, a_tick, 1));
+                    a_tick += 1;
+                }
+                if order.len() < max && f_new < f_old {
+                    order.push(pop_bi(&fresh, &mut f_new, &mut f_old, f_tick, 1));
+                    f_tick += 1;
+                }
+            }
+        } else {
+            while order.len() < max && (a_new < a_old || f_new < f_old) {
+                for _ in 0..4 {
+                    if order.len() >= max || f_new >= f_old {
+                        break;
+                    }
+                    order.push(pop_bi(&fresh, &mut f_new, &mut f_old, f_tick, 3));
+                    f_tick += 1;
+                }
+                if order.len() < max && a_new < a_old {
+                    order.push(pop_bi(&again, &mut a_new, &mut a_old, a_tick, 3));
+                    a_tick += 1;
+                }
             }
         }
         order
@@ -6672,6 +6677,27 @@ mod tests {
     }
 
     #[test]
+    fn streaming_backlog_prioritizes_partly_then_fresh_newest_over_retries() {
+        let mut q = TextureQueue::default();
+        for i in 1..=20u32 {
+            q.written(i, u64::from(i), 0, false);
+            let w = q.due(u64::MAX, 100).into_iter().find(|d| d.0 == i).unwrap().1;
+            q.later(i, w, u64::from(i), 32);
+        }
+        q.written(999, 10, 0, false);
+        let w999 = q.due(u64::MAX, 100).into_iter().find(|d| d.0 == 999).unwrap().1;
+        q.partly(999, w999, 100, 8192);
+        for i in 100..=120u32 {
+            q.written(i, u64::from(i), 0, false);
+        }
+        let order: Vec<u32> = q.due(120, 100).into_iter().map(|d| d.0).collect();
+        // Partly first, then fresh newest burst ahead of unmapped retries (`again`).
+        assert_eq!(order[0], 999);
+        assert_eq!(&order[1..4], &[120, 119, 118]);
+        assert!(order.contains(&20));
+    }
+
+    #[test]
     fn a_descriptor_rewrite_clears_periodic_texture_rechecks() {
         let mut queue = TextureQueue::default();
         queue.written(1, 1, 1, false);
@@ -7213,7 +7239,7 @@ impl CopyBatch {
 
 /// What is known of a record a list's tables hold, in that recording of the
 /// list ([`HostHeap::make_listed_into`]).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
@@ -7323,13 +7349,19 @@ pub(crate) fn listed_cbv_shadow(recording: u64, words: [u32; 3]) -> Option<(std:
     })
 }
 
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+/// Notes updated metadata for all `(words, listed)` pairs of a table in `recording`
+/// under a single `LIST_VIEWS` borrow.
+pub(crate) fn note_listed_batch(recording: u64, updates: &[([u32; 3], Listed)]) {
+    if updates.is_empty() {
+        return;
+    }
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
+        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording) {
+            for &(words, listed) in updates {
+                if let Some(made) = views.made.get_mut(&words) {
+                    made.listed = listed;
+                }
+            }
         }
     });
 }

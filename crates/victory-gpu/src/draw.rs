@@ -3160,13 +3160,12 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        // Triple the byte ceiling once >= 1,024 slots are due, but only triple
-        // the wall-clock pass timeout on heavy scene-load backlogs (>= 4,096) so
-        // steady-state retry queues (~1,300 slots) do not stall frame recording.
-        let (per_frame, span) = if catchup && on_time >= 4096 {
+        // Ramp byte ceiling & pass budget earlier when highway/scene streaming opens up
+        // (2x from 512 due, 3x from 2,048 due) so newly streamed surfaces do not stall.
+        let (per_frame, span) = if catchup && on_time >= 2048 {
             (per_frame * 3, span * 3)
-        } else if catchup && on_time >= 1024 {
-            (per_frame * 3, span * 2)
+        } else if catchup && on_time >= 512 {
+            (per_frame * 2, span * 2)
         } else {
             (per_frame, span)
         };
@@ -4622,6 +4621,7 @@ impl State {
             }
             let recording = self.recording;
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
+            let mut pending_notes: Few<([u32; 3], crate::descriptor::host::Listed), 16> = Few::default();
             let port_cbv_on = crate::port_cbv::on();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
@@ -4699,7 +4699,7 @@ impl State {
                                     self.refresh_cbv_pages(list, &shadow, address, size);
                                 }
                                 listed.ready = (epoch, wgen, false);
-                                crate::descriptor::host::note_listed(recording, words, listed);
+                                crate::descriptor::host::note_listed_batch(recording, &[(words, listed)]);
                             }
                             crate::port_cbv::shadow_direct(listed.cbv_size);
                         }
@@ -4738,7 +4738,7 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        pending_notes.push((words, listed));
                     }
                     continue;
                 }
@@ -4856,6 +4856,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if !pending_notes.is_empty() {
+                crate::descriptor::host::note_listed_batch(recording, &pending_notes);
             }
             {
                 let _p2_fl = crate::phase2_prof::span(crate::phase2_prof::t::TBL_FLUSH);
