@@ -3189,6 +3189,45 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
+    /// Batched variant of [`HostHeap::make_at`] that stages descriptors in
+    /// `BATCH_STAGE` and appends copies to `batch` so contiguous table slots
+    /// flush together via `CopyDescriptors`.
+    pub(crate) fn make_at_into(&self, index: u32, view: &View, batch: &mut CopyBatch) {
+        if self.sampler {
+            self.make_at(index, view);
+            return;
+        }
+        let has_twin_slot = index < self.twins.len() as u32;
+        let need_twin = has_twin_slot && twinned(view);
+        let cleared_twin = has_twin_slot
+            && !need_twin
+            && self.twins[index as usize].swap(false, std::sync::atomic::Ordering::Relaxed);
+        let stage_count = 1 + u32::from(need_twin || cleared_twin);
+        let Some((h_main, h_twin)) = batch.alloc_stage(self, stage_count) else {
+            self.make_at(index, view);
+            return;
+        };
+        let kept = make_twinned(view, h_main, need_twin.then_some(h_twin).flatten());
+        if kept.is_none() {
+            null_for(view, h_main);
+        }
+        batch.push_main(self, index, h_main);
+        if kept.is_some() && need_twin {
+            if let Some(ht) = h_twin {
+                batch.push_twin(self, self.raw + index, ht);
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if (need_twin && self.twins[index as usize].swap(false, std::sync::atomic::Ordering::Relaxed))
+            || cleared_twin
+        {
+            if let Some(ht) = h_twin {
+                null_buffer_view(ht);
+                batch.push_twin(self, self.raw + index, ht);
+            }
+        }
+        self.keep(index, kept.flatten());
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
@@ -3375,7 +3414,7 @@ impl HostHeap {
                 batch.push_twin(self, self.raw + index, slot_handle(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                self.clear_twin(index);
+                self.clear_twin_into(index, batch);
             }
             self.keep_ref(index, made.kept.as_ref());
             let effective_kind = kind_override.or_else(|| is_selected.then_some(()).and(made.listed.kind));
@@ -3467,6 +3506,47 @@ impl HostHeap {
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Batched variant of [`HostHeap::make_null`] for dynamic tables.
+    pub(crate) fn make_null_into(&self, index: u32, batch: &mut CopyBatch) {
+        if self.sampler {
+            self.make_null(index);
+            return;
+        }
+        let had_twin = self
+            .twins
+            .get(index as usize)
+            .is_some_and(|t| t.swap(false, std::sync::atomic::Ordering::Relaxed));
+        let Some((h_main, h_twin)) = batch.alloc_stage(self, 1 + u32::from(had_twin)) else {
+            if had_twin {
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.make_null(index);
+            return;
+        };
+        null_view(h_main);
+        batch.push_main(self, index, h_main);
+        if had_twin && let Some(ht) = h_twin {
+            null_buffer_view(ht);
+            batch.push_twin(self, self.raw + index, ht);
+        }
+        self.keep(index, None);
+    }
+
+    #[inline]
+    fn clear_twin_into(&self, index: u32, batch: &mut CopyBatch) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some((ht, _)) = batch.alloc_stage(self, 1) {
+                null_buffer_view(ht);
+                batch.push_twin(self, self.raw + index, ht);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
+        }
     }
 
     /// Scans up to `max_scan` placed-texture start addresses in `self.placed`
@@ -3812,6 +3892,69 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
+        self.keep_ref(index, holds.then_some(buffer));
+    }
+
+    /// Batched variant of [`HostHeap::constant_at_known`] that stages both the
+    /// CBV and its raw twin SRV into `BATCH_STAGE` and appends them to `batch`,
+    /// keeping dynamic table copies contiguous without per-CBV `CopyDescriptorsSimple(1)` holes.
+    pub(crate) fn constant_at_known_into(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        offset: u64,
+        size: u32,
+        batch: &mut CopyBatch,
+    ) {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: constant_bytes(size),
+        };
+        let has_twin_slot = index < self.twins.len() as u32;
+        let make_twin = has_twin_slot && desc.SizeInBytes > 0;
+        let clear_twin = has_twin_slot
+            && !make_twin
+            && self.twins[index as usize].swap(false, std::sync::atomic::Ordering::Relaxed);
+        let stage_count = 1 + u32::from(make_twin || clear_twin);
+        let Some((h_main, h_twin)) = batch.alloc_stage(self, stage_count) else {
+            if clear_twin {
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.constant_at_known(index, buffer, gpu, offset, size);
+            return;
+        };
+        // SAFETY: thread-local non-shader-visible staging slot and live buffer.
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&desc), h_main);
+        }
+        batch.push_main(self, index, h_main);
+        if make_twin && let Some(ht) = h_twin {
+            let first = offset / 4;
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: desc.SizeInBytes / 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: thread-local non-shader-visible staging slot and live buffer.
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), ht) };
+            batch.push_twin(self, self.raw + index, ht);
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if clear_twin && let Some(ht) = h_twin {
+            null_buffer_view(ht);
+            batch.push_twin(self, self.raw + index, ht);
+        }
         self.keep_ref(index, holds.then_some(buffer));
     }
 
@@ -7184,17 +7327,18 @@ mod tests {
     }
 }
 
-/// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies for a
-/// dynamic table, flushed as contiguous `CopyDescriptors` runs.
+/// Stack-allocated batch of `(dst_slot, src_handle)` descriptor copies across
+/// dynamic tables of a draw, flushed as contiguous `CopyDescriptors` runs.
 pub(crate) struct CopyBatch {
     main: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
     main_len: usize,
     twins: [(u32, D3D12_CPU_DESCRIPTOR_HANDLE); Self::CAP],
     twin_len: usize,
+    stage_used: u32,
 }
 
 impl CopyBatch {
-    const CAP: usize = 64;
+    const CAP: usize = 256;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -7202,14 +7346,44 @@ impl CopyBatch {
             main_len: 0,
             twins: [(0, D3D12_CPU_DESCRIPTOR_HANDLE::default()); Self::CAP],
             twin_len: 0,
+            stage_used: 0,
         }
+    }
+
+    /// Reserves `count` (1 or 2) temporary CPU-only staging descriptor slots
+    /// from the calling thread's `BATCH_STAGE` heap, flushing `self` first if
+    /// capacity or staging space is exhausted.
+    #[inline]
+    fn alloc_stage(
+        &mut self,
+        heap: &HostHeap,
+        count: u32,
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>)> {
+        debug_assert!(count == 1 || count == 2);
+        if self.main_len == Self::CAP
+            || self.twin_len == Self::CAP
+            || self.stage_used + count > BatchStage::SLOTS
+        {
+            self.flush(heap);
+        }
+        BATCH_STAGE.with(|cell| {
+            let mut stage = cell.borrow_mut();
+            if stage.is_none() {
+                *stage = Some(BatchStage::new()?);
+            }
+            let stage = stage.as_ref()?;
+            let first = self.stage_used;
+            self.stage_used += count;
+            let h0 = stage.handle(first);
+            let h1 = (count == 2).then(|| stage.handle(first + 1));
+            Some((h0, h1))
+        })
     }
 
     #[inline]
     fn push_main(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.main_len == Self::CAP {
-            heap.copy_runs(&self.main[..self.main_len]);
-            self.main_len = 0;
+            self.flush(heap);
         }
         self.main[self.main_len] = (dst, src);
         self.main_len += 1;
@@ -7218,14 +7392,13 @@ impl CopyBatch {
     #[inline]
     fn push_twin(&mut self, heap: &HostHeap, dst: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
         if self.twin_len == Self::CAP {
-            heap.copy_runs(&self.twins[..self.twin_len]);
-            self.twin_len = 0;
+            self.flush(heap);
         }
         self.twins[self.twin_len] = (dst, src);
         self.twin_len += 1;
     }
 
-    fn flush(&mut self, heap: &HostHeap) {
+    pub(crate) fn flush(&mut self, heap: &HostHeap) {
         if self.main_len > 0 {
             heap.copy_runs(&self.main[..self.main_len]);
             self.main_len = 0;
@@ -7234,6 +7407,44 @@ impl CopyBatch {
             heap.copy_runs(&self.twins[..self.twin_len]);
             self.twin_len = 0;
         }
+        self.stage_used = 0;
+    }
+}
+
+struct BatchStage {
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+}
+
+impl BatchStage {
+    const SLOTS: u32 = 512;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        // SAFETY: plain non-shader-visible descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            BATCH_STAGE_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
+            Some(Self { _heap: heap, start, step })
+        }
+    }
+
+    #[inline]
+    fn handle(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 
@@ -7317,17 +7528,23 @@ thread_local! {
     /// readable without borrowing `LIST_VIEWS` so `move_raw` can safely patch unaligned raw twins
     /// built in `make_listed_into` instead of zeroing them to `null_buffer_view`.
     static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static BATCH_STAGE: std::cell::RefCell<Option<BatchStage>> = const { std::cell::RefCell::new(None) };
+    static BATCH_STAGE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// True when `at` belongs to one of this thread's private CPU-only descriptor heaps
-/// (`staged(false, 1)` or `ListViews`), where `move_raw` may safely patch the AMD descriptor.
+/// (`staged(false, 1)`, `ListViews`, or `BatchStage`), where `move_raw` may safely patch the AMD descriptor.
 #[inline]
 fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
         return true;
     }
     let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
-    start != 0 && at.ptr >= start && at.ptr < end
+    if start != 0 && at.ptr >= start && at.ptr < end {
+        return true;
+    }
+    let (b_start, b_end) = BATCH_STAGE_RANGE.with(std::cell::Cell::get);
+    b_start != 0 && at.ptr >= b_start && at.ptr < b_end
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
