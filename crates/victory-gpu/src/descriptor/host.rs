@@ -3616,7 +3616,12 @@ impl HostHeap {
             }
             return;
         }
-        let contiguous = entries.last().expect("non-empty").0 - entries[0].0 + 1 == n as u32
+        let contiguous = entries
+            .last()
+            .expect("non-empty")
+            .0
+            .checked_sub(entries[0].0)
+            .is_some_and(|span| span + 1 == n as u32)
             && entries.windows(2).all(|w| w[1].0 == w[0].0 + 1);
         let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); CopyBatch::CAP];
         for (k, &(_, src)) in entries.iter().enumerate() {

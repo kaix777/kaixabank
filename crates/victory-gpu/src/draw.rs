@@ -4768,7 +4768,7 @@ impl State {
                         host.make_null_into(index, copy_batch);
                         continue;
                     };
-                    let slot = (std::ptr::from_ref(host) as usize, index);
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
                     list.defer_constants(to, address as *const u8, size as usize, slot);
                     let raw_ptr = buffer.as_raw() as usize;
                     let base = if self.scratch_base.0 == raw_ptr {
@@ -4933,7 +4933,7 @@ impl State {
                             host.make_null_into(index, copy_batch);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(host) as usize, index);
+                        let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         let raw_ptr = buffer.as_raw() as usize;
                         let base = if self.scratch_base.0 == raw_ptr {
