@@ -63,7 +63,7 @@
   3. **Escalado y batching en `heap_buffer_pass` / `heap_sync`:** Ampliar el pool `victory-views` en CPUs `>=16` hilos (`4 -> 6` workers en modo no-record) y agrupar copias de descriptores en `HostHeap::mirror` / `put_batch` para reducir `hbp_work` (`mir = 28.91 ms`).
 
 ### Hito 4 — Subasignador D3D12 Unificado por Arenas/Heaps Persistentes (`d3d[alloc] -> ~0 ms`)
-- **Estado:** `[ ] Pendiente`
+- **Estado:** `[x] Completado` (`SHA-256 E94EAA327B8DF1737271CE629FF71600331D1670315BF9A6D43A068A72823782`)
 - **Archivos:** `crates/victory-gpu/src/pool.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/host/upq.rs`, `crates/victory-gpu/src/host/send.rs`
 - **Rediseño arquitectónico:**
   1. **Arena/Ring suballocator D3D12 para buffers de CPU/GPU (`UPLOAD`, `DEFAULT`, `SHARED`):** Reemplazar las llamadas dinámicas a `CreateCommittedResource` + `MakeResident` en `take_chunk`, `take_upload`, `send::memory`, `upq::Slot::bounce`, `RelayFetch::buffer`, `indirect_scratch` y el fallback de `texture::upload` / `prefill_levels` por subasignación (`CreatePlacedResource` sobre `ID3D12Heap` persistentes o sub-rangos dentro de buffers maestros de 64–256 MiB con reciclaje por fence), eliminando los hitches WDDM de `10.74 ms/f` medios y picos `>=50 ms`.
