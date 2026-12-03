@@ -259,7 +259,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
-                        <Button x:Name="BtnMin" Content="—" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0" Margin="0,0,8,0"/>
+                        <Button x:Name="BtnMin" Content="-" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0" Margin="0,0,8,0"/>
                         <Button x:Name="BtnClose" Content="✕" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0"/>
                     </StackPanel>
                 </Grid>
@@ -334,10 +334,10 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                             <TextBlock Text="FSR Sharpness" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbSharp" Height="34" Margin="0,0,0,12" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="0.35 — Balanced (Recommended)"/>
-                                <ComboBoxItem Content="0.50 — Sharp"/>
-                                <ComboBoxItem Content="0.70 — Extra Sharp"/>
-                                <ComboBoxItem Content="0.20 — Soft"/>
+                                <ComboBoxItem Content="0.35 - Balanced (Recommended)"/>
+                                <ComboBoxItem Content="0.50 - Sharp"/>
+                                <ComboBoxItem Content="0.70 - Extra Sharp"/>
+                                <ComboBoxItem Content="0.20 - Soft"/>
                             </ComboBox>
 
                             <TextBlock Text="Frame Generation" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
@@ -518,7 +518,7 @@ $btnClose.Add_Click({
 
 $btnBrowse.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "kaixabank — Select game executable (.exe)"
+    $dlg.Title = "kaixabank - Select game executable (.exe)"
     $dlg.Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*"
     if ($txtExe.Text -and (Test-Path (Split-Path $txtExe.Text -Parent))) {
         $dlg.InitialDirectory = Split-Path $txtExe.Text -Parent
@@ -544,7 +544,7 @@ $btnLogs.Add_Click({
 })
 
 $btnClean.Add_Click({
-    # Clean temporary reports/logs only — NEVER touch cache\ shader cache!
+    # Clean temporary reports/logs only - NEVER touch cache\ shader cache!
     $logsDir = Join-Path $RootDir "logs"
     $removed = 0
     if (Test-Path -LiteralPath $logsDir) {

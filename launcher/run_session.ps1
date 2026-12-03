@@ -76,7 +76,7 @@ try {
                     if (($key.Modifiers -band [ConsoleModifiers]::Control) -and ($key.Key -eq [ConsoleKey]::C)) {
                         $ctrlCPressed = $true
                         Write-Host ""
-                        Write-Host "[kaixabank] Ctrl+C detected — shutting down cleanly..." -ForegroundColor Yellow
+                        Write-Host "[kaixabank] Ctrl+C detected - shutting down cleanly..." -ForegroundColor Yellow
 
                         $signaled = $false
                         for ($try = 0; $try -lt 10; $try++) {
@@ -95,7 +95,7 @@ try {
                         }
 
                         if (-not $proc.WaitForExit(5000)) {
-                            Write-Host "[kaixabank] Shutdown timed out — closing window..." -ForegroundColor DarkYellow
+                            Write-Host "[kaixabank] Shutdown timed out - closing window..." -ForegroundColor DarkYellow
                             try { [void]$proc.CloseMainWindow() } catch {}
                             if (-not $proc.WaitForExit(1000)) {
                                 try { $proc.Kill() } catch {}
@@ -169,7 +169,7 @@ if (Test-Path -LiteralPath $logPath -PathType Leaf) {
 $canWarm = (Test-Path -LiteralPath $earlyPipelinesPath -PathType Leaf) -and (Test-Path -LiteralPath $knownPipelinesPath -PathType Leaf)
 if ($reasons.Count -gt 0 -and $canWarm) {
     $why = $reasons -join ", "
-    Write-Host "[kaixabank] New shaders detected ($why) — running auto-warm (--used --jobs 8)..." -ForegroundColor Yellow
+    Write-Host "[kaixabank] New shaders detected ($why) - running auto-warm (--used --jobs 8)..." -ForegroundColor Yellow
     $env:VICTORY_CACHE_DIR = Join-Path $RootDir "cache"
     $env:VICTORY_DATA_DIR = Join-Path $RootDir "data"
     $env:VICTORY_SCALAR_SPLITS = "0"
@@ -188,7 +188,7 @@ if ($reasons.Count -gt 0 -and $canWarm) {
 } elseif ($reasons.Count -gt 0) {
     Write-Host "[kaixabank] New pipelines detected, waiting for initial cache before warming." -ForegroundColor DarkGray
 } else {
-    Write-Host "[kaixabank] No new shaders — skipping auto-warm." -ForegroundColor DarkGray
+    Write-Host "[kaixabank] No new shaders - skipping auto-warm." -ForegroundColor DarkGray
 }
 
 if ($exitCode -ne 0 -and -not $ctrlCPressed) {
