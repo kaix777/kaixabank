@@ -9,12 +9,17 @@
 
 # Build output
 /target/
+target/
 /tests/fixtures/*/target/
 
-# Local configuration (contains paths to YOUR files)
+# Local configuration & agent context (contains paths/notes for YOUR machine)
 /victory.toml
+AGENTS.md
+QWEN.md
+config.bat
 
-# Places people tend to drop data into. Keep data outside the repo instead.
+# External references & runtime directories (must stay outside repo)
+_references/
 /game/
 /games/
 /assets/
@@ -23,7 +28,31 @@
 /dumps/
 /extracted/
 /cache/
+cache/
+/logs/
+logs/
+/fidelityfx/
 /out/
+
+# Logs and temporary debug/audit scripts
+*.log
+last_run.log
+bug_report_*.txt
+output.txt
+*.dmp
+*.tmp
+*.bak
+*.orig
+audit_*.py
+parse_*.py
+highway_*.py
+inspect_*.py
+analyze_log*.py
+focus_hwy.py
+dump_hwy_targets.py
+phase2_summary.py
+sample_lines.py
+find_extra_tags.py
 
 # Executables, libraries, symbols
 *.exe

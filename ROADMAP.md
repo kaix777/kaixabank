@@ -4,7 +4,7 @@
 
 ---
 
-## Diagnóstico base medido (`RAZDA4A-XEN-run/logs/last_run.log` — 50,746 líneas, 139 ventanas activas, 11 ventanas de autopista `draws >= 9000`)
+## Diagnóstico base medido (`logs/last_run.log` — 50,746 líneas, 139 ventanas activas, 11 ventanas de autopista `draws >= 9000`)
 
 | Métrica | Activo (`draws >= 2500`) | Autopista (`draws >= 9000`) | Meta objetivo |
 |---|---|---|---|
@@ -18,7 +18,7 @@
 | **`relay_wait` / `land` (`fetch`)** | `13.11 ms` / `18.71 ms` (`15.58 ms`) | `15.56 ms` / `20.42 ms` (`17.19 ms`) | **Solapado / `<4 ms` espera** |
 | **Streaming texturas (`texlate`)** | `written->shown = 85 ms` (`after wait = 30,985 ms`) | `tex_due = 1,372`, `tex_wait = 37,784`, `420,835` unmapped | **Texturas nítidas al instante** |
 
-### Muros reales detectados en código (`crates/*` + `_references/2026.10-GDKX-10.0.26100.9661`)
+### Muros reales detectados en código (`crates/*` + auditoría externa de solo lectura)
 1. **Muro A — Techo de CPU y hambre de GPU:**
    - **Descriptores en `victory-thin` (`draw.rs`, `descriptor/host.rs`):** `fresh_tables` usa `(table_va, n, hash)` como clave, fallando el `58.7%` de tablas (`17,491 misses/f` en autopista) cuando el juego rota direcciones virtuales en su ring de descriptores; además las entradas `UAV`/no-SRV saltan cachés en `table_entry`, `fresh_hit` re-verifica todo ante cambios de `write_epoch`, y el path de CBVs inline (`PORT_CBV=0`) intercala `CopyDescriptorsSimple(1)` rompiendo `CopyBatch` (`11,693` llamadas COM/f).
    - **Streaming O(N) y sondeos ciegos (`draw.rs`, `descriptor/host.rs`):** `TextureQueue::all_due_and_census` escanea linealmente `37,784` entradas en un `BTreeMap` cada pasada; `heap_textures` realiza `5,942` iteraciones bloqueando/soltando `self.textures` por ranura para subir solo `139` texturas (`2.3%`), acumulando `420,835` pases sobre memoria sin mapear; `heap_buffer_pass` corre en solo 4 hilos `victory-views` haciendo `CopyDescriptorsSimple(1)`.
@@ -76,4 +76,10 @@
   2. **Refinamiento fino en `fetchguard` (`host/fetchguard.rs`):** Mantener la comprobación sobre las piezas reales devueltas por `differs` y evitar que escrituras puntuales en un heap de 174 MB bloqueen la cola de copia para piezas disjuntas.
   3. **Seguimiento sub-página en `Shadow::copy_stale` (`shadow.rs`) y consolidación de `submit_with` (`host.rs`):** Rastrear bloques de 4 KiB / intervalos exactos en vistas desalineadas a 64 KiB (`4,400+` copias frontera/frame) y compartir el snapshot de `line.written` / rangos entre `card_steps` y `late_blocked` en `submit_with` junto a `copy_mapped` paralelo en `run_deferred`.
 
-> **Hotfix post-Hito 5 (Bloque 29):** Corregida la fuga total de descriptores dinámicos introducida en Hito 1 (`7fa355e`) al pasar `&HostHeap` en vez de `&Heap` a `State::alloc_dynamic` (`draw.rs`), que causaba pantalla blanca al entrar al mundo (`n=128`, `12 draws/frame`), y limpiados los 2 warnings `dead_code` de `victory-shader` (`lower` / `lower_counted` en `lower.rs`).
+> **Post-Hito 5 — Hotfixes críticos completados (Bloques 29 y 30):**
+> - **Bloque 29 (`0358e7f`):** Corregida la fuga total de descriptores dinámicos introducida en Hito 1 (`7fa355e`) al pasar `&HostHeap` en vez de `&Heap` a `State::alloc_dynamic` (`draw.rs`), que causaba pantalla blanca al entrar al mundo (`n=128`, `12 draws/frame`), y limpiados los 2 warnings `dead_code` de `victory-shader` (`lower` / `lower_counted` en `lower.rs`).
+> - **Bloque 30 (`725315c`):** Corregida la regresión GPU 10x tras Hitos 1–5 (`gpu[work]=363–1158 ms`): en `draw.rs` (`State::tables`), `list.defer_constants` aún recibía `&HostHeap` en vez de `&Heap` rompiendo el 100% de `FillTo::Slot`; y en `pool.rs` (`pool::buffer`), las piezas recicladas de `Upload`/`Shared`/`MappedCard` ahora se inicializan a cero y quedan protegidas por fence GPU (`BUFFER_REST = 1000 ms`, `FINISHED` watermark), mientras `BufferClass::CardUav` vuelve a `CreateCommittedResource` OS-zeroed.
+
+## Próximos pasos (Post-Bloque 30)
+- [ ] Re-medición completa en autopista y ciudad tras `725315c` (Bloques 29–30) para validar las metas de `draw_bind`, `PHASE2_SUB`, `d3d[alloc]`, `relay_wait` y `texlate` sobre la línea base del Bloque 23.
+- [ ] Evaluación del cuello residual de `victory-thin` / `async_submit` en escenas `>= 9000` draws una vez confirmada la estabilidad de los Hitos 1–5.
