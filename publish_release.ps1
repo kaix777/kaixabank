@@ -39,12 +39,60 @@ function Invoke-Checked {
     }
 }
 
+function Build-Launcher {
+    param(
+        [Parameter(Mandatory = $true)][string]$DistDir
+    )
+
+    $launcherManifest = Join-Path $repoRoot "launcher\app\Cargo.toml"
+    if (-not (Test-Path -LiteralPath $launcherManifest -PathType Leaf)) {
+        throw "Launcher manifest not found: $launcherManifest"
+    }
+
+    Write-Host "[Build] Compiling kaixabank-launcher.exe (portable x86-64 WebView2 GUI)..." -ForegroundColor Yellow
+    $prevRustFlags = $env:RUSTFLAGS
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    try {
+        Push-Location $repoRoot
+        try {
+            Invoke-Checked -FilePath "cargo" -Arguments @(
+                "build", "--release", "--offline", "--locked", "--manifest-path", $launcherManifest
+            )
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        if ($null -ne $prevRustFlags) {
+            $env:RUSTFLAGS = $prevRustFlags
+        }
+    }
+
+    $launcherTarget = if ($env:CARGO_TARGET_DIR) {
+        Join-Path $env:CARGO_TARGET_DIR "release\kaixabank-launcher.exe"
+    } else {
+        Join-Path $repoRoot "launcher\app\target\release\kaixabank-launcher.exe"
+    }
+    if (-not (Test-Path -LiteralPath $launcherTarget -PathType Leaf)) {
+        throw "Built launcher not found: $launcherTarget"
+    }
+
+    $stagedLauncher = Join-Path $DistDir "kaixabank-launcher.exe"
+    Copy-Item -LiteralPath $launcherTarget -Destination $stagedLauncher -Force
+    $launcherHash = (Get-FileHash -LiteralPath $stagedLauncher -Algorithm SHA256).Hash
+    Write-Host ("[OK] Built kaixabank-launcher.exe (SHA-256: {0})" -f $launcherHash) -ForegroundColor Green
+    return [PSCustomObject]@{
+        Path = $stagedLauncher
+        Hash = $launcherHash
+    }
+}
+
 function Build-And-Package {
     param(
         [Parameter(Mandatory = $true)][string]$ArchLabel,
         [Parameter(Mandatory = $true)][string]$RustFlagsValue,
         [Parameter(Mandatory = $true)][string]$DistDir,
-        [Parameter(Mandatory = $true)][string]$TargetDir
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)]$LauncherInfo
     )
 
     $stageDir = Join-Path $DistDir ("stage-" + $ArchLabel)
@@ -81,6 +129,8 @@ function Build-And-Package {
     $destExe = Join-Path $stageDir "kaixabank.exe"
     Copy-Item -LiteralPath $builtExe -Destination $destExe -Force
     $exeHash = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash
+
+    Copy-Item -LiteralPath $LauncherInfo.Path -Destination (Join-Path $stageDir "kaixabank-launcher.exe") -Force
 
     # Strictly copy ONLY redistributable kaixabank files (no game files, data/, cache/, logs/, or DLLs).
     $launcherFiles = @(
@@ -137,7 +187,8 @@ function Build-And-Package {
 function Get-ReleaseNotes {
     param(
         [Parameter(Mandatory = $true)][string]$TagName,
-        [Parameter(Mandatory = $true)]$Packages
+        [Parameter(Mandatory = $true)]$Packages,
+        [Parameter(Mandatory = $true)]$LauncherInfo
     )
 
     $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
@@ -161,13 +212,14 @@ function Get-ReleaseNotes {
     [void]$sb.AppendLine("## kaixabank $TagName")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("### Packages")
-    [void]$sb.AppendLine('- **`kaixabank-win64-znver4.zip`** — Optimized for **AMD Ryzen 7000 / 9000 (`znver4` / AVX-512)** CPUs (e.g. Ryzen 7 7800X3D).')
-    [void]$sb.AppendLine('- **`kaixabank-win64-generic.zip`** — Portable **`x86-64-v3` (AVX2)** build for Zen 2 / Zen 3 and Intel CPUs without AVX-512.')
+    [void]$sb.AppendLine('- **`kaixabank-win64-znver4.zip`** — Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), `kaixabank.exe` optimized for **AMD Ryzen 7000 / 9000 (`znver4` / AVX-512)**, `presets/`, and fallback `.bat` scripts.')
+    [void]$sb.AppendLine('- **`kaixabank-win64-generic.zip`** — Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), portable **`x86-64-v3` (AVX2)** `kaixabank.exe` for Zen 2 / Zen 3 and Intel CPUs without AVX-512, `presets/`, and fallback `.bat` scripts.')
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("> **Zero-Asset Policy:** These archives contain only `kaixabank.exe`, the `kaixabank Launcher.bat` suite, `presets/`, `README.md`, and `LICENSE`. No game files, caches, logs, or proprietary DLLs are included.")
+    [void]$sb.AppendLine("> **Zero-Asset Policy:** These archives contain only `kaixabank-launcher.exe`, `kaixabank.exe`, `presets/`, fallback launcher scripts, `README.md`, and `LICENSE`. No game files, caches, logs, or proprietary DLLs are included.")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("### Checksums (SHA-256)")
     [void]$sb.AppendLine('```text')
+    [void]$sb.AppendLine(("{0}  kaixabank-launcher.exe" -f $LauncherInfo.Hash))
     foreach ($p in $Packages) {
         [void]$sb.AppendLine(("{0}  {1}" -f $p.ZipHash, $p.ZipName))
         [void]$sb.AppendLine(("{0}  kaixabank.exe ({1})" -f $p.ExeHash, $p.Arch))
@@ -212,23 +264,24 @@ if (-not (Test-Path -LiteralPath $distDir)) {
 }
 
 Write-Host "[3/4] Building and packaging release archives..." -ForegroundColor Yellow
+$launcherInfo = Build-Launcher -DistDir $distDir
 $packages = New-Object System.Collections.Generic.List[object]
 if ($Targets -in @("all", "znver4")) {
-    $packages.Add((Build-And-Package -ArchLabel "znver4" -RustFlagsValue "-C target-cpu=znver4" -DistDir $distDir -TargetDir $targetDir))
+    $packages.Add((Build-And-Package -ArchLabel "znver4" -RustFlagsValue "-C target-cpu=znver4" -DistDir $distDir -TargetDir $targetDir -LauncherInfo $launcherInfo))
 }
 if ($Targets -in @("all", "generic")) {
-    $packages.Add((Build-And-Package -ArchLabel "generic" -RustFlagsValue "-C target-cpu=x86-64-v3" -DistDir $distDir -TargetDir $targetDir))
+    $packages.Add((Build-And-Package -ArchLabel "generic" -RustFlagsValue "-C target-cpu=x86-64-v3" -DistDir $distDir -TargetDir $targetDir -LauncherInfo $launcherInfo))
 }
 
-$sumsLines = foreach ($p in $packages) {
+$sumsLines = @("{0}  kaixabank-launcher.exe" -f $launcherInfo.Hash) + @(foreach ($p in $packages) {
     "{0}  {1}" -f $p.ZipHash, $p.ZipName
     "{0}  kaixabank.exe ({1})" -f $p.ExeHash, $p.Arch
-}
+})
 $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 [System.IO.File]::WriteAllText($sumsPath, (($sumsLines -join "`r`n") + "`r`n"), $utf8NoBom)
 
 $notesPath = Join-Path $distDir "RELEASE_NOTES.md"
-$notesText = Get-ReleaseNotes -TagName $Tag -Packages $packages
+$notesText = Get-ReleaseNotes -TagName $Tag -Packages $packages -LauncherInfo $launcherInfo
 [System.IO.File]::WriteAllText($notesPath, $notesText, $utf8NoBom)
 
 $releaseTitle = if ($Title) { $Title } else { "kaixabank $Tag" }
