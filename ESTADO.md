@@ -17,7 +17,7 @@
 | Replacement Shaders & Lighting (`shader_replace.rs`, `shaders/replace/`) | Verified | Parameterized `HEAP_END`/`TITLE_END`/`HEAP_VIEW` across 86 HLSL/HLSLI sources; `build.rs` compiles `2M` (`2097151u`/`1703934u`/`1703935u`) + `1M` `portable/` DXIL sets selected automatically by heap limit |
 | Wave32/Wave64 (`larp-shader`, `host.rs`) | Verified | RDNA 3 `WaveLaneCountMax=64` preserved; `emit/mod.rs` + `lower.rs::half_sum` retry `without_early_outs`/`without_skips`/`widen` on Wave64 when `needs_every_lane` triggers (`b22a16a178976e1b`) |
 | Gimzzy Optimizations | Verified | `LARP_DSP_GAIN`, `LARP_DSP_CONVOLVE`, `LARP_PIPELINE_WAIT=0` (`shader_wait = skip`) + 90 s timeout, `LARP_PIPELINE_WORKERS=6`, `LARP_KEYBOARD`, `LARP_MOUSE_SENS`, `options.ini` |
-| AMD PSO Cache (`make.rs`, `blobs.rs`) | Verified | On-demand default (`LARP_PREWARM_ALL=0`), `>5s` slow-PSO telemetry, 6-worker RDNA concurrency cap, `WAITERS`-gated condvar, 16-way sharded blob queue, cached `00..ff` dirs, idle-only/exit `created` flushes |
+| AMD PSO Cache (`make.rs`, `blobs.rs`) | Verified | On-demand default (`LARP_PREWARM_ALL=0`), `>5s` slow-PSO telemetry, 6-worker RDNA cap, `LARP_PIPELINE_WAIT=0` async `16 ms` wait (no title-thread `make_here`), `wait_lasting` kept for `p.lasting()` |
 | Clean Shutdown (`lifecycle.rs`) | Verified | `install_console_shutdown()` handles `Ctrl+C` & `Local\KAIXABANK_STOP_<pid>` |
 | Launcher (`kaixabank-launcher.exe`) | Verified | Standalone WebView2 GUI (`v1.0`), 100% English, pure ASCII `.ps1`, UTF-8 no-BOM CRLF `.bat` |
 | Asset Policy & Agility SDK | Verified | `cargo xtask policy` & `cargo xtask agility` (`1.620.2`) pass cleanly |

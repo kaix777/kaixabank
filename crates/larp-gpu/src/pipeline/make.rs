@@ -304,6 +304,12 @@ fn notify_waiters() {
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
+/// Reduced per-frame wait budget when `LARP_PIPELINE_WAIT=0` (`skip`) is active.
+const WAIT_BUDGET_SKIP: Duration = Duration::from_millis(16);
+
+fn frame_wait_budget(skip: bool) -> Duration {
+    if skip { WAIT_BUDGET_SKIP } else { WAIT_BUDGET }
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -355,9 +361,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let on = !pipeline_wait_skip() && HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
+            skip = pipeline_wait_skip(),
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
@@ -1130,6 +1137,8 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// "2504 ms waiting for pipelines" in each such frame).
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
+    let skip = pipeline_wait_skip();
+    let budget = frame_wait_budget(skip);
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -1138,7 +1147,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1);
         spent.1 += left;
         left
     };
@@ -1146,9 +1155,9 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    // (A graphics pipeline takes a driver well under the budget mostly;
-    // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
+    // Under `LARP_PIPELINE_WAIT=0` (`skip`), never block the title thread in `make_here`:
+    // let the background worker pool compile non-lasting pipelines cleanly.
+    if !skip && !p.computes() && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
@@ -1373,7 +1382,7 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all};
+    use super::{Duration, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all};
 
     #[test]
     fn pipeline_wait_env_parses_skip_values() {
@@ -1381,6 +1390,13 @@ mod tests {
         assert!(parse_pipeline_wait_skip("skip"));
         assert!(parse_pipeline_wait_skip("off"));
         assert!(!parse_pipeline_wait_skip("1"));
+    }
+
+    #[test]
+    fn pipeline_wait_budget_drops_to_16ms_when_skipping() {
+        assert_eq!(frame_wait_budget(true), Duration::from_millis(16));
+        assert_eq!(frame_wait_budget(true), WAIT_BUDGET_SKIP);
+        assert_eq!(frame_wait_budget(false), WAIT_BUDGET);
     }
 
     #[test]
