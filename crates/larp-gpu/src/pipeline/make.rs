@@ -631,6 +631,7 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 ///   streams in) still finds some, and frames are held for no more than a
 ///   quarter of any long stretch.
 const LASTING_BANK: Duration = Duration::from_secs(8);
+const LASTING_BANK_SKIP: Duration = Duration::from_millis(250);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
@@ -697,6 +698,15 @@ pub(crate) fn making_now() -> u64 {
 
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
+const LASTING_FRAME_SKIP: Duration = Duration::from_millis(100);
+
+fn lasting_limits(skip: bool) -> (Duration, Duration) {
+    if skip {
+        (LASTING_FRAME_SKIP, LASTING_BANK_SKIP)
+    } else {
+        (LASTING_FRAME, LASTING_BANK)
+    }
+}
 
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
@@ -707,6 +717,8 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
+    let skip = pipeline_wait_skip();
+    let (frame_limit, bank_limit) = lasting_limits(skip);
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -725,10 +737,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
             (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
         }
         let now = Instant::now();
-        let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
-        let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
+        let (banked, at) = spent.bank.unwrap_or((bank_limit, now));
+        let room = (banked + now.duration_since(at) / 4).min(bank_limit);
         spent.bank = Some((room, now));
-        let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
+        let left = frame_limit.saturating_sub(spent.frame_spent).min(room);
         spent.frame_spent += left;
         if let Some((banked, _)) = spent.bank.as_mut() {
             *banked = banked.saturating_sub(left);
@@ -739,7 +751,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !skip && !p.computes() && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -752,7 +764,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
             spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
         }
         if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = (*banked + (left - waited)).min(LASTING_BANK);
+            *banked = (*banked + (left - waited)).min(bank_limit);
         }
     }
     let kept = p.made.get().is_some();
@@ -838,7 +850,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if prewarm_all_enabled() {
+    if prewarm_all_enabled() || p.lasting() {
         queue(&p);
     }
     p
@@ -1382,7 +1394,10 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all};
+    use super::{
+        Duration, LASTING_BANK, LASTING_FRAME, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, lasting_limits,
+        parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all,
+    };
 
     #[test]
     fn pipeline_wait_env_parses_skip_values() {
@@ -1397,6 +1412,8 @@ mod tests {
         assert_eq!(frame_wait_budget(true), Duration::from_millis(16));
         assert_eq!(frame_wait_budget(true), WAIT_BUDGET_SKIP);
         assert_eq!(frame_wait_budget(false), WAIT_BUDGET);
+        assert_eq!(lasting_limits(true), (Duration::from_millis(100), Duration::from_millis(250)));
+        assert_eq!(lasting_limits(false), (LASTING_FRAME, LASTING_BANK));
     }
 
     #[test]
