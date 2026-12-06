@@ -17,12 +17,12 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 
 ### 3. Ported `Gimzzy-Larp` Optimizations & Clean Shutdown
 - **`crates/larp-hle/src/modules/dsp.rs`:** Added `LARP_DSP_GAIN` (clipping-free default `1.0`) and `LARP_DSP_CONVOLVE` (`0|1`) controls.
-- **`crates/larp-gpu/src/pipeline/make.rs` & `blobs.rs` (AMD ~50k PSO Wall Fix):** Reduced default AMD RDNA compiler concurrency from 12 to **6 threads** (`LARP_PIPELINE_WORKERS`), guarded `DONE` condvar wakeups behind `WAITERS`, sharded `QUEUED` 16 ways, cached `00..ff` shard directories (`SHARD_DIRS`), and deferred periodic `created-pipelines.bin` / `created-shaders.bin` saves until the blob writer queue is idle (120 s interval) or at shutdown (`Ctrl+C`), while setting `LARP_PIPELINE_WAIT=0` (`shader_wait = skip`) by default in `options.ini` and both `presets/*.bat`.
+- **`crates/larp-gpu/src/pipeline/make.rs` & `blobs.rs` (AMD ~50k PSO Wall Fix + Slow PSO Telemetry):** Defaulted to on-demand pipeline compilation (`LARP_PREWARM_ALL=0`) so 84k unused permutations are no longer queued in the background at startup, added automatic warning logs for any pipeline taking `>5s` (hash + stage kind + shader hashes + elapsed time), reduced default AMD RDNA compiler concurrency to **6 threads** (`LARP_PIPELINE_WORKERS`), guarded `DONE` condvar wakeups behind `WAITERS`, sharded `QUEUED` 16 ways, cached `00..ff` shard directories (`SHARD_DIRS`), deferred `created-pipelines.bin` / `created-shaders.bin` saves until idle or shutdown (`Ctrl+C`), and set `LARP_PIPELINE_WAIT=0` (`shader_wait = skip`) in `options.ini` and both `presets/*.bat`.
 - **`crates/larp-hle/src/modules/gameinput/mnk.rs`:** Added `LARP_KEYBOARD=0|1` toggle and `LARP_MOUSE_SENS` sensitivity multiplier.
 - **`crates/larp-hle/src/modules/lifecycle.rs`:** Ported `install_console_shutdown()` (`Ctrl+C` + `Local\KAIXABANK_STOP_<pid>`) so pipeline caches flush cleanly when stopped from console or `kaixabank-launcher.exe`.
 
 ### 4. English UX, Dual Profiles, & Build/Release Scripts
-- Updated `presets/1_RX_7800_XT.bat` (`series-s` `1920x1080`, native FSR + FG, `LARP_RAY_TRACING=0`), `presets/2_Xbox_Series_X.bat` (`series-x`, `LARP_RAY_TRACING=1`), `options.ini`, `bindings.ini`, `launcher/kaixabank.bat` (launches `kaixabank-launcher.exe`), `launcher/run_session.ps1`, `build_and_sync.ps1`, `publish_release.ps1`, and `kaixabank-launcher.exe` (`v1.0`, 100% English, pure ASCII `.ps1`, UTF-8 no-BOM CRLF `.bat`).
+- Updated `presets/1_RX_7800_XT.bat` (`series-s` `1920x1080`, native FSR + FG, `LARP_RAY_TRACING=1` for RTGI lighting), `presets/2_Xbox_Series_X.bat` (`series-x`, `LARP_RAY_TRACING=1`), `options.ini`, `bindings.ini`, `launcher/kaixabank.bat` (launches `kaixabank-launcher.exe`), `launcher/run_session.ps1`, `build_and_sync.ps1`, `publish_release.ps1`, and `kaixabank-launcher.exe` (`v1.0`, 100% English, pure ASCII `.ps1`, UTF-8 no-BOM CRLF `.bat`).
 
 ---
 

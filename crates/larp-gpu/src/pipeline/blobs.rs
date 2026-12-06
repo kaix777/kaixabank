@@ -490,7 +490,17 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let elapsed = created.elapsed();
+                    if elapsed >= Duration::from_secs(5) {
+                        tracing::warn!(
+                            pipeline = name,
+                            kind = KINDS[kind],
+                            shaders = %label_now(),
+                            s = format_args!("{:.2}", elapsed.as_secs_f64()),
+                            "pipeline: slow cached blob load (>5s)"
+                        );
+                    }
+                    COUNTS.with_blob[kind].add(elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -531,11 +541,23 @@ pub(crate) fn pipeline(
         }
     };
     let created = Instant::now();
-    let pso = {
+    let made = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let elapsed = created.elapsed();
+    if elapsed >= Duration::from_secs(5) {
+        tracing::warn!(
+            pipeline = name,
+            kind = KINDS[kind],
+            shaders = %label_now(),
+            s = format_args!("{:.2}", elapsed.as_secs_f64()),
+            ok = made.is_ok(),
+            "pipeline: slow driver compilation (>5s)"
+        );
+    }
+    let pso = made?;
+    COUNTS.without[kind].add(elapsed);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

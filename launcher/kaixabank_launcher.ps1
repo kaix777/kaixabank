@@ -284,7 +284,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                                         <TextBlock Text="RECOMMENDED" FontSize="9.5" FontWeight="Bold" Foreground="#7CF3FF"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="1920x1080 | Series S | Native AMD RDNA 3 | FSR + FG | RT OFF"
+                                <TextBlock Text="1920x1080 | Series S | Native AMD RDNA 3 | FSR + FG | RT ON"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>

@@ -18,7 +18,7 @@ High-performance Windows 11 D3D12 translation runtime (`kaixabank.exe`) and nati
    - Clean `LARP_RAY_TRACING=0|1` toggle (and `ray_tracing = on|off` in `options.ini`) between Series S performance mode and Series X fidelity mode.
 3. **Ported `Gimzzy-Larp` Optimizations & Clean Shutdown:**
    - Audio DSP clipping & reverb controls: `LARP_DSP_GAIN=1` default (prevents TV/phone audio clipping) and `LARP_DSP_CONVOLVE=0|1`.
-   - Pipeline wait control (`LARP_PIPELINE_WAIT=0` / `shader_wait = skip` by default in `options.ini` and both presets) + 90-second stall guard so you can enter the game immediately without blocking on 83k+ pipelines.
+   - Pipeline wait control (`LARP_PIPELINE_WAIT=0` / `shader_wait = skip` by default in `options.ini` and both presets), automatic `>5s` slow PSO driver compilation logging (hash + kind + shaders + elapsed time), and on-demand PSO compilation (`LARP_PREWARM_ALL=0` by default) to avoid queuing 84k+ unused background pipelines at startup.
    - **AMD ~50k PSO Wall Fix (`make.rs`, `blobs.rs`):** Capped default RDNA compiler concurrency at **6 threads** (`LARP_PIPELINE_WORKERS=6`) to prevent Adrenalin compiler contention past ~50k PSOs, gated `DONE` condvar wakeups on active waiters, sharded the pending blob map 16 ways, cached `00..ff` blob shard directories, and deferred heavy `created-pipelines.bin` / `created-shaders.bin` flushes until the blob writer queue is idle or at clean shutdown (`Ctrl+C`).
    - Keyboard & sensitivity controls (`LARP_KEYBOARD=0|1`, `LARP_MOUSE_SENS=<float>`) alongside `bindings.ini` (`LARP_MNK_BINDINGS`).
    - Clean shutdown via `Ctrl+C` and `Local\KAIXABANK_STOP_<pid>` (`install_console_shutdown`) to flush pipeline caches on exit.
@@ -29,7 +29,7 @@ High-performance Windows 11 D3D12 translation runtime (`kaixabank.exe`) and nati
 
 | Profile | Console Mode | Resolution | Upscaler & FG | Ray Tracing | Target |
 |---|---|---|---|---|---|
-| **`1_RX_7800_XT.bat`** | `series-s` | `1920x1080` | Native AMD FSR + FSR FG | `LARP_RAY_TRACING=0` (`OFF`) | Maximum fluid 30+ FPS & low VRAM in dense city/highway |
+| **`1_RX_7800_XT.bat`** | `series-s` | `1920x1080` | Native AMD FSR + FSR FG | `LARP_RAY_TRACING=1` (`ON`) | Maximum fluid FPS & RTGI lighting in dense city/highway |
 | **`2_Xbox_Series_X.bat`** | `series-x` | `1920x1080` | Native AMD FSR + FSR FG | `LARP_RAY_TRACING=1` (`ON`) | Full Xbox Series X visual fidelity with RT enabled |
 
 Every setting can also be customized without touching `.bat` files in `options.ini` (`frame_rate`, `resolution`, `ray_tracing`, `stream_budget`, `recording_threads`, `audio_gain`, `audio_reverb`, `keyboard`, `mouse_sensitivity`, `shader_wait`).
@@ -50,7 +50,7 @@ Every setting can also be customized without touching `.bat` files in `options.i
 - `LARP_GAME_DIR`, `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_FSR_PATH`, `LARP_SHADER_REPLACE`, `LARP_MNK_BINDINGS`
 - `LARP_RESOLUTION` (`1920x1080`, `2560x1440`, `3840x2160`), `LARP_FRAME_RATE` (`30`, `40`, `60`), `LARP_RAY_TRACING` (`0` / `1`)
 - `LARP_UPSCALER` (`fsr` / `off`), `LARP_UPSCALER_SCALE`, `LARP_SHARPENING`, `LARP_FRAME_GENERATOR` (`fsr`), `LARP_FRAME_GENERATION` (`0`..`2`)
-- `LARP_DSP_GAIN` (`1`), `LARP_DSP_CONVOLVE` (`1` / `0`), `LARP_PIPELINE_WAIT` (`0` / `1`), `LARP_PIPELINE_WORKERS` (`6`), `LARP_SUBRENDER_WORKERS` (`8`), `LARP_KEYBOARD` (`1` / `0`), `LARP_MOUSE_SENS` (`1.0`), `LARP_HOST_MAX_WAVE` (`32` / `64`), `LARP_SKIP_PIPELINES` (`240cb516c1af0bc3`), `LARP_LOG`
+- `LARP_DSP_GAIN` (`1`), `LARP_DSP_CONVOLVE` (`1` / `0`), `LARP_PIPELINE_WAIT` (`0` / `1`), `LARP_PIPELINE_WORKERS` (`6`), `LARP_PREWARM_ALL` (`0` / `1`), `LARP_SUBRENDER_WORKERS` (`8`), `LARP_KEYBOARD` (`1` / `0`), `LARP_MOUSE_SENS` (`1.0`), `LARP_HOST_MAX_WAVE` (`32` / `64`), `LARP_SKIP_PIPELINES` (`240cb516c1af0bc3`), `LARP_LOG`
 
 ---
 

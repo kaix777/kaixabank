@@ -340,13 +340,13 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
             <span class="card-pill">AMD Native</span>
           </div>
           <div class="card-desc">
-            Tuned for Ryzen 7 7800X3D &amp; RX 7800 XT 16 GB with native AMD RDNA 3 path, FSR + FG, and RT OFF.
+            Tuned for Ryzen 7 7800X3D &amp; RX 7800 XT 16 GB with native AMD RDNA 3 path, FSR + FG, and RTGI ON.
           </div>
           <div class="badges">
             <span class="badge">1920x1080</span>
             <span class="badge">series-s</span>
             <span class="badge">FSR + FG</span>
-            <span class="badge">RT OFF</span>
+            <span class="badge">RT ON</span>
           </div>
         </div>
 
