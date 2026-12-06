@@ -1,6 +1,28 @@
 # Changelog
 
-All notable architectural milestones and optimization blocks for the **`kaixabank`** (`win11-7800xt-opt`) branch are documented below. Detailed per-session telemetry logs and commit-level diagnostics live in [`ESTADO.md`](ESTADO.md).
+All notable architectural milestones and optimization blocks for **`kaixabank`** are documented below. Detailed status and verification telemetry live in [`ESTADO.md`](ESTADO.md).
+
+---
+
+## v1.0 (AMD Edition) — Architecture Migration & Native RDNA 3 Port
+
+### 1. New `larp` Architecture & Shader Pipeline (`crates/larp-*`, `apps/larp`, `shaders/replace/`)
+- Replaced legacy `victory-*` runtime crates with the modern `larp` stack (`larp-core`, `larp-pe`, `larp-loader`, `larp-hle`, `larp-gpu` backed by `D3D12MA`, `larp-shader` with `by_hash` lowering, `larp-formats`, `larp-pipeline`, `larp-game`, `larp-tracy`).
+- Integrated replacement HLSL shader sources in `shaders/replace/` (compiled to `target/shader-replace/` by `apps/larp/build.rs` using Windows SDK `dxc.exe`) and updated `xtask/src/policy.rs` + `xtask/src/agility.rs` + `xtask/src/switches.rs` so zero-asset verification and Agility SDK `1.620.2` packaging remain automatic.
+
+### 2. 100% Native AMD RDNA 3 Path (`Ryzen 7 7800X3D + Radeon RX 7800 XT`)
+- **`crates/larp-gpu/src/host.rs`:** Added `IDXGIFactory6::EnumAdapterByGpuPreference(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)` selection so discrete RX 7800 XT always wins over Ryzen 7000 integrated RDNA 2 graphics, plus `is_nvidia_adapter()` / `is_amd_adapter()` telemetry and `LARP_HOST_MAX_WAVE` Wave32/Wave64 override support.
+- **NVIDIA Decoupling:** Bypassed `nvprofile.rs`, `aftermath.rs`, `streamline.rs`, `reflex.rs`, and NGX (`dlss.rs` / `dlssfg.rs` / `apps/larp/src/run.rs`) cleanly whenever the active D3D12 adapter `VendorId != 0x10DE`, defaulting directly to native AMD FidelityFX (`ffx.rs` / `fsr.rs` / `fsrfg.rs`).
+- **Ray Tracing Toggle & TDR Hardening (`rt.rs`, `bvh.rs`):** Added clean `LARP_RAY_TRACING=0|1` runtime switching (and `ray_tracing = on|off` in `options.ini`) plus explicit intra-batch UAV barriers before `TOP_LEVEL` BVH builds in `record_jobs` to prevent BLAS/TLAS synchronization TDRs on AMD Adrenalin.
+
+### 3. Ported `Gimzzy-Larp` Optimizations & Clean Shutdown
+- **`crates/larp-hle/src/modules/dsp.rs`:** Added `LARP_DSP_GAIN` (clipping-free default `1.0`) and `LARP_DSP_CONVOLVE` (`0|1`) controls.
+- **`crates/larp-gpu/src/pipeline/make.rs`:** Added `LARP_PIPELINE_WAIT=0|1` skip mode and a 90-second stall escape guard on menu/phase pipeline waits.
+- **`crates/larp-hle/src/modules/gameinput/mnk.rs`:** Added `LARP_KEYBOARD=0|1` toggle and `LARP_MOUSE_SENS` sensitivity multiplier.
+- **`crates/larp-hle/src/modules/lifecycle.rs`:** Ported `install_console_shutdown()` (`Ctrl+C` + `Local\KAIXABANK_STOP_<pid>`) so pipeline caches flush cleanly when stopped from console or `kaixabank-launcher.exe`.
+
+### 4. English UX, Dual Profiles, & Build/Release Scripts
+- Updated `presets/1_RX_7800_XT.bat` (`series-s` `1920x1080`, native FSR + FG, `LARP_RAY_TRACING=0`), `presets/2_Xbox_Series_X.bat` (`series-x`, `LARP_RAY_TRACING=1`), `options.ini`, `bindings.ini`, `launcher/kaixabank.bat` (launches `kaixabank-launcher.exe`), `launcher/run_session.ps1`, `build_and_sync.ps1`, `publish_release.ps1`, and `kaixabank-launcher.exe` (`v1.0`, 100% English, pure ASCII `.ps1`, UTF-8 no-BOM CRLF `.bat`).
 
 ---
 

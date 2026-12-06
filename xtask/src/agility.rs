@@ -52,11 +52,7 @@ pub fn run(root: &Path, target: &Path) -> Result<()> {
     // (for their tests) export the runtime only when it is there, and do not
     // watch for it while it is missing (that would rebuild them every time):
     // make cargo rerun them.
-    for script in [
-        root.join("apps").join("victory").join("build.rs"),
-        root.join("crates").join("victory-shader").join("build.rs"),
-        root.join("crates").join("victory-gpu").join("build.rs"),
-    ] {
+    for script in [root.join("apps").join("larp").join("build.rs")] {
         std::fs::File::options()
             .append(true)
             .open(&script)
@@ -224,22 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn version_matches_the_sdk_version_victory_exports() {
+    fn version_matches_the_sdk_version_larp_exports() {
         let minor = VERSION.split('.').nth(1).unwrap();
-        for (path, source) in [
-            (
-                "apps/victory/src/agility.rs",
-                include_str!("../../apps/victory/src/agility.rs"),
-            ),
-            (
-                "crates/victory-shader/src/agility.rs",
-                include_str!("../../crates/victory-shader/src/agility.rs"),
-            ),
-            (
-                "crates/victory-gpu/src/agility.rs",
-                include_str!("../../crates/victory-gpu/src/agility.rs"),
-            ),
-        ] {
+        for (path, source) in [(
+            "apps/larp/src/agility.rs",
+            include_str!("../../apps/larp/src/agility.rs"),
+        )] {
             assert!(
                 source.contains(&format!("D3D12SDKVersion: u32 = {minor};")),
                 "{path} must export D3D12SDKVersion = {minor}"

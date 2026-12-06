@@ -321,7 +321,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     </div>
     <div class="title-actions">
       <button class="ver-pill" id="btn-version" title="Check GitHub Releases">
-        <span id="ver-text">v0.30</span>
+        <span id="ver-text">v1.0</span>
       </button>
       <button class="win-btn" id="btn-min" title="Minimize">&#8211;</button>
       <button class="win-btn close" id="btn-close" title="Close">&#10005;</button>
@@ -337,32 +337,32 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
         <div class="card active" id="card-rx" data-profile="rx_7800_xt">
           <div class="card-head">
             <span class="card-name">RX 7800 XT</span>
-            <span class="card-tag tag-rec">Recommended</span>
+            <span class="card-pill">AMD Native</span>
           </div>
           <div class="card-desc">
-            Tuned for Ryzen 7 7800X3D &amp; RX 7800 XT 16 GB with VRAM/Commit containment and city streaming optimizations.
+            Tuned for Ryzen 7 7800X3D &amp; RX 7800 XT 16 GB with native AMD RDNA 3 path, FSR + FG, and RT OFF.
           </div>
           <div class="badges">
             <span class="badge">1920x1080</span>
             <span class="badge">series-s</span>
-            <span class="badge">PORT_CBV=0</span>
-            <span class="badge">FSR4 Quality + FG3</span>
+            <span class="badge">FSR + FG</span>
+            <span class="badge">RT OFF</span>
           </div>
         </div>
 
         <div class="card" id="card-sx" data-profile="series_x">
           <div class="card-head">
             <span class="card-name">Xbox Series X</span>
-            <span class="card-tag tag-ref">Reference</span>
+            <span class="card-tag tag-ref">Fidelity + RT</span>
           </div>
           <div class="card-desc">
-            Console reference profile targeting native Xbox Series X fidelity and stock presentation pipelines.
+            Xbox Series X fidelity profile with native AMD RDNA 3 shader/RT barriers, FSR + FG, and RT ON.
           </div>
           <div class="badges">
             <span class="badge">series-x</span>
-            <span class="badge">PORT_CBV=0</span>
-            <span class="badge">FSR4 + FG3</span>
-            <span class="badge">Native Fidelity</span>
+            <span class="badge">1920x1080</span>
+            <span class="badge">FSR + FG</span>
+            <span class="badge">RT ON</span>
           </div>
         </div>
       </div>
@@ -410,7 +410,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
         <div class="error-banner" id="error-banner"></div>
         <div class="run-row">
           <button class="btn-play" id="btn-play">
-            <span id="play-label">PLAY — RX 7800 XT</span>
+            <span id="play-label">PLAY - RX 7800 XT</span>
           </button>
           <button class="btn-stop" id="btn-stop" title="Signal clean shutdown">Stop</button>
         </div>
@@ -420,7 +420,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
 
   <!-- Footer -->
   <footer class="footer">
-    <span id="footer-status">Ready · F2/~ Mouse-Look · F3 HUD · F1 Menu</span>
+    <span id="footer-status">Ready · F2 Free Cursor · F9 Perf Panel · F10 Settings</span>
     <div class="footer-links">
       <button class="link-btn" id="btn-releases">GitHub Releases</button>
       <button class="link-btn" id="btn-check-upd">Check Updates</button>
@@ -713,7 +713,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     } else {
       btnPlay.classList.remove("running");
       const pname = selectedProfile === "series_x" ? "Xbox Series X" : "RX 7800 XT";
-      playLabel.textContent = `PLAY — ${pname}`;
+      playLabel.textContent = `PLAY - ${pname}`;
       btnStop.classList.remove("visible");
     }
   }
@@ -769,9 +769,9 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     if (s.running) {
       el("footer-status").textContent = `Session active · Logs: ${s.logExists ? "last_run.log (" + s.logKb + " KB)" : "pending"}`;
     } else if (s.lastExitCode !== null && s.lastExitCode !== undefined) {
-      el("footer-status").textContent = `Last session exited (${s.lastExitCode}) · F2/~ Mouse-Look · F3 HUD · F1 Menu`;
+      el("footer-status").textContent = `Last session exited (${s.lastExitCode}) · F2 Free Cursor · F9 Perf · F10 Settings`;
     } else {
-      el("footer-status").textContent = "Ready · F2/~ Mouse-Look · F3 HUD · F1 Menu";
+      el("footer-status").textContent = "Ready · F2 Free Cursor · F9 Perf Panel · F10 Settings";
     }
 
     updatePlayButton();

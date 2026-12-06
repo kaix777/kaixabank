@@ -34,6 +34,8 @@ _references/
 cache/
 /logs/
 logs/
+/D3D12/
+/shader-replace/
 /fidelityfx/
 /out/
 
@@ -78,7 +80,7 @@ find_extra_tags.py
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 # The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/victory-formats/src/bcpack-tables.bin
+!/crates/larp-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

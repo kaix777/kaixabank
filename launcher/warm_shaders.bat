@@ -1,23 +1,28 @@
 @echo off
-chcp 65001 >nul
 setlocal
+chcp 65001 >nul
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-call "%ROOT%\config.bat"
-if not exist "%GAME_EXE%" (
-    echo [ERROR] Edit config.bat first. Executable not found: "%GAME_EXE%"
+
+if not exist "%ROOT%\kaixabank.exe" (
+    echo [ERROR] kaixabank.exe not found in %ROOT%.
     pause
     exit /b 1
 )
-echo ============================================================================
-echo  kaixabank - Used shader pre-compilation (8 threads)
-echo  Make sure kaixabank.exe is NOT running.
-echo ============================================================================
-set "VICTORY_GAME_DIR=%GAME_DIR%"
-set "VICTORY_CACHE_DIR=%ROOT%\cache"
-set "VICTORY_DATA_DIR=%ROOT%\data"
-set "VICTORY_SCALAR_SPLITS=0"
-set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
-set "VICTORY_LIBRARY=1"
-"%ROOT%\kaixabank.exe" warm --used --jobs 8
-if /I not "%~1"=="--auto" pause
+if not exist "%ROOT%\config.bat" (
+    echo [ERROR] config.bat not found. Launch kaixabank-launcher.exe first.
+    pause
+    exit /b 1
+)
+call "%ROOT%\config.bat"
+
+set "LARP_GAME_DIR=%GAME_DIR%"
+set "LARP_CACHE_DIR=%ROOT%\cache"
+set "LARP_DATA_DIR=%ROOT%\data"
+set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+set "LARP_FSR_PATH=%ROOT%\fidelityfx"
+
+echo [kaixabank] Pre-translating shaders and pipelines...
+"%ROOT%\kaixabank.exe" translate --pipelines "%GAME_DIR%"
+echo [kaixabank] Done. Exit code: %ERRORLEVEL%
+pause
