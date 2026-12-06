@@ -13,7 +13,7 @@
 |---|---|---|
 | Core Crates (`larp-*`, `apps/larp`) | Integrated | Full migration complete; zero-warning release compilation verified (`znver4` & `x86-64-v3`) |
 | Native AMD Path (`ffx`, `fsr`, `fsrfg`) | Verified | Discrete DXGI high-perf adapter selection; NVIDIA (`dlss`, `dlssfg`, `streamline`, `reflex`, `nvprofile`, `aftermath`) cleanly bypassed when `VendorId != 0x10DE` |
-| Ray Tracing (`rt.rs`, `bvh.rs`) | Verified | Clean `LARP_RAY_TRACING=0\|1` switch + pre-TLAS UAV barrier inside `record_jobs` |
+| Ray Tracing (`rt.rs`, `bvh.rs`, `barriers.rs`, `host.rs`) | Verified | Clean `LARP_RAY_TRACING=0\|1` switch, `barriers::rt_sync` enhanced barriers, `needs_build_barrier` scratch/dest alias serialization, and `Touch::meet` cross-queue `rt_writes`/`rt_reads` ordering |
 | Wave32/Wave64 (`larp-shader`, `host.rs`) | Verified | RDNA 3 `WaveLaneCountMax=64` preserved by default; `LARP_HOST_MAX_WAVE` override tested |
 | Gimzzy Optimizations | Verified | `LARP_DSP_GAIN`, `LARP_DSP_CONVOLVE`, `LARP_PIPELINE_WAIT=0` (`shader_wait = skip`) + 90 s timeout, `LARP_PIPELINE_WORKERS=6`, `LARP_KEYBOARD`, `LARP_MOUSE_SENS`, `options.ini` |
 | AMD PSO Cache (`make.rs`, `blobs.rs`) | Verified | On-demand default (`LARP_PREWARM_ALL=0`), `>5s` slow-PSO telemetry, 6-worker RDNA concurrency cap, `WAITERS`-gated condvar, 16-way sharded blob queue, cached `00..ff` dirs, idle-only/exit `created` flushes |
