@@ -462,6 +462,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _waiter = waiter_guard();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -766,16 +767,21 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+struct WaitGuard;
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn waiter_guard() -> WaitGuard {
+    WAITERS.fetch_add(1, Ordering::AcqRel);
+    WaitGuard
+}
+
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    struct WaitGuard;
-    impl Drop for WaitGuard {
-        fn drop(&mut self) {
-            WAITERS.fetch_sub(1, Ordering::Release);
-        }
-    }
-    WAITERS.fetch_add(1, Ordering::AcqRel);
-    let _guard = WaitGuard;
+    let _guard = waiter_guard();
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -816,14 +822,18 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
-/// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// At the title's creation of a pipeline: the one with its key.
+/// By default (`LARP_PREWARM_ALL=0`), compilation stays on-demand via `ready()`
+/// to avoid queueing ~84k unused PSOs in the background; set `LARP_PREWARM_ALL=1`
+/// to precompile all created pipelines in background workers.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if prewarm_all_enabled() {
+        queue(&p);
+    }
     p
 }
 
@@ -843,6 +853,21 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
+fn parse_prewarm_all(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "all")
+}
+
+/// Whether `LARP_PREWARM_ALL=1` forces background precompilation of all ~84k created PSOs.
+/// Default is `false` (on-demand compilation via `ready()`, backed by `blobs/`).
+fn prewarm_all_enabled() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var("LARP_PREWARM_ALL")
+            .ok()
+            .is_some_and(|v| parse_prewarm_all(&v))
+    })
+}
+
 fn parse_pipeline_wait_skip(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "skip")
 }
@@ -862,6 +887,14 @@ fn pipeline_wait_skip() -> bool {
 }
 
 fn listed() {
+    if !prewarm_all_enabled() {
+        HOLD.store(false, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        tracing::info!(
+            "pipelines: on-demand mode active (skipping 84k background precompile; set LARP_PREWARM_ALL=1 for full prewarm)"
+        );
+        return;
+    }
     if !pipeline_wait_skip() {
         HOLD.store(true, Ordering::Relaxed);
     }
@@ -1340,7 +1373,7 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pipeline_wait_skip, parse_pipeline_workers};
+    use super::{parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all};
 
     #[test]
     fn pipeline_wait_env_parses_skip_values() {
@@ -1355,5 +1388,13 @@ mod tests {
         assert_eq!(parse_pipeline_workers("6"), Some(6));
         assert_eq!(parse_pipeline_workers("0"), None);
         assert_eq!(parse_pipeline_workers("32"), None);
+    }
+
+    #[test]
+    fn prewarm_all_parses_boolean_flags() {
+        assert!(parse_prewarm_all("1"));
+        assert!(parse_prewarm_all("all"));
+        assert!(!parse_prewarm_all("0"));
+        assert!(!parse_prewarm_all("ondemand"));
     }
 }
