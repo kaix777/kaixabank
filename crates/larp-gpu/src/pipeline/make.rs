@@ -961,6 +961,21 @@ fn pipeline_wait_skip() -> bool {
 
 const SMART_PREWARM_KEEP_CAP: usize = 4096;
 
+/// Classification for smart background prewarming (`!full` mode):
+/// `(queue_tier1, queue_tier2, queue_quad_variant)`.
+/// Only pipelines proven used (`in_used`) or quad-masked (`in_quad`), plus
+/// `lasting` shaders, are queued; unrelated `target_sets` neighbors stay lazy.
+#[inline]
+const fn smart_prewarm_decision(is_lasting: bool, in_used: bool, in_quad: bool) -> (bool, bool, bool) {
+    if is_lasting {
+        (true, false, in_quad)
+    } else if in_used || in_quad {
+        (false, true, in_quad)
+    } else {
+        (false, false, false)
+    }
+}
+
 fn listed() {
     let full = prewarm_all_enabled();
     if full && !pipeline_wait_skip() {
@@ -1020,6 +1035,7 @@ fn listed() {
             let is_lasting = p.lasting();
             let in_used = used_keys.contains(p.key());
             let in_quad = with_variant.contains(p.key());
+            let (to_tier1, to_tier2, make_quad) = smart_prewarm_decision(is_lasting, in_used, in_quad);
             if full {
                 queue(&p);
                 queued += 1;
@@ -1027,17 +1043,21 @@ fn listed() {
                     queue(&shared(Pending::quad_of(&p)));
                     variants += 1;
                 }
-            } else if is_lasting {
-                tier1.push(p);
-            } else if in_used || in_quad || variant {
-                if (in_used || in_quad) && (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
+            } else if to_tier1 {
+                tier1.push(p.clone());
+                if make_quad {
+                    tier2.push(shared(Pending::quad_of(&p)));
+                    variants += 1;
+                }
+            } else if to_tier2 {
+                if (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
                     p.set_warm_keep();
                     kept_warm += 1;
                 }
                 tier2.push(p.clone());
-                if variant {
+                if make_quad {
                     let q = shared(Pending::quad_of(&p));
-                    if (used_keys.contains(q.key()) || in_quad) && (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
+                    if (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
                         q.set_warm_keep();
                         kept_warm += 1;
                     }
@@ -1508,6 +1528,7 @@ mod tests {
     use super::{
         Duration, LASTING_BANK, LASTING_FRAME, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, lasting_limits,
         lasting_wait_policy, parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all,
+        smart_prewarm_decision,
     };
 
     #[test]
@@ -1556,5 +1577,15 @@ mod tests {
         assert!(parse_prewarm_all("all"));
         assert!(!parse_prewarm_all("0"));
         assert!(!parse_prewarm_all("ondemand"));
+    }
+
+    #[test]
+    fn smart_prewarm_skips_unused_target_set_neighbors() {
+        assert_eq!(smart_prewarm_decision(false, false, false), (false, false, false));
+        assert_eq!(smart_prewarm_decision(true, false, false), (true, false, false));
+        assert_eq!(smart_prewarm_decision(true, false, true), (true, false, true));
+        assert_eq!(smart_prewarm_decision(false, true, false), (false, true, false));
+        assert_eq!(smart_prewarm_decision(false, false, true), (false, true, true));
+        assert_eq!(smart_prewarm_decision(false, true, true), (false, true, true));
     }
 }

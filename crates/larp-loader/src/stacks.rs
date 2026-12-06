@@ -3,6 +3,9 @@
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -57,9 +60,18 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+fn open_stall_log() -> Option<File> {
+    let dir = std::env::var_os("LARP_DATA_DIR")?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(PathBuf::from(dir).join("stalls.log"))
+        .ok()
+}
+
+/// Prints every other thread's stack to stderr and appends it to `stalls.log`.
+/// Each thread is suspended only while its context is read and unwound into
+/// a buffer allocated beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
@@ -87,7 +99,17 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
+    let mut log = open_stall_log();
+    macro_rules! log_line {
+        ($($arg:tt)*) => {{
+            let line = format!($($arg)*);
+            eprintln!("{line}");
+            if let Some(file) = log.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
+        }};
+    }
+    log_line!("larp: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -101,16 +123,19 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        log_line!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
         );
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            log_line!("    #{i:<2} {}", locate(pc as usize));
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
+    }
+    if let Some(mut file) = log {
+        let _ = file.flush();
     }
 }
 
