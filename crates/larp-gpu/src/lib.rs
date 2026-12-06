@@ -126,6 +126,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, cursor_free, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use rt::{active as rt_active, set_enabled as set_rt_enabled, set_shadow_rays as set_rt_shadow_rays};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

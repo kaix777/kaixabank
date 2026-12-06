@@ -73,16 +73,20 @@ if ($activeGame) {
     $pids = ($activeGame | ForEach-Object { $_.Id }) -join ", "
     throw "Cannot sync $dstExe while kaixabank.exe is running (PID: $pids). Close it first."
 }
+$syncLauncher = $true
 $activeLauncher = Get-Process -Name "kaixabank-launcher" -ErrorAction SilentlyContinue
 if ($activeLauncher) {
     $pids = ($activeLauncher | ForEach-Object { $_.Id }) -join ", "
-    throw "Cannot sync $launcherDstExe while kaixabank-launcher.exe is running (PID: $pids). Close it first."
+    Write-Warning "kaixabank-launcher.exe is running (PID: $pids); skipping launcher exe copy and syncing kaixabank.exe, shaders, presets, and options."
+    $syncLauncher = $false
 }
 
 # 4. Sync binaries, D3D12 Agility SDK, and compiled replacement shaders
 Write-Host "[3/5] Syncing binaries, D3D12Core.dll, and shader-replace..." -ForegroundColor Yellow
 Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
-Copy-Item -LiteralPath $launcherSrcExe -Destination $launcherDstExe -Force
+if ($syncLauncher) {
+    Copy-Item -LiteralPath $launcherSrcExe -Destination $launcherDstExe -Force
+}
 
 if (Test-Path -LiteralPath $d3dSrc -PathType Container) {
     $d3dDst = Join-Path $RunDir "D3D12"
@@ -108,7 +112,11 @@ Copy-Item -LiteralPath (Join-Path $repoRoot "options.ini") -Destination (Join-Pa
 Copy-Item -LiteralPath (Join-Path $repoRoot "bindings.ini") -Destination (Join-Path $RunDir "bindings.ini") -Force
 
 $exeHash = (Get-FileHash -LiteralPath $dstExe -Algorithm SHA256).Hash
-$launcherHash = (Get-FileHash -LiteralPath $launcherDstExe -Algorithm SHA256).Hash
 Write-Host "[5/5] Done." -ForegroundColor Green
 Write-Host ("  kaixabank.exe          SHA-256: {0}" -f $exeHash) -ForegroundColor Green
-Write-Host ("  kaixabank-launcher.exe SHA-256: {0}" -f $launcherHash) -ForegroundColor Green
+if ($syncLauncher -and (Test-Path -LiteralPath $launcherDstExe)) {
+    $launcherHash = (Get-FileHash -LiteralPath $launcherDstExe -Algorithm SHA256).Hash
+    Write-Host ("  kaixabank-launcher.exe SHA-256: {0}" -f $launcherHash) -ForegroundColor Green
+} elseif (-not $syncLauncher) {
+    Write-Host "  kaixabank-launcher.exe (skipped: running instance kept)" -ForegroundColor Yellow
+}

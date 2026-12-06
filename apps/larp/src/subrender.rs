@@ -636,6 +636,30 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+fn async_compute_wanted() -> bool {
+    std::env::var("LARP_ASYNC_COMPUTE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn patch_async_compute(s: &'static Subrender, base: usize) {
+    if async_compute_wanted() {
+        tracing::info!("recording threads: async compute left on (LARP_ASYNC_COMPUTE=1)");
+        return;
+    }
+    let mut off = s.async_compute.old.to_vec();
+    let at = off.len() - 1;
+    off[at] = 0;
+    // SAFETY: `s.async_compute` matches the exact mapped image bytes before any title thread runs.
+    match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &off) } {
+        Ok(()) => tracing::info!("recording threads: async compute off (single-queue RDNA 3 mode)"),
+        Err(e) => tracing::warn!(
+            "recording threads: async compute's switch at title+{:#x} not patched: {e}",
+            s.async_compute.rva
+        ),
+    }
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -647,7 +671,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        patch_async_compute(s, base);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -792,7 +819,19 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if !async_compute_wanted() {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::async_compute_wanted;
+
+    #[test]
+    fn async_compute_defaults_off_for_single_queue_rdna3() {
+        assert!(!async_compute_wanted());
+    }
 }
