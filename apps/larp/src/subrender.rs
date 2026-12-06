@@ -620,10 +620,11 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for (`6..=8`), else `None` (stock 5 threads,
+/// unpatched with native async compute enabled, avoiding busy-city freezes).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        return None;
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

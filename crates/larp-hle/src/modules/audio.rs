@@ -829,6 +829,14 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     true
 }
 
+/// Sleep interval for the XMA decoder loop: 1 ms while voices are active
+/// (stereo 48 kHz 256-byte blocks drain every ~1.33 ms) so background CPU
+/// spikes never underrun output rings, and 2 ms when idle.
+fn decoder_park_interval(active_voices: u32) -> std::time::Duration {
+    let ms = if active_voices > 0 { 1 } else { 2 };
+    std::time::Duration::from_millis(ms)
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -838,17 +846,25 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
+                    // Elevate above normal so shader compilers and streaming decompression
+                    // cannot preempt XMA decoding and cause ring underruns / micro-stutters.
+                    // SAFETY: valid call on the current decoder thread.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();
                     loop {
-                        let _active = xma().pump(&mut busy);
+                        let active = xma().pump(&mut busy);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(decoder_park_interval(active));
                         #[cfg(feature = "diagnostics")]
-                        if _active > 0 {
+                        if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }
@@ -1110,5 +1126,17 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decoder_park_interval;
+
+    #[test]
+    fn decoder_park_interval_tightens_when_voices_active() {
+        assert_eq!(decoder_park_interval(0), std::time::Duration::from_millis(2));
+        assert_eq!(decoder_park_interval(1), std::time::Duration::from_millis(1));
+        assert_eq!(decoder_park_interval(8), std::time::Duration::from_millis(1));
     }
 }

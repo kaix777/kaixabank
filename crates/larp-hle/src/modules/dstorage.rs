@@ -406,6 +406,10 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+fn worker_count(logical: usize) -> usize {
+    (logical / 2).clamp(4, 8)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -431,12 +435,23 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count(std::thread::available_parallelism().map_or(8, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // Below normal priority so streaming decompression does not starve
+                        // render submission or real-time XMA audio decoding in dense city scenes.
+                        // SAFETY: valid call on the current worker thread.
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
@@ -1210,5 +1225,18 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_count;
+
+    #[test]
+    fn worker_count_avoids_cpu_oversubscription() {
+        assert_eq!(worker_count(4), 4);
+        assert_eq!(worker_count(12), 6);
+        assert_eq!(worker_count(16), 8);
+        assert_eq!(worker_count(32), 8);
     }
 }
