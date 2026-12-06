@@ -1,4 +1,4 @@
-# kaixabank (`v1.1` — AMD RDNA 3 Edition)
+# kaixabank (`v1.2` — AMD RDNA 3 Edition)
 
 High-performance Windows 11 D3D12 translation runtime (`kaixabank.exe`) and native Edge WebView2 graphical launcher (`kaixabank-launcher.exe`), built on the modern `larp` (`D3D12MA` + `shader_replace` + `by_hash`) architecture with a 100% native AMD RDNA 3 port targeting **AMD Ryzen 7 7800X3D + Radeon RX 7800 XT 16 GB**.
 
@@ -6,7 +6,7 @@ High-performance Windows 11 D3D12 translation runtime (`kaixabank.exe`) and nati
 
 ---
 
-## What Is New in `v1.1` (AMD RDNA 3 Edition)
+## What Is New in `v1.2` (AMD RDNA 3 Edition)
 
 1. **Visual Quality & 4K UI Plane:**
    - Default **FSR Quality (`0.67`)** + **RCAS Sharpness (`0.50`)** in `1_RX_7800_XT.bat` and launcher defaults for sharper textures and foliage.
@@ -36,7 +36,7 @@ Every setting can also be customized without touching `.bat` files in `options.i
 
 ## Quick Start
 
-1. Download `kaixabank-win64-znver4.zip` (Ryzen 7000/9000 AVX-512) or `kaixabank-win64-generic.zip` (`x86-64-v3` portable) from [GitHub Releases](https://github.com/kaix777/kaixabank/releases/tag/v1.1), or build from source with `.\build_and_sync.ps1`.
+1. Download `kaixabank-win64-znver4.zip` (Ryzen 7000/9000 AVX-512) or `kaixabank-win64-generic.zip` (`x86-64-v3` portable) from [GitHub Releases](https://github.com/kaix777/kaixabank/releases/tag/v1.2), or build from source with `.\build_and_sync.ps1`.
 2. Ensure `D3D12\D3D12Core.dll` (via `cargo xtask agility`), `shader-replace\`, and `fidelityfx\` DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) are present in your runtime folder.
 3. Double-click `kaixabank-launcher.exe` (or `kaixabank.bat`) -> click `Select your_executable.exe` -> choose `RX 7800 XT` or `Xbox Series X` -> click `PLAY`.
 4. In-game shortcuts: `F2` / `~` free cursor & mouse look · `F9` performance overlay · `F10` live settings menu.
