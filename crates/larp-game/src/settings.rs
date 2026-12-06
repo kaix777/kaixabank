@@ -44,6 +44,10 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The vehicle camera's auto-centre (`larp_hle::vehicle`): 0 on (the title's own), 1 auto, 2 off.
+    VehicleCamera,
+    /// The title's ray-traced shadows and lighting: 0 off, 1 reduced (shadows off), 2 full.
+    RayTracing,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -66,6 +70,8 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::VehicleCamera => Some("auto"),
+            Target::RayTracing => Some("full"),
             Target::TextureDetail => Some("full"),
         }
     }
@@ -81,6 +87,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::VehicleCamera
+            | Target::RayTracing
             | Target::TextureDetail => false,
         }
     }
@@ -186,6 +194,9 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Medium and up only: ray-traced sun shadows at Low left 16 x 16 tile staircases on people
+/// and surfaces that grew over a run; Medium and High did not.
+const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -315,6 +326,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "vehicle_camera",
+        page: Page::Picture,
+        label: "Driving camera",
+        about: "The camera in a vehicle: auto stays where you put it for 1.5 s after you move the mouse, then centres smoothly; off never re-centres; on is the title's own. Build 1.0.2.1 only.",
+        target: Target::VehicleCamera,
+        choices: &[c("on", 0.0), c("auto", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing",
+        about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off (keeps RTGI); off turns every ray-traced switch off.",
+        target: Target::RayTracing,
+        choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
+        when: When::Reset,
+        env: Some("LARP_RAY_TRACING"),
     },
     Setting {
         key: "reflex",
@@ -480,7 +511,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),

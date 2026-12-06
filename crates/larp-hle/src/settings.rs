@@ -179,6 +179,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::VehicleCamera => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(0.0),
+            "auto" | "delay" | "pc" => Some(1.0),
+            "0" | "off" | "false" | "no" => Some(2.0),
+            _ => None,
+        },
+        Target::RayTracing => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "reduced" => Some(1.0),
+            "1" | "on" | "true" | "yes" | "full" => Some(2.0),
+            _ => None,
+        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -224,6 +236,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
+        Target::RayTracing => RT_MODE.store(value.map_or(2, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -238,6 +252,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::VehicleCamera | Target::RayTracing => String::new(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
@@ -545,6 +560,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::VehicleCamera
+            | Target::RayTracing
             | Target::TextureDetail => None,
         }
     }
@@ -571,6 +588,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::VehicleCamera
+            | Target::RayTracing
             | Target::TextureDetail => {}
         }
     }
@@ -594,7 +613,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, o.written(), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -629,6 +648,53 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// Ray tracing mode (0 off, 1 reduced, 2 full): the F10 / options.ini / env option.
+static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at
+/// least to prevent 16x16 blocky tiles.
+fn floor_with_mode(mode: u8, key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    match mode {
+        0 if key.starts_with("rt_") => return Some(0.0),
+        1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
+        _ => {}
+    }
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    written
+}
+
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    floor_with_mode(RT_MODE.load(std::sync::atomic::Ordering::Relaxed), key, written, title)
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor_with_mode;
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 1.0), None);
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 2.0), None);
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
+        assert_eq!(floor_with_mode(2, "rt_local_shadows", None, 0.0), None);
+    }
+
+    #[test]
+    fn rt_modes_off_and_reduced_override_rt_switches() {
+        assert_eq!(floor_with_mode(0, "rt_directional_shadows", None, 2.0), Some(0.0));
+        assert_eq!(floor_with_mode(0, "rt_gi", Some(1.0), 1.0), Some(0.0));
+        assert_eq!(floor_with_mode(1, "rt_directional_shadows", Some(2.0), 2.0), Some(0.0));
+        assert_eq!(floor_with_mode(1, "rt_local_shadows", None, 2.0), Some(0.0));
+        assert_eq!(floor_with_mode(1, "rt_gi", None, 1.0), None);
     }
 }
 

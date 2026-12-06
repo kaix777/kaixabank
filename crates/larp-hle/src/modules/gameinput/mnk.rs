@@ -162,7 +162,7 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
-    if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+    if enabled() && !MENU_OPEN.load(Relaxed) && !larp_gpu::cursor_free() && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
     }
 }
@@ -342,7 +342,7 @@ pub(crate) fn enabled() -> bool {
 /// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
-    enabled() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
+    enabled() && !MENU_OPEN.load(Relaxed) && !larp_gpu::cursor_free() && (crate::mouselook::captured() || mouse().centered)
 }
 
 #[derive(Default)]
@@ -445,9 +445,17 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     if m.window != hwnd as usize {
         *m = Mouse { window: hwnd as usize, ..Default::default() };
     }
+    // F2 freed the pointer: the mouse is not the game's at all (no look, no buttons, no wheel);
+    // the keyboard still plays.
+    let free = larp_gpu::cursor_free();
+    if free {
+        crate::mouselook::set_captured(hwnd, false);
+        *m = Mouse { window: hwnd as usize, ..Default::default() };
+        *wheel() = Wheel::default();
+    }
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
-    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
+    let native = !free && crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
     crate::mouselook::set_captured(hwnd, native);
     let native = native && !crate::mouselook::radial_wheel_active();
     let now = Instant::now();
@@ -457,6 +465,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         m.stick = [0.0; 2];
         m.centered = false;
         m.last = Some(now);
+    } else if free {
+        // Nothing from the mouse.
     } else if crate::mouselook::installed() && !crate::mouselook::captured() {
         // A menu: the cursor is the title's and the player's, not the look's.
         *m = Mouse { window: hwnd as usize, ..Default::default() };
@@ -471,7 +481,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     // SAFETY: plain Win32 queries.
     let physical = [1u8, 2, 4, 5, 6]
         .into_iter()
-        .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
+        .filter(|vk| !free && unsafe { GetAsyncKeyState((*vk).into()) } < 0)
         .fold(0u32, |v, vk| v | 1 << vk);
     // On the title's menus and map the mouse is theirs (`menumouse`): its
     // buttons and wheel are not the bindings'. Back in the world, a button

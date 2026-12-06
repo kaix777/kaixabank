@@ -70,8 +70,9 @@ if "%KAIXABANK_FG%"=="0" (
 )
 set "LARP_FRAME_RATE=60"
 
-REM AMD RDNA 3 Stability, Ray Tracing ON (RTGI required) & Optimizations
-set "LARP_RAY_TRACING=1"
+REM AMD RDNA 3 Stability, Ray Tracing FULL (RTGI + Shadows) & Optimizations
+set "LARP_RAY_TRACING=full"
+set "LARP_VEHICLE_AUTO_CENTER=auto"
 set "LARP_SUBRENDER_WORKERS=5"
 set "LARP_DSP_GAIN=1"
 set "LARP_DSP_CONVOLVE=1"
@@ -84,9 +85,9 @@ set "LARP_SKIP_PIPELINES=240cb516c1af0bc3"
 set "LARP_PERF_OVERLAY=1"
 
 echo ============================================================================
-echo  kaixabank v1.0 ^(AMD Edition^) - RX 7800 XT Profile ^(Series S 1080p^)
+echo  kaixabank v1.1 ^(AMD Edition^) - RX 7800 XT Profile ^(Series S 1080p^)
 echo  Hardware : Ryzen 7 7800X3D + Radeon RX 7800 XT 16 GB ^(Native RDNA 3^)
-echo  Pipeline : FSR Native + FSR FG ^| Ray Tracing ON ^(RTGI^)
+echo  Pipeline : FSR Native + FSR FG ^| Ray Tracing FULL ^(RTGI + Shadows^)
 echo  Runtime  : %ROOT%\kaixabank.exe
 echo ============================================================================
 echo.

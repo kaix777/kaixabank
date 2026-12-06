@@ -321,7 +321,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     </div>
     <div class="title-actions">
       <button class="ver-pill" id="btn-version" title="Check GitHub Releases">
-        <span id="ver-text">v1.0</span>
+        <span id="ver-text">v1.1</span>
       </button>
       <button class="win-btn" id="btn-min" title="Minimize">&#8211;</button>
       <button class="win-btn close" id="btn-close" title="Close">&#10005;</button>

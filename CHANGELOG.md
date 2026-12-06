@@ -4,6 +4,24 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 
 ---
 
+## v1.1 (AMD Edition) — Gimzzy Larp 2.0.0 Port & Stability Update
+
+### 1. Audio & DirectStorage Improvements
+- **`crates/larp-hle/src/modules/audio.rs`:** Ported Gimzzy Larp 2.0.0 ring buffer fill-ahead, hold/refill (`LARP_AUDIO_BUFFER_MS=60`, `LARP_XMA_HOLD_MS=50`, `LARP_XMA_REFILL=1`), `Tuning` / `LARP_AUDIO_PRIORITY` controls, `AvSetMmThreadCharacteristicsW("Pro Audio")` registration, and immediate decode wakeup on `advance_read` to prevent crackling/micro-stutters, while preserving `ABOVE_NORMAL` priority and adaptive `1 ms`/`2 ms` decoder park cadence.
+- **`crates/larp-hle/src/modules/dstorage.rs`:** Added `LARP_DSTORAGE_STAGING_MB` staging override and `LARP_DSTORAGE_WORKERS` clamp (`1..16`), keeping the default bounded `4..8` `BELOW_NORMAL` worker pool.
+
+### 2. F10 Settings Menu, Driving Camera & Frame Generation Stability
+- **`crates/larp-game/src/settings.rs`, `crates/larp-hle/src/settings.rs`, `crates/larp-hle/src/settings/menu.rs`, `crates/larp-hle/src/vehicle.rs`:** Added `Target::RayTracing` (`off` / `reduced` / `full`) and `Target::VehicleCamera` (`on` / `auto` / `off` via `LARP_VEHICLE_AUTO_CENTER` + runtime `vehicle.rs` hook avoiding automatic recentering during active mouse motion), updated `QUALITY_MEDIUM_UP`, and updated the menu footer to `kaixabank v1.1 (AMD Edition)`.
+- **`crates/larp-gpu/src/perf_flags.rs`, `host.rs`, `host/copy_runs.rs`, `descriptor.rs`, `descriptor/host.rs`, `heapfeed.rs`, `list.rs`, `queue.rs`, `draw.rs`, `dlssfg.rs`, `fsrfg.rs`:** Ported `perf_flags` optimization toggles, batched copy-run deduplication (`copy_runs`), lock-free descriptor buffer mirror & striped view tables, batched command-list reuse, present-time deferred release draining, and FG pacing improvements (`take_due`, `LARP_FG_PACE_MADE`, `SL_STUCK_AFTER = 600` / `SL_STUCK_TRIES = 1`) while preserving native AMD `FSR 3.1.6` FG and NVIDIA bypass (`is_nvidia_adapter()`).
+
+### 3. Memory Cleanup, Range Allocator Lock, Half-Precision Shader Fix & GTA V Controls
+- **`crates/larp-gpu/src/draw.rs`:** Released idle unused descriptor table slots after `IDLE_RESETS` (`16`) clears in `State::clear`.
+- **`crates/larp-game/src/hooks.rs`, `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`:** Added `RangeAllocator` hooks, `slot_ensure_locked()`, and `range_geometry_once()` serialization to eliminate range-allocator race freezes and crashes.
+- **`crates/larp-shader/src/emit/lower.rs`:** Added `finish_f16` (`omod`, `clamp`, `f16_narrow`, `write_half`) for `valu16_op` and `v_interp_p2_f16`, fixing half-precision blocky artifacts on smoke, fire, blood, and vehicle glass while preserving Wave64 `needs_every_lane` support.
+- **`bindings.ini`, `options.ini`, `presets/*.bat`, `launcher/*`, `crates/larp-gpu/src/host.rs`, `crates/larp-hle/src/modules/gameinput/mnk.rs`:** Updated `bindings.ini` to the GTA V PC control layout, added `F2` free-cursor toggle (`cursor_free()`), added `driving_camera = auto` and `ray_tracing = full` (`full`/`reduced`/`off`/`default`) across `options.ini`, presets, and `kaixabank-launcher.exe` (`v1.1`).
+
+---
+
 ## v1.0 (AMD Edition) — Architecture Migration & Native RDNA 3 Port
 
 ### 1. New `larp` Architecture & Shader Pipeline (`crates/larp-*`, `apps/larp`, `shaders/replace/`)

@@ -43,8 +43,16 @@ if ($opts.ContainsKey("ray_tracing") -and $opts["ray_tracing"] -ne "default") {
     $rtVal = $opts["ray_tracing"].ToLowerInvariant()
     if ($rtVal -in @("0", "off", "false", "no")) {
         $env:LARP_RAY_TRACING = "0"
-    } elseif ($rtVal -in @("1", "on", "true", "yes")) {
-        $env:LARP_RAY_TRACING = "1"
+    } elseif ($rtVal -eq "reduced") {
+        $env:LARP_RAY_TRACING = "reduced"
+    } elseif ($rtVal -in @("1", "on", "true", "yes", "full")) {
+        $env:LARP_RAY_TRACING = "full"
+    }
+}
+if ($opts.ContainsKey("driving_camera") -and $opts["driving_camera"] -ne "default") {
+    $dcVal = $opts["driving_camera"].ToLowerInvariant()
+    if ($dcVal -in @("auto", "off", "on", "0", "1")) {
+        $env:LARP_VEHICLE_AUTO_CENTER = $dcVal
     }
 }
 if ($opts.ContainsKey("stream_budget") -and $opts["stream_budget"] -ne "default") {
