@@ -9,50 +9,92 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Get-FileSizeOrZero([string]$Path) {
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        return (Get-Item -LiteralPath $Path).Length
-    }
-    return 0L
-}
-
-function Get-FileHashOrEmpty([string]$Path) {
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    }
-    return ""
-}
-
 $exePath = Join-Path $RootDir "kaixabank.exe"
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
     Write-Error "kaixabank.exe not found at $exePath"
     exit 1
 }
 
-$pipeDir = Join-Path $RootDir "cache\pipelines"
-$knownPipelinesPath = Join-Path $pipeDir "known-pipelines.bin"
-$knownShadersPath = Join-Path $pipeDir "known-shaders.bin"
-$earlyPipelinesPath = Join-Path $pipeDir "early-pipelines.txt"
-$logPath = Join-Path $RootDir "logs\last_run.log"
+function Read-OptionsIni([string]$Path) {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $map }
+    foreach ($raw in Get-Content -LiteralPath $Path) {
+        $line = $raw.Trim()
+        if (-not $line -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+        $idx = $line.IndexOf("=")
+        if ($idx -lt 1) { continue }
+        $k = $line.Substring(0, $idx).Trim().ToLowerInvariant()
+        $v = $line.Substring($idx + 1).Trim()
+        $map[$k] = $v
+    }
+    return $map
+}
 
-$preKnownPipelines = Get-FileSizeOrZero $knownPipelinesPath
-$preKnownShaders = Get-FileSizeOrZero $knownShadersPath
-$preEarlyHash = Get-FileHashOrEmpty $earlyPipelinesPath
-$preLogWriteUtc = if (Test-Path -LiteralPath $logPath -PathType Leaf) {
-    (Get-Item -LiteralPath $logPath).LastWriteTimeUtc
-} else {
-    [datetime]::MinValue
+$opts = Read-OptionsIni (Join-Path $RootDir "options.ini")
+$streamBudgetArg = ""
+
+if ($opts.ContainsKey("frame_rate") -and $opts["frame_rate"] -ne "default") {
+    $env:LARP_FRAME_RATE = $opts["frame_rate"]
+}
+if ($opts.ContainsKey("resolution") -and $opts["resolution"] -ne "default") {
+    $env:LARP_RESOLUTION = $opts["resolution"]
+}
+if ($opts.ContainsKey("ray_tracing") -and $opts["ray_tracing"] -ne "default") {
+    $rtVal = $opts["ray_tracing"].ToLowerInvariant()
+    if ($rtVal -in @("0", "off", "false", "no")) {
+        $env:LARP_RAY_TRACING = "0"
+    } elseif ($rtVal -in @("1", "on", "true", "yes")) {
+        $env:LARP_RAY_TRACING = "1"
+    }
+}
+if ($opts.ContainsKey("stream_budget") -and $opts["stream_budget"] -ne "default") {
+    if ($opts["stream_budget"] -match '^\d+$') {
+        $streamBudgetArg = (' --stream-budget {0}' -f $opts["stream_budget"])
+    }
+}
+if ($opts.ContainsKey("recording_threads") -and $opts["recording_threads"] -ne "default") {
+    $env:LARP_SUBRENDER_WORKERS = $opts["recording_threads"]
+}
+if ($opts.ContainsKey("audio_gain") -and $opts["audio_gain"] -ne "default") {
+    $env:LARP_DSP_GAIN = $opts["audio_gain"]
+}
+if ($opts.ContainsKey("audio_reverb")) {
+    $rv = $opts["audio_reverb"].ToLowerInvariant()
+    if ($rv -in @("0", "off", "false", "no")) {
+        $env:LARP_DSP_CONVOLVE = "0"
+    } elseif ($rv -in @("1", "on", "true", "yes")) {
+        $env:LARP_DSP_CONVOLVE = "1"
+    }
+}
+if ($opts.ContainsKey("keyboard")) {
+    $kb = $opts["keyboard"].ToLowerInvariant()
+    if ($kb -in @("0", "off", "false", "no")) {
+        $env:LARP_KEYBOARD = "0"
+    } elseif ($kb -in @("1", "on", "true", "yes")) {
+        $env:LARP_KEYBOARD = "1"
+    }
+}
+if ($opts.ContainsKey("mouse_sensitivity") -and $opts["mouse_sensitivity"] -ne "default") {
+    $env:LARP_MOUSE_SENS = $opts["mouse_sensitivity"]
+}
+if ($opts.ContainsKey("shader_wait")) {
+    if ($opts["shader_wait"].ToLowerInvariant() -eq "skip") {
+        $env:LARP_PIPELINE_WAIT = "0"
+    } elseif ($opts["shader_wait"].ToLowerInvariant() -eq "full") {
+        $env:LARP_PIPELINE_WAIT = "1"
+    }
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $exePath
-$psi.Arguments = ('run --console {0} "{1}" --execute' -f $ConsoleMode, $GameExe)
+$psi.Arguments = ('run --console {0}{1} "{2}" --execute' -f $ConsoleMode, $streamBudgetArg, $GameExe)
 $psi.WorkingDirectory = $RootDir
 $psi.UseShellExecute = $false
 
 $ctrlCPressed = $false
 $exitCode = 0
 $canReadKeys = $false
+
 try {
     $canReadKeys = -not [Console]::IsInputRedirected
 } catch {
@@ -78,13 +120,11 @@ try {
                         Write-Host ""
                         Write-Host "[kaixabank] Ctrl+C detected - shutting down cleanly..." -ForegroundColor Yellow
 
-                        $signaled = $false
                         for ($try = 0; $try -lt 10; $try++) {
                             try {
                                 $ev = [System.Threading.EventWaitHandle]::OpenExisting($stopEventName)
                                 try {
                                     [void]$ev.Set()
-                                    $signaled = $true
                                     break
                                 } finally {
                                     $ev.Dispose()
@@ -133,62 +173,6 @@ if (Test-Path -LiteralPath $exportScript -PathType Leaf) {
     } catch {
         Write-Warning "Auto-Export Logs failed: $_"
     }
-}
-
-$postKnownPipelines = Get-FileSizeOrZero $knownPipelinesPath
-$postKnownShaders = Get-FileSizeOrZero $knownShadersPath
-$postEarlyHash = Get-FileHashOrEmpty $earlyPipelinesPath
-
-$reasons = New-Object System.Collections.Generic.List[string]
-if ($postKnownPipelines -gt $preKnownPipelines) {
-    $reasons.Add(("known-pipelines.bin +{0} B" -f ($postKnownPipelines - $preKnownPipelines)))
-}
-if ($postKnownShaders -gt $preKnownShaders) {
-    $reasons.Add(("known-shaders.bin +{0} B" -f ($postKnownShaders - $preKnownShaders)))
-}
-if ($postEarlyHash -and $postEarlyHash -ne $preEarlyHash) {
-    $reasons.Add("early-pipelines.txt updated")
-}
-
-if (Test-Path -LiteralPath $logPath -PathType Leaf) {
-    $postLogWriteUtc = (Get-Item -LiteralPath $logPath).LastWriteTimeUtc
-    if ($postLogWriteUtc -gt $preLogWriteUtc) {
-        $tail = Get-Content -LiteralPath $logPath -Tail 400 -ErrorAction SilentlyContinue
-        $madeMatch = $tail | Select-String -Pattern 'made=([1-9]\d*)' | Select-Object -Last 1
-        if ($madeMatch) {
-            $reasons.Add("made=$($madeMatch.Matches[0].Groups[1].Value)")
-        } else {
-            $writtenMatch = $tail | Select-String -Pattern 'title pipelines written down\s+pipelines=([1-9]\d*)' | Select-Object -Last 1
-            if ($writtenMatch) {
-                $reasons.Add("written=$($writtenMatch.Matches[0].Groups[1].Value)")
-            }
-        }
-    }
-}
-
-$canWarm = (Test-Path -LiteralPath $earlyPipelinesPath -PathType Leaf) -and (Test-Path -LiteralPath $knownPipelinesPath -PathType Leaf)
-if ($reasons.Count -gt 0 -and $canWarm) {
-    $why = $reasons -join ", "
-    Write-Host "[kaixabank] New shaders detected ($why) - running auto-warm (--used --jobs 8)..." -ForegroundColor Yellow
-    $env:VICTORY_CACHE_DIR = Join-Path $RootDir "cache"
-    $env:VICTORY_DATA_DIR = Join-Path $RootDir "data"
-    $env:VICTORY_SCALAR_SPLITS = "0"
-    $env:VICTORY_SKIP_PIPELINES = "240cb516c1af0bc3"
-    $env:VICTORY_LIBRARY = "1"
-    $prevLogFile = $env:VICTORY_LOG_FILE
-    Remove-Item Env:VICTORY_LOG_FILE -ErrorAction SilentlyContinue
-    & $exePath warm --used --jobs 8
-    $warmExit = $LASTEXITCODE
-    if ($null -ne $prevLogFile) { $env:VICTORY_LOG_FILE = $prevLogFile }
-    if ($warmExit -eq 0) {
-        Write-Host "[kaixabank] Auto-warm completed." -ForegroundColor Green
-    } else {
-        Write-Warning "Auto-warm exited with code $warmExit"
-    }
-} elseif ($reasons.Count -gt 0) {
-    Write-Host "[kaixabank] New pipelines detected, waiting for initial cache before warming." -ForegroundColor DarkGray
-} else {
-    Write-Host "[kaixabank] No new shaders - skipping auto-warm." -ForegroundColor DarkGray
 }
 
 if ($exitCode -ne 0 -and -not $ctrlCPressed) {

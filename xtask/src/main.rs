@@ -31,7 +31,7 @@ enum Cmd {
     InstallHooks,
     /// Fetch the D3D12 Agility SDK runtime (Microsoft's NuGet package,
     /// pinned and hash-checked) into `<target>/<profile>/D3D12/` beside
-    /// victory.exe. Needed on Windows 10, whose in-box D3D12 stops at shader
+    /// larp.exe. Needed on Windows 10, whose in-box D3D12 stops at shader
     /// model 6.5.
     Agility {
         /// Cargo's target folder. Default: `CARGO_TARGET_DIR`, else `target`.

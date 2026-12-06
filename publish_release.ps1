@@ -1,6 +1,6 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
-    [string]$Tag = "v0.30",
+    [string]$Tag = "v1.0",
     [string]$Title = "",
     [string]$Repo = "kaix777/kaixabank",
     [string]$Branch = "main",
@@ -103,13 +103,13 @@ function Build-And-Package {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stageDir "presets") -Force | Out-Null
 
-    Write-Host ("[Build] Compiling victory ({0}: RUSTFLAGS='{1}')..." -f $ArchLabel, $RustFlagsValue) -ForegroundColor Yellow
+    Write-Host ("[Build] Compiling larp ({0}: RUSTFLAGS='{1}')..." -f $ArchLabel, $RustFlagsValue) -ForegroundColor Yellow
     $prevRustFlags = $env:RUSTFLAGS
     $env:RUSTFLAGS = $RustFlagsValue
     try {
         Push-Location $repoRoot
         try {
-            Invoke-Checked -FilePath "cargo" -Arguments @("build", "--release", "--offline", "--locked", "-p", "victory")
+            Invoke-Checked -FilePath "cargo" -Arguments @("build", "--release", "--offline", "--locked", "-p", "larp")
         } finally {
             Pop-Location
         }
@@ -121,7 +121,7 @@ function Build-And-Package {
         }
     }
 
-    $builtExe = Join-Path $TargetDir "release\victory.exe"
+    $builtExe = Join-Path $TargetDir "release\larp.exe"
     if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
         throw "Built binary not found: $builtExe"
     }
@@ -158,6 +158,8 @@ function Build-And-Package {
         Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir ("presets\" + $pf)) -Force
     }
 
+    Copy-Item -LiteralPath (Join-Path $repoRoot "options.ini") -Destination (Join-Path $stageDir "options.ini") -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot "bindings.ini") -Destination (Join-Path $stageDir "bindings.ini") -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $stageDir "README.md") -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $stageDir "LICENSE") -Force
 
@@ -197,9 +199,9 @@ function Get-ReleaseNotes {
         $raw = Get-Content -LiteralPath $changelogPath -Encoding UTF8
         $capture = $false
         foreach ($line in $raw) {
-            if ($line -match '^## Post-Milestone 5 Fixes' -or $line -match '^## Architectural Milestones') {
+            if ($line -match '^## v1\.0') {
                 $capture = $true
-            } elseif ($capture -and $line -match '^## Earlier Optimization Blocks') {
+            } elseif ($capture -and $line -match '^## Post-Milestone') {
                 break
             }
             if ($capture) {
@@ -209,13 +211,13 @@ function Get-ReleaseNotes {
     }
 
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine("## kaixabank $TagName")
+    [void]$sb.AppendLine("## kaixabank $TagName (AMD Edition)")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("### Packages")
-    [void]$sb.AppendLine('- **`kaixabank-win64-znver4.zip`** — Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), `kaixabank.exe` optimized for **AMD Ryzen 7000 / 9000 (`znver4` / AVX-512)**, `presets/`, and fallback `.bat` scripts.')
-    [void]$sb.AppendLine('- **`kaixabank-win64-generic.zip`** — Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), portable **`x86-64-v3` (AVX2)** `kaixabank.exe` for Zen 2 / Zen 3 and Intel CPUs without AVX-512, `presets/`, and fallback `.bat` scripts.')
+    [void]$sb.AppendLine('- **`kaixabank-win64-znver4.zip`** - Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), `kaixabank.exe` optimized for **AMD Ryzen 7000 / 9000 (`znver4` / AVX-512)**, `presets/`, `options.ini`, `bindings.ini`, and launcher scripts.')
+    [void]$sb.AppendLine('- **`kaixabank-win64-generic.zip`** - Includes `kaixabank-launcher.exe` (Edge WebView2 GUI), portable **`x86-64-v3` (AVX2)** `kaixabank.exe` for Zen 2 / Zen 3 and Intel CPUs without AVX-512, `presets/`, `options.ini`, `bindings.ini`, and launcher scripts.')
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("> **Zero-Asset Policy:** These archives contain only `kaixabank-launcher.exe`, `kaixabank.exe`, `presets/`, fallback launcher scripts, `README.md`, and `LICENSE`. No game files, caches, logs, or proprietary DLLs are included.")
+    [void]$sb.AppendLine("> **Zero-Asset Policy:** These archives contain only `kaixabank-launcher.exe`, `kaixabank.exe`, `presets/`, launcher scripts, `options.ini`, `bindings.ini`, `README.md`, and `LICENSE`. No game files, caches, logs, or proprietary DLLs are included.")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("### Checksums (SHA-256)")
     [void]$sb.AppendLine('```text')
@@ -296,7 +298,7 @@ if ($LASTEXITCODE -eq 0) { $exists = $true }
 $ErrorActionPreference = $prevErr
 
 if ($exists) {
-    Write-Host "Release '$Tag' already exists — updating notes and clobbering assets..." -ForegroundColor Yellow
+    Write-Host "Release '$Tag' already exists - updating notes and clobbering assets..." -ForegroundColor Yellow
     Invoke-Checked -FilePath $ghExe -Arguments (@("release", "edit", $Tag, "--repo", $Repo, "--title", $releaseTitle, "--notes-file", $notesPath))
     Invoke-Checked -FilePath $ghExe -Arguments (@("release", "upload", $Tag) + $assetArgs + @("--clobber", "--repo", $Repo))
 } else {

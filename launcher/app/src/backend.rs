@@ -842,10 +842,10 @@ mod tests {
 
     #[test]
     fn semver_tag_comparison_detects_newer_releases() {
-        assert!(is_newer_tag("v0.31", "v0.30"));
-        assert!(is_newer_tag("v1.0.0", "v0.30"));
-        assert!(!is_newer_tag("v0.30", "v0.30"));
-        assert!(!is_newer_tag("v0.29", "v0.30"));
+        assert!(is_newer_tag("v1.1", "v1.0"));
+        assert!(is_newer_tag("v1.0.1", "v1.0"));
+        assert!(!is_newer_tag("v1.0", "v1.0"));
+        assert!(!is_newer_tag("v0.30", "v1.0"));
     }
 
     #[test]

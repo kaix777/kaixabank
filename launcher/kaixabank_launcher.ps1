@@ -260,7 +260,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
                         <Button x:Name="BtnMin" Content="-" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0" Margin="0,0,8,0"/>
-                        <Button x:Name="BtnClose" Content="✕" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0"/>
+                        <Button x:Name="BtnClose" Content="X" Style="{StaticResource GlassBtn}" Width="38" Height="34" Padding="0"/>
                     </StackPanel>
                 </Grid>
 
@@ -284,7 +284,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                                         <TextBlock Text="RECOMMENDED" FontSize="9.5" FontWeight="Bold" Foreground="#7CF3FF"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="1920x1080 · Lower VRAM/RAM/COMMIT · RDNA3 city streaming optimizations"
+                                <TextBlock Text="1920x1080 | Series S | Native AMD RDNA 3 | FSR + FG | RT OFF"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
@@ -297,7 +297,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                                         <TextBlock Text="CONSOLE MODE" FontSize="9.5" FontWeight="Bold" Foreground="#FFD4AE"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="Native Xbox Series X profile · Original visual fidelity reference"
+                                <TextBlock Text="Native Xbox Series X fidelity | Native AMD RDNA 3 | FSR + FG | RT ON"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
@@ -371,7 +371,7 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="TxtStatusMsg" Text="Ready · F2/~ mouse-look · F3 HUD · F1 live menu"
+                        <TextBlock x:Name="TxtStatusMsg" Text="Ready | F2 Free Cursor | F9 Perf Panel | F10 Settings"
                                    FontSize="12" Foreground="#DCD0F0"/>
                         <TextBlock x:Name="TxtSlideStatus" Text="" FontSize="10.5" Foreground="#9A88BD" Margin="0,2,0,0"/>
                     </StackPanel>
@@ -419,7 +419,7 @@ $hwParts = New-Object System.Collections.Generic.List[string]
 $hwParts.Add($gpuLabel)
 if ($vramGb -gt 0) { $hwParts.Add("${vramGb} GB VRAM") }
 if ($ramGb -gt 0) { $hwParts.Add("${ramGb} GB RAM") }
-$txtHw.Text = $hwParts -join "  ·  "
+$txtHw.Text = $hwParts -join "  |  "
 
 $rb7800.IsChecked = ($profile -eq "rx_7800_xt")
 $rbSx.IsChecked = ($profile -eq "series_x")

@@ -1,161 +1,102 @@
 @echo off
-chcp 65001 >nul
 setlocal
+chcp 65001 >nul
+for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 
-REM ============================================================================
-REM  kaixabank - Profile: RX 7800 XT (Xbox Series S Base | 1080p)
-REM  VRAM/RAM/COMMIT containment on Series S base + RDNA3 anti-stutter + FG Sync
-REM ============================================================================
-
-set "ROOT=%~dp0.."
-for %%I in ("%ROOT%") do set "ROOT=%%~fI"
+if not exist "%ROOT%\kaixabank.exe" (
+    echo [ERROR] kaixabank.exe not found in %ROOT%.
+    pause
+    exit /b 1
+)
 
 if not exist "%ROOT%\config.bat" (
-    echo [ERROR] config.bat not found. Open "kaixabank-launcher.exe" or "kaixabank Launcher.bat" to select your game executable.
+    echo [ERROR] config.bat not found. Open "kaixabank-launcher.exe" to select your executable.
     pause
     exit /b 1
 )
+
 call "%ROOT%\config.bat"
-if not exist "%GAME_EXE%" (
-    echo [ERROR] Game executable not found: "%GAME_EXE%"
+if not defined GAME_EXE (
+    echo [ERROR] GAME_EXE is not defined in config.bat.
     pause
     exit /b 1
 )
 
-if not exist "%ROOT%\cache" mkdir "%ROOT%\cache"
-if not exist "%ROOT%\data" mkdir "%ROOT%\data"
-if not exist "%ROOT%\logs" mkdir "%ROOT%\logs"
+if not exist "%GAME_EXE%" (
+    echo [ERROR] Executable not found: %GAME_EXE%
+    pause
+    exit /b 1
+)
 
-for /f "delims==" %%V in ('set VICTORY_ 2^>nul') do set "%%V="
+if not defined GAME_DIR (
+    for %%I in ("%GAME_EXE%") do set "GAME_DIR=%%~dpI"
+    set "GAME_DIR=%GAME_DIR:~0,-1%"
+)
 
-set "VICTORY_GAME_DIR=%GAME_DIR%"
-set "VICTORY_CACHE_DIR=%ROOT%\cache"
-set "VICTORY_DATA_DIR=%ROOT%\data"
-set "VICTORY_FIDELITYFX_DIR=%ROOT%\fidelityfx"
-set "VICTORY_LOG=info"
-set "VICTORY_LOG_FILE=%ROOT%\logs\last_run.log"
+if not exist "%ROOT%\cache" mkdir "%ROOT%\cache" >nul 2>&1
+if not exist "%ROOT%\data" mkdir "%ROOT%\data" >nul 2>&1
+if not exist "%ROOT%\logs" mkdir "%ROOT%\logs" >nul 2>&1
 
-set "VICTORY_OUTPUT=1920x1080"
-set "VICTORY_PORT_CBV=0"
-set "VICTORY_FSR_PC=1"
-set "VICTORY_FSR_SHARPNESS=0.35"
-set "VICTORY_SUBMIT_TRACE=1"
-set "VICTORY_AMBIENT=0.75"
-set "VICTORY_AMBIENT_AIR=1.5"
-set "VICTORY_AMBIENT_REFLECT=1.0"
-set "VICTORY_SCALAR_SPLITS=0"
+REM Read optional launcher preferences
+set "KAIXABANK_FSR_ML=1"
+set "KAIXABANK_SHARPNESS=0.35"
+set "KAIXABANK_FG=1"
+set "KAIXABANK_VSYNC=0"
+if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"
 
-set "VICTORY_FIDELITYFX_FRAMEGEN=1"
-set "VICTORY_FRAMEGEN_HUDLESS=1"
-set "VICTORY_FRAMEGEN_AHEAD=1"
-set "VICTORY_FRAMEGEN_ASYNC=0"
-set "VICTORY_ALLOW_TEARING=1"
-set "VICTORY_VSYNC=0"
-set "VICTORY_FRAME_INTERVAL_MS=16.667"
+REM Clear any stale environment flags before applying profile
+for /f "delims==" %%V in ('set LARP_ 2^>nul') do set "%%V="
 
-set "VICTORY_COMPUTE_WAIT_MS=5000"
-set "VICTORY_COMPUTE_LATE_WAIT_MS=24"
-set "VICTORY_PIPELINE_WAIT_MS=16"
-set "VICTORY_PIPELINE_LOWEST=0"
-set "VICTORY_HELPER_PRIORITY=1"
-set "VICTORY_SUBMIT_FRAMES=2"
-set "VICTORY_CARD_STEPS=2"
-set "VICTORY_FILL_TITLE=2"
-set "VICTORY_PLACED_ORDER=1"
-set "VICTORY_FETCH_CHECK=1"
-set "VICTORY_TEXTURE_NO_WAIT=1"
-set "VICTORY_TEXTURE_LOOK_MS=250"
-set "VICTORY_EARLY_TEXTURES_MS=12"
-set "VICTORY_TEXTURE_STAGE_MS=20"
-set "VICTORY_RELAY=2"
-set "VICTORY_WIDE_BACK=1"
-set "VICTORY_WIDE_SPIN=100"
-set "VICTORY_CARD_REHASH_RUNS=1"
-set "VICTORY_JOIN_COPIES=1"
-set "VICTORY_JOIN_BARRIERS=1"
-set "VICTORY_UP_QUEUE=1"
-set "VICTORY_INDIRECT_WINDOW=0"
-set "VICTORY_RELAY_COPY=1"
-set "VICTORY_INDIRECT_BATCH=1"
-set "VICTORY_MAP_THREADS=auto"
-set "VICTORY_CARD_AWAKE=1"
-set "VICTORY_SHOW_AFTER=1"
-set "VICTORY_KEEP_SHOWN=2"
-set "VICTORY_TEXTURE_AWAY_MS=1500"
-set "VICTORY_THIN=1"
-set "VICTORY_THIN_THREADS=8"
-set "VICTORY_LAND_THREADS=4"
-set "VICTORY_WIDE_THREADS=8"
-set "VICTORY_VIEW_THREADS=4"
-set "VICTORY_UNDER_THREADS=3"
-set "VICTORY_LANE_CORE=0"
-set "VICTORY_LAND_SKIP=1"
-set "VICTORY_JOIN_PARTS=20"
-set "VICTORY_JOIN_LISTS=128"
-set "VICTORY_GUARD_HOT=150"
-set "VICTORY_UPLOAD_AHEAD=1"
-set "VICTORY_HOLES_ONCE=30"
-set "VICTORY_FILE_CACHE=1"
-set "VICTORY_WC_NO_BACK=1"
-set "VICTORY_CLOSED_PLAN=1"
-set "VICTORY_PORT_JOURNAL=1"
-set "VICTORY_PORT_GUARD=1"
-set "VICTORY_PORT_DESCRIPTORS=1"
-set "VICTORY_PORT_DESCRIPTORS_EVERY=2"
-set "VICTORY_PORT_DESCRIPTORS_CHECK=48"
-set "VICTORY_SYNC_FINE=1"
-set "VICTORY_SWEEP_ASYNC=1"
+REM --- Profile 1: RX 7800 XT (AMD RDNA 3 Native Performance, Series S 1920x1080) ---
+set "LARP_GAME_DIR=%GAME_DIR%"
+set "LARP_CACHE_DIR=%ROOT%\cache"
+set "LARP_DATA_DIR=%ROOT%\data"
+set "LARP_LOG=info"
+set "LARP_FSR_PATH=%ROOT%\fidelityfx"
+set "LARP_SHADER_REPLACE=%ROOT%\shader-replace"
+set "LARP_MNK_BINDINGS=%ROOT%\bindings.ini"
 
-set "VICTORY_LIBRARY=1"
-set "VICTORY_LIBRARY_STORE_LATER=1"
-set "VICTORY_LIBRARY_SAVE_S=180"
-set "VICTORY_PIPELINE_BOOK=1"
-set "VICTORY_PIPELINE_WORKERS=6"
+REM Display, AMD FSR Upscaling & Frame Generation
+set "LARP_RESOLUTION=1920x1080"
+set "LARP_UPSCALER=fsr"
+set "LARP_UPSCALER_SCALE=0.6667"
+set "LARP_SHARPENING=%KAIXABANK_SHARPNESS%"
+set "LARP_FRAME_GENERATOR=fsr"
+if "%KAIXABANK_FG%"=="0" (
+    set "LARP_FRAME_GENERATION=0"
+) else (
+    set "LARP_FRAME_GENERATION=2"
+)
+set "LARP_FRAME_RATE=60"
 
-set "VICTORY_RESIDENCY=1"
-set "VICTORY_DSTORAGE_WORKERS=8"
-set "VICTORY_SEGMENT_TIGHT=90"
-set "VICTORY_STAGING_IDLE_MS=4000"
-set "VICTORY_WINDOW_IDLE_MS=20000"
-set "VICTORY_WINDOW_BUDGET_MB=1024"
-set "VICTORY_CARD_WINDOW_IDLE_MS=25000"
-set "VICTORY_SCRATCH_SPARE_MB=128"
-set "VICTORY_READ_KEEP_MB=16"
-set "VICTORY_WAIT_RESIDENT=textures"
-set "VICTORY_KEEP_FREED=0"
-set "VICTORY_LIST_IDLE_MOST=512"
-set "VICTORY_LIST_IDLE_TRIM_S=25"
-set "VICTORY_LATE_WAIT_LISTS=512"
-set "VICTORY_BURY_LAG=4"
-set "VICTORY_SNAPSHOT_POOL=24"
-set "VICTORY_MEMORY_MAP=0"
-set "VICTORY_FILE_PHYSICAL=0"
-set "VICTORY_STAGING_BAR=0"
-set "VICTORY_CARD_BUFFERS_MB=1024"
-set "VICTORY_WINDOWS_BAR_MB=768"
-set "VICTORY_WINDOWS_BAR_PERCENT=70"
-set "VICTORY_CARD_WINDOWS_MB=512"
-set "VICTORY_CARD_WINDOWS_PERCENT=70"
-set "VICTORY_TEXTURE_KEEP_PERCENT=78"
-set "VICTORY_TEXTURE_ROOM_PERCENT=95"
-set "VICTORY_PRESSURE_LEVELS=2"
-set "VICTORY_SEND_BAR=0"
-set "VICTORY_PHASE2_PROFILE=1"
-
-set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
-set "VICTORY_KBM_PC=1"
-set "VICTORY_PANEL=1"
-set "VICTORY_PANEL_POS=top-right"
+REM AMD RDNA 3 Stability, Ray Tracing Toggle & Audio/Input Optimizations
+set "LARP_RAY_TRACING=0"
+set "LARP_SUBRENDER_WORKERS=8"
+set "LARP_DSP_GAIN=1"
+set "LARP_DSP_CONVOLVE=1"
+set "LARP_PIPELINE_WAIT=1"
+set "LARP_KEYBOARD=1"
+set "LARP_MOUSE_SENS=1.0"
+set "LARP_SKIP_PIPELINES=240cb516c1af0bc3"
+set "LARP_PERF_OVERLAY=1"
 
 echo ============================================================================
-echo  kaixabank - RX 7800 XT (Xbox Series S Base ^| 1920x1080 ^| FG 2x Ahead)
-echo  Controls: F2 or ~ = mouse-look ^| F3 = HUD ^| F1 = live menu
-echo  Press Ctrl+C in this console to exit cleanly and export logs.
+echo  kaixabank v1.0 ^(AMD Edition^) - RX 7800 XT Profile ^(Series S 1080p^)
+echo  Hardware : Ryzen 7 7800X3D + Radeon RX 7800 XT 16 GB ^(Native RDNA 3^)
+echo  Pipeline : FSR Native + FSR FG ^| Ray Tracing OFF ^(options.ini configurable^)
+echo  Runtime  : %ROOT%\kaixabank.exe
 echo ============================================================================
-pushd "%ROOT%"
+echo.
+
 if exist "%ROOT%\run_session.ps1" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\run_session.ps1" -RootDir "%ROOT%" -ConsoleMode "series-s" -GameExe "%GAME_EXE%"
 ) else (
-    start "" /WAIT /B "%ROOT%\kaixabank.exe" run --console series-s "%GAME_EXE%" --execute
+    "%ROOT%\kaixabank.exe" run --console series-s "%GAME_EXE%" --execute
 )
-popd
+set "EXIT_CODE=%ERRORLEVEL%"
+if not "%EXIT_CODE%"=="0" (
+    echo.
+    echo [ERROR] Process exited with code %EXIT_CODE%. Check %ROOT%\logs\last_run.log.
+    pause
+)
+exit /b %EXIT_CODE%
