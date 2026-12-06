@@ -40,10 +40,65 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+/// Optional mirror log file opened from `LARP_LOG_FILE` at initialization.
+static LOG_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+
+fn log_file() -> Option<&'static Mutex<File>> {
+    LOG_FILE
+        .get_or_init(|| {
+            let path = std::env::var_os("LARP_LOG_FILE")?;
+            if path.is_empty() {
+                return None;
+            }
+            if let Some(parent) = std::path::Path::new(&path).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .ok()
+                .map(Mutex::new)
+        })
+        .as_ref()
+}
+
+struct TeeStderr;
+
+impl Write for TeeStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(buf)?;
+        if let Some(file) = log_file()
+            && let Ok(mut f) = file.lock()
+        {
+            let _ = f.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().lock().flush();
+        if let Some(file) = log_file()
+            && let Ok(mut f) = file.lock()
+        {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
 
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
@@ -72,7 +127,7 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(|| TeeStderr),
         )
         .try_init();
 }

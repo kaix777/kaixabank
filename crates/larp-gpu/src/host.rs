@@ -1755,6 +1755,10 @@ pub(crate) struct HostList {
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Whether this list builds or copies host ray-tracing structures or writes `crate::rt` pool memory.
+    rt_writes: std::sync::atomic::AtomicBool,
+    /// Whether this list binds host ray-tracing structures or `crate::rt` pool memory for tracing.
+    rt_reads: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -3764,6 +3768,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether the submission writes host RT acceleration structures or the RT positions pool.
+    rt_writes: bool,
+    /// Whether the submission reads host RT acceleration structures or the RT positions pool.
+    rt_reads: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -3811,6 +3819,12 @@ impl Touch {
             }
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
+            }
+            if list.rt_writes.load(Ordering::Relaxed) {
+                t.rt_writes = true;
+            }
+            if list.rt_reads.load(Ordering::Relaxed) {
+                t.rt_reads = true;
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -3904,6 +3918,9 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
+        s.order = true;
+    }
+    if (a.rt_writes && (b.rt_reads || b.rt_writes)) || (b.rt_writes && (a.rt_reads || a.rt_writes)) {
         s.order = true;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
@@ -5982,6 +5999,8 @@ impl Host {
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
+                rt_writes: std::sync::atomic::AtomicBool::new(false),
+                rt_reads: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -9600,6 +9619,8 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_writes.store(false, Ordering::Relaxed);
+        self.rt_reads.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -10035,6 +10056,16 @@ impl HostList {
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+    }
+
+    /// Marks this list as building/copying host RT acceleration structures or pool data.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_writes.store(true, Ordering::Relaxed);
+    }
+
+    /// Marks this list as tracing/reading host RT acceleration structures or pool data.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_reads.store(true, Ordering::Relaxed);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -13436,7 +13467,7 @@ fn pump() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wave_override;
+    use super::{Touch, meet, parse_wave_override};
 
     #[test]
     fn wave_override_respects_device_bounds() {
@@ -13444,5 +13475,19 @@ mod tests {
         assert_eq!(parse_wave_override("64", 32, 64), Some(64));
         assert_eq!(parse_wave_override("64", 32, 32), None);
         assert_eq!(parse_wave_override("16", 32, 64), None);
+    }
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes() {
+        let mut w = Touch::default();
+        w.rt_writes = true;
+        let mut r = Touch::default();
+        r.rt_reads = true;
+        let r2 = Touch::default();
+        assert!(meet(&w, &r).order);
+        assert!(meet(&r, &w).order);
+        assert!(meet(&w, &w).order);
+        assert!(!meet(&r, &r).order);
+        assert!(!meet(&r, &r2).order);
     }
 }

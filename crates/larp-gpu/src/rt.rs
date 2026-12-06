@@ -563,7 +563,9 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        l4.ResourceBarrier(&[uav_barrier()]);
     }
+    crate::barriers::rt_sync(&list);
     list.keep(&scratch);
     list.close();
     host.execute(&[&list]);
@@ -1179,6 +1181,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    list.note_rt_read();
     if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -1878,6 +1881,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             );
         });
     }
+    list.note_rt_read();
     true
 }
 
@@ -2266,6 +2270,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         // SAFETY: an open list; both structures live while the list holds them.
+        crate::barriers::rt_sync(l);
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -2289,6 +2294,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        crate::barriers::rt_sync(l);
+        l.note_rt_write();
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3003,6 +3010,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
+        crate::barriers::rt_sync(l);
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
@@ -3040,8 +3048,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // offset in it, for a rehydrate), and its scratch byte requirement.
+    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3133,9 +3141,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => scratch_at.push((Ok(at), need)),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    scratch_at.push((Err(scratch_len), need));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
             }
@@ -3281,6 +3289,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     if descs.is_empty() {
+        if passes {
+            l.note_rt_write();
+        }
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3309,6 +3320,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    crate::barriers::rt_sync(l);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3316,27 +3328,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // Track destination addresses and scratch intervals since the last barrier so BLAS builds
+    // sharing or overlapping title scratch serialize cleanly on RDNA 3 instead of colliding.
+    let mut active_builds: Vec<(u64, u64, u64)> = Vec::new();
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            if desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
-                l4.ResourceBarrier(&[uav_barrier()]);
-            }
-            desc.ScratchAccelerationStructureData = match *at {
+        for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
+            let scratch_addr = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            let scratch_end = scratch_addr.saturating_add(need.max(256));
+            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            let is_update = (desc.Inputs.Flags.0
+                & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0)
+                != 0;
+            if needs_build_barrier(&active_builds, is_top, is_update, desc.DestAccelerationStructureData, scratch_addr, scratch_end) {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                crate::barriers::rt_sync(l);
+                active_builds.clear();
+            }
+            desc.ScratchAccelerationStructureData = scratch_addr;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            active_builds.push((desc.DestAccelerationStructureData, scratch_addr, scratch_end));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    crate::barriers::rt_sync(l);
+    l.note_rt_write();
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
@@ -3432,6 +3458,25 @@ fn give_sizes(
     }
     // SAFETY: an open list.
     unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    crate::barriers::rt_sync(l);
+}
+
+/// Returns whether a barrier must precede a ray-tracing acceleration structure build because it
+/// builds a top-level AS (consuming earlier BLAS writes), performs an in-place update, or aliases a
+/// destination or scratch interval already used since the last barrier.
+fn needs_build_barrier(
+    active: &[(u64, u64, u64)],
+    is_top: bool,
+    is_update: bool,
+    dest: u64,
+    scratch_start: u64,
+    scratch_end: u64,
+) -> bool {
+    is_top
+        || is_update
+        || active.iter().any(|&(prev_dest, prev_s, prev_e)| {
+            prev_dest == dest || (scratch_start < prev_e && prev_s < scratch_end)
+        })
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4962,5 +5007,25 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_build_barrier;
+
+    #[test]
+    fn build_barrier_catches_top_update_and_scratch_or_dest_alias() {
+        let active = vec![(0x1000, 0x2000, 0x3000)];
+        // Disjoint BLAS build needs no extra barrier.
+        assert!(!needs_build_barrier(&active, false, false, 0x4000, 0x3000, 0x3800));
+        // Duplicate or overlapping scratch requires a barrier.
+        assert!(needs_build_barrier(&active, false, false, 0x4000, 0x2000, 0x3000));
+        assert!(needs_build_barrier(&active, false, false, 0x4000, 0x2800, 0x3800));
+        // Same destination requires a barrier.
+        assert!(needs_build_barrier(&active, false, false, 0x1000, 0x5000, 0x6000));
+        // TLAS or update always requires a barrier.
+        assert!(needs_build_barrier(&[], true, false, 0x4000, 0x3000, 0x3800));
+        assert!(needs_build_barrier(&[], false, true, 0x4000, 0x3000, 0x3800));
     }
 }

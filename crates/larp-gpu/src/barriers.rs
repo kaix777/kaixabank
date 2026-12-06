@@ -981,6 +981,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Full enhanced global barrier (`SYNC_ALL -> SYNC_ALL`, `ACCESS_COMMON -> ACCESS_COMMON`)
+/// used around host ray-tracing builds, copies, and compute pre-passes so shader UAV writes,
+/// non-pixel shader reads, and AS build/trace engines synchronize cleanly on AMD RDNA 3.
+pub(crate) fn rt_sync(list: &HostList) {
+    record(&list.list7, &[FULL], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
