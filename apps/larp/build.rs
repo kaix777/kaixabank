@@ -86,12 +86,16 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+const UNCAPPED_DEFS: [&str; 3] = ["-DHEAP_END=2097151u", "-DTITLE_END=1703934u", "-DHEAP_VIEW=1703935u"];
+const PORTABLE_DEFS: [&str; 3] = ["-DHEAP_END=999999u", "-DTITLE_END=606782u", "-DHEAP_VIEW=606783u"];
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defs: &[&str; 3]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(defs)
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -103,25 +107,17 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
-    println!("cargo:rerun-if-changed={}", shaders.display());
-    println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
-    newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+fn compile_target(
+    files: &[PathBuf],
+    out: &Path,
+    include: Option<SystemTime>,
+    build_rs: Option<SystemTime>,
+    defs: &[&str; 3],
+) -> Vec<String> {
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut failed: Vec<String> = Vec::new();
-    for path in &files {
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    for path in files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -137,7 +133,7 @@ fn replacements() {
         let from = modified(path);
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
-            if modified(&to) < from
+            if modified(&to) < from.max(build_rs)
                 && let Err(e) = std::fs::copy(path, &to)
             {
                 failed.push(format!("{}: {e}", to.display()));
@@ -145,12 +141,57 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include && Some(made) >= build_rs) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
-        }
+        jobs.push((path.clone(), to, profile));
+    }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(1, 8))
+            .min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let errs = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    while let Some((path, to, profile)) = {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        jobs.get(i)
+                    } {
+                        if let Err(e) = compile(&compiler, path, to, profile, defs) {
+                            errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                        }
+                    }
+                });
+            }
+        });
+        failed.extend(errs.into_inner().unwrap_or_else(|e| e.into_inner()));
+    }
+    failed
+}
+
+fn replacements() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace");
+    let portable_out = out.join("portable");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let Ok(entries) = std::fs::read_dir(&sources) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.sort();
+    let mut include = None;
+    newest_include(&shaders, &mut include);
+    let build_rs = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
+    let mut failed = compile_target(&files, &out, include, build_rs, &UNCAPPED_DEFS);
+    if failed.is_empty() {
+        failed = compile_target(&files, &portable_out, include, build_rs, &PORTABLE_DEFS);
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

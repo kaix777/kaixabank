@@ -3363,9 +3363,7 @@ impl<'a> Lower<'a> {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;

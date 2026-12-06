@@ -149,8 +149,13 @@ struct File {
     interface: Option<Interface>,
 }
 
+/// Loaded replacement shaders: the primary folder (`UNCAPPED_VIEWS` = 2M views
+/// on AMD RDNA 3) and the optional `portable/` variant (`PORTABLE_VIEWS` = 1M
+/// views on Tier-2/NVIDIA hosts).
+type Loaded = VariantMap<File>;
+
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<Loaded, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -183,19 +188,48 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    files(larp_shader::emit::view_heap_limit()).get(&(hash.to_owned(), stage))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            folder().and_then(|dir| {
+                let primary = read_variant(&dir, "primary")?;
+                let portable_dir = dir.join("portable");
+                let portable = if portable_dir.is_dir() {
+                    read_variant(&portable_dir, "portable")?
+                } else {
+                    HashMap::new()
+                };
+                Ok(Loaded { primary, portable })
+            })
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+/// The usable files matching `heap_limit`, read by [`open`] at the start.
+fn files(heap_limit: u32) -> &'static HashMap<(String, &'static str), File> {
+    let loaded = FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start");
+    select_variant(loaded, heap_limit)
+}
+
+fn select_variant<'a, T>(loaded: &'a VariantMap<T>, heap_limit: u32) -> &'a HashMap<(String, &'static str), T> {
+    if heap_limit > 0 && heap_limit < 1_500_000 && !loaded.portable.is_empty() {
+        &loaded.portable
+    } else {
+        &loaded.primary
+    }
+}
+
+struct VariantMap<T> {
+    primary: HashMap<(String, &'static str), T>,
+    portable: HashMap<(String, &'static str), T>,
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
@@ -219,7 +253,7 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read_variant(dir: &Path, variant: &str) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -295,6 +329,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
+        variant,
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
@@ -830,4 +865,29 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_variant_picks_portable_only_below_uncapped_threshold() {
+        let mut primary = HashMap::new();
+        primary.insert(("0000000000000001".to_owned(), "compute"), 2_097_151u32);
+        let mut portable = HashMap::new();
+        portable.insert(("0000000000000001".to_owned(), "compute"), 999_999u32);
+        let loaded = VariantMap { primary, portable };
+        let key = ("0000000000000001".to_owned(), "compute");
+
+        assert_eq!(select_variant(&loaded, 2_097_151).get(&key), Some(&2_097_151));
+        assert_eq!(select_variant(&loaded, 0).get(&key), Some(&2_097_151));
+        assert_eq!(select_variant(&loaded, 999_999).get(&key), Some(&999_999));
+
+        let without_portable = VariantMap {
+            primary: loaded.primary.clone(),
+            portable: HashMap::new(),
+        };
+        assert_eq!(select_variant(&without_portable, 999_999).get(&key), Some(&2_097_151));
+    }
 }

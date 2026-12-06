@@ -563,19 +563,22 @@ fn emit_forms(
     // lane runs: once more with its early-outs left out
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
+    let wave32 = host_uses_wave32();
     let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave)) => wave32 && *wave == Some(64),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+    if stuck && native.stage == HwStage::Cs && native.wave64 {
+        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            matches!(r, Ok((_, wave)) if !wave32 || *wave != Some(64))
+        };
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+        if wave32 && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
@@ -605,7 +608,7 @@ fn emit_forms(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+        if wave32 && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -616,7 +619,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+        if wave32 && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -651,14 +654,14 @@ fn emit_forms(
                 // program as it is: no skip is left out, so a wave with no lane left for a
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
+                if wave32 && by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
                 }
             }
-            if exact_only {
+            if exact_only || !wave32 {
                 continue;
             }
             // The program as it is before its other forms: a host wave on
@@ -685,7 +688,7 @@ fn emit_forms(
                 }
             }
         }
-        if !exact_only {
+        if wave32 && !exact_only {
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
@@ -1147,4 +1150,26 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn needs_retry_for_wave(original_wave64: Result<Option<u32>, &'static str>, wave32_host: bool) -> bool {
+        match original_wave64 {
+            Ok(wave) => wave32_host && wave == Some(64),
+            Err(what) => lower::needs_every_lane(what),
+        }
+    }
+
+    #[test]
+    fn wave64_host_retries_when_every_lane_is_required() {
+        assert!(needs_retry_for_wave(
+            Err("a wave sum of 16-bit floats where not every lane runs"),
+            false
+        ));
+        assert!(!needs_retry_for_wave(Ok(Some(64)), false));
+        assert!(needs_retry_for_wave(Ok(Some(64)), true));
+    }
 }
