@@ -136,7 +136,7 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.lasting() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -155,7 +155,8 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep_lasting = made.is_some() && self.lasting();
+        let keep = made.is_none() || keep_lasting || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -190,13 +191,20 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether any shader in this pipeline is a one-shot decoration/skin
+    /// bake pixel shader (`BAKE_PIXEL_SHADERS`).
+    fn is_bake(&self) -> bool {
+        self.shaders
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.is_bake()
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -708,6 +716,22 @@ fn lasting_limits(skip: bool) -> (Duration, Duration) {
     }
 }
 
+/// Wait limits (`frame_limit`, `bank_limit`) and whether the calling thread may
+/// compile the pipeline inline via `make_here` when no worker has claimed it.
+///
+/// One-shot `BAKE_PIXEL_SHADERS` (character skin/decoration bakes) always keep
+/// the full wait budget and inline compilation even under `LARP_PIPELINE_WAIT=0`,
+/// so skin bakes are never dropped for a whole session; recurring compute shaders
+/// keep the short skip caps to eliminate multi-second city stutters.
+fn lasting_wait_policy(skip: bool, is_bake: bool, is_compute: bool) -> (Duration, Duration, bool) {
+    if is_bake {
+        (LASTING_FRAME, LASTING_BANK, !is_compute)
+    } else {
+        let (frame_limit, bank_limit) = lasting_limits(skip);
+        (frame_limit, bank_limit, !skip && !is_compute)
+    }
+}
+
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
 /// all of a frame's such waits together, and what is banked
@@ -718,7 +742,7 @@ fn lasting_limits(skip: bool) -> (Duration, Duration) {
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     let skip = pipeline_wait_skip();
-    let (frame_limit, bank_limit) = lasting_limits(skip);
+    let (frame_limit, bank_limit, allow_make_here) = lasting_wait_policy(skip, p.is_bake(), p.computes());
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -751,7 +775,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !skip && !p.computes() && claim(p) {
+    if allow_make_here && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -841,16 +865,32 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Hands `p` to the workers at the front of the priority queue (`REQUESTED`),
+/// used for one-shot skin bake pixel shaders (`BAKE_PIXEL_SHADERS`).
+fn queue_priority(p: &Arc<Pending>) {
+    if p.warmed.load(Ordering::Relaxed) {
+        return;
+    }
+    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+        start(p, REQUESTED);
+        bump(p);
+    }
+}
+
 /// At the title's creation of a pipeline: the one with its key.
 /// By default (`LARP_PREWARM_ALL=0`), compilation stays on-demand via `ready()`
 /// to avoid queueing ~84k unused PSOs in the background; set `LARP_PREWARM_ALL=1`
-/// to precompile all created pipelines in background workers.
+/// to precompile all created pipelines in background workers. Lasting shaders
+/// (`compute` and one-shot `BAKE_PIXEL_SHADERS`) are always queued early so
+/// workers compile them ahead of first use, with bake shaders prioritized first.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if prewarm_all_enabled() || p.lasting() {
+    if p.is_bake() {
+        queue_priority(&p);
+    } else if prewarm_all_enabled() || p.lasting() {
         queue(&p);
     }
     p
@@ -1396,7 +1436,7 @@ fn say_drained() {
 mod tests {
     use super::{
         Duration, LASTING_BANK, LASTING_FRAME, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, lasting_limits,
-        parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all,
+        lasting_wait_policy, parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all,
     };
 
     #[test]
@@ -1414,6 +1454,22 @@ mod tests {
         assert_eq!(frame_wait_budget(false), WAIT_BUDGET);
         assert_eq!(lasting_limits(true), (Duration::from_millis(100), Duration::from_millis(250)));
         assert_eq!(lasting_limits(false), (LASTING_FRAME, LASTING_BANK));
+    }
+
+    #[test]
+    fn bake_pipelines_keep_full_wait_and_inline_compile_when_skipping() {
+        assert_eq!(
+            lasting_wait_policy(true, true, false),
+            (LASTING_FRAME, LASTING_BANK, true)
+        );
+        assert_eq!(
+            lasting_wait_policy(true, false, true),
+            (Duration::from_millis(100), Duration::from_millis(250), false)
+        );
+        assert_eq!(
+            lasting_wait_policy(false, false, false),
+            (LASTING_FRAME, LASTING_BANK, true)
+        );
     }
 
     #[test]
