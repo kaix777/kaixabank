@@ -92,7 +92,7 @@ if (Test-Path -LiteralPath $d3dSrc -PathType Container) {
 if (Test-Path -LiteralPath $srSrc -PathType Container) {
     $srDst = Join-Path $RunDir "shader-replace"
     if (-not (Test-Path -LiteralPath $srDst)) { New-Item -ItemType Directory -Path $srDst -Force | Out-Null }
-    Copy-Item -Path (Join-Path $srSrc "*") -Destination $srDst -Force
+    Copy-Item -Path (Join-Path $srSrc "*") -Destination $srDst -Recurse -Force
 }
 
 # 5. Sync presets, launcher scripts, and configuration files

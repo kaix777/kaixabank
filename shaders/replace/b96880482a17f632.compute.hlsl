@@ -56,9 +56,9 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint NULL_SLOT = HEAP_END;        // the heap's null slot
+static const uint TITLE_SLOTS_END = TITLE_END;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = HEAP_VIEW;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a typed element index
 
