@@ -51,6 +51,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Queued in smart background mode for a shader already seen in play (`used-pipelines.txt`):
+    /// load from disk blobs and keep the host pipeline resident even before its first draw.
+    warm_keep: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -77,6 +80,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            warm_keep: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -95,6 +99,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            warm_keep: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -104,6 +109,12 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Marks this pending pipeline to load from its cached blob and stay resident in RAM
+    /// when prepared in the background before any draw asks for it.
+    pub(crate) fn set_warm_keep(&self) {
+        self.warm_keep.store(true, Ordering::Relaxed);
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -136,7 +147,8 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.lasting() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warm_keep = self.warm_keep.load(Ordering::Relaxed);
+        let warming = !self.lasting() && !warm_keep && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -156,7 +168,7 @@ impl Pending {
         }
         let compute = made.is_some() && self.computes();
         let keep_lasting = made.is_some() && self.lasting();
-        let keep = made.is_none() || keep_lasting || {
+        let keep = made.is_none() || keep_lasting || warm_keep || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -333,10 +345,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        super::created::note_used(&p.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -945,31 +959,53 @@ fn pipeline_wait_skip() -> bool {
     })
 }
 
+const SMART_PREWARM_KEEP_CAP: usize = 4096;
+
 fn listed() {
-    if !prewarm_all_enabled() {
-        HOLD.store(false, Ordering::Relaxed);
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-        tracing::info!(
-            "pipelines: on-demand mode active (skipping 84k background precompile; set LARP_PREWARM_ALL=1 for full prewarm)"
-        );
-        return;
-    }
-    if !pipeline_wait_skip() {
+    let full = prewarm_all_enabled();
+    if full && !pipeline_wait_skip() {
         HOLD.store(true, Ordering::Relaxed);
+    } else {
+        HOLD.store(false, Ordering::Relaxed);
     }
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
+        // SAFETY: lowering our own background prewarm loader thread priority so it never
+        // starves render/submission threads.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL as i32);
+        }
         let began = Instant::now();
-        let list = super::created::list();
-        let containers = super::created::containers();
+        let (list, whole, containers, shaders_whole) = super::created::load_with_sizes();
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
+        let used_keys = super::created::used();
+        let mut disk_keys = HashSet::with_capacity(list.len());
+        let mut tier1: Vec<Arc<Pending>> = Vec::new();
+        let mut tier2: Vec<Arc<Pending>> = Vec::new();
+        let mut target_sets: HashSet<String> = HashSet::new();
+        for l in &list {
+            let k = l.key();
+            if with_variant.contains(&k)
+                && let Some(g) = l.graphics()
+            {
+                target_sets.insert(g.target_set());
+            }
+            disk_keys.insert(k);
+        }
+        let shader_hashes: HashSet<String> = containers.keys().cloned().collect();
+        super::created::seed_disk(
+            disk_keys,
+            whole,
+            shader_hashes,
+            shaders_whole,
+            with_variant.clone(),
+            used_keys.clone(),
+        );
+        let [mut queued, mut variants, mut kept_warm, mut without_shader] = [0u64; 4];
+        for l in &list {
+            let shaders: Option<Vec<Arc<Shader>>> = l
                 .shaders
                 .iter()
                 .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
@@ -978,24 +1014,59 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
+            let graphics = l.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+            let is_lasting = p.lasting();
+            let in_used = used_keys.contains(p.key());
+            let in_quad = with_variant.contains(p.key());
+            if full {
+                queue(&p);
+                queued += 1;
+                if variant {
+                    queue(&shared(Pending::quad_of(&p)));
+                    variants += 1;
+                }
+            } else if is_lasting {
+                tier1.push(p);
+            } else if in_used || in_quad || variant {
+                if (in_used || in_quad) && (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
+                    p.set_warm_keep();
+                    kept_warm += 1;
+                }
+                tier2.push(p.clone());
+                if variant {
+                    let q = shared(Pending::quad_of(&p));
+                    if (used_keys.contains(q.key()) || in_quad) && (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
+                        q.set_warm_keep();
+                        kept_warm += 1;
+                    }
+                    tier2.push(q);
+                    variants += 1;
+                }
+            }
+        }
+        if !full {
+            for p in tier1 {
+                queue(&p);
+                queued += 1;
+            }
+            for p in tier2 {
+                queue(&p);
+                queued += 1;
             }
         }
         tracing::info!(
+            mode = if full { "full" } else { "smart-background" },
             listed = list.len(),
             queued,
+            kept_warm,
+            used_known = used_keys.len(),
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: prior-run creations queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });

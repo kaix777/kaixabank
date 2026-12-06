@@ -349,6 +349,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Lazy cache of [`all_lane_blocks`] for native wave execution without `exchange`.
+    native_all: Option<Option<Vec<bool>>>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2760,6 +2762,7 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            native_all: None,
             clane: None,
             pair: None,
             halves,
@@ -4438,12 +4441,14 @@ impl<'a> Lower<'a> {
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
-        // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
+        // say) is the ballot of the lanes that are there: all of them, where the active mask
+        // covers every lane at the defining block (`mask_all_lanes`), both on two exchanging
+        // waves and on native wave64 hosts (`!host_uses_wave32()`).
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let can_ballot_whole = !self.local && (self.exchange.is_some() || !host_uses_wave32());
+        let whole = can_ballot_whole && made.is_none_or(|b| self.mask_all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if can_ballot_whole {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);
@@ -5263,6 +5268,15 @@ impl<'a> Lower<'a> {
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+    }
+
+    /// Whether every lane runs IR block `b` (for native execution or split-wave `exchange`).
+    fn mask_all_lanes(&mut self, b: usize) -> bool {
+        if self.exchange.is_some() {
+            return self.all_lanes(b);
+        }
+        let all = self.native_all.get_or_insert_with(|| all_lane_blocks(self.x.st));
+        all.as_ref().is_some_and(|v| v.get(b).copied().unwrap_or(false))
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).

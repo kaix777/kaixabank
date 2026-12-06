@@ -28,6 +28,20 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 - **`crates/larp-shader/src/emit/lower.rs`:** Added `finish_f16` (`omod`, `clamp`, `f16_narrow`, `write_half`) for `valu16_op` and `v_interp_p2_f16`, fixing half-precision blocky artifacts on smoke, fire, blood, and vehicle glass while preserving Wave64 `needs_every_lane` support.
 - **`bindings.ini`, `options.ini`, `presets/*.bat`, `launcher/*`, `crates/larp-gpu/src/host.rs`, `crates/larp-hle/src/modules/gameinput/mnk.rs`:** Updated `bindings.ini` to the GTA V PC control layout, added `F2` free-cursor toggle (`cursor_free()`), added `driving_camera = default` and `ray_tracing = default` across `options.ini`, presets, and `kaixabank-launcher.exe` (`v1.1`).
 
+### 4. RX 7800 XT Max FPS, Stutter Elimination & Residual Shader/TDR Fixes
+- **`crates/larp-gpu/src/rt.rs`:**
+  - Removed redundant legacy `uav_barrier()` calls adjacent to `barriers::rt_sync` in `make_empty`, `copied`, `record_jobs` (instance-array loop, pre/post build barriers), and `give_sizes`; deduplicated per-TLAS `rt_sync` inside `record_jobs`, skipped empty-`active_builds` first-build barriers, and skipped trailing `give_sizes` sync when no buffer copies occurred.
+  - Added `effective_build_flags` so per-frame TLAS and non-compacted dynamic (`ALLOW_UPDATE && !ALLOW_COMPACTION`) BLAS builds use `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`, keeping `PREFER_FAST_TRACE` for static/compacted BLAS geometry.
+- **`presets/1_RX_7800_XT.bat`:** Tuned default `LARP_UPSCALER_SCALE` from `0.6667` to `0.58` (FSR Balanced, `1120x624` internal -> `1920x1080`, preserving `KAIXABANK_SHARPNESS=0.35`).
+- **`crates/larp-gpu/src/pipeline/{created.rs,make.rs,blobs.rs}`:**
+  - Implemented smart background precompilation (`THREAD_PRIORITY_BELOW_NORMAL`, zero menu hold `HOLD = false`) that loads creation/shader records once (`load_with_sizes` + `seed_disk`, avoiding 250 MB synchronous re-reads during `save()`) and queues Tier 1 (`compute` + `BAKE_PIXEL_SHADERS`) and Tier 2 (`used-pipelines.txt` + `quad-pipelines.txt` with `set_warm_keep()` up to `4096` resident PSOs).
+  - Eliminated extra `Arc::from` payload copies in `blobs::read` (`Found::Disk(Vec<u8>)`) and merged header+payload writes in `blobs::write` into a single `write_all`.
+- **`crates/larp-gpu/src/{host.rs,draw.rs}`:** Optimized `preparing` CPU hot paths (`FastMap` for `Batch::index` and `spans`, empty `PLANNED` fast-path skipping in `submit_with`/`run_deferred`, `has_carded_writes` list flag so `card_before` skips scanning non-carded `Deferred::copies`, flattened `backs`/`writes` collection, empty `owned_all` partition skip, and zero-alloc fast paths in `draw::State::stage_lists`).
+- **`crates/larp-shader/src/emit/lower.rs`, `crates/larp-gpu/src/list.rs`, `crates/larp-hle/src/settings{.rs,/menu.rs}`:**
+  - Extended `mask_dword` (`mask_all_lanes`) to native Wave64 hosts (`!host_uses_wave32()`) so shaders reading non-EXEC lane masks as data (`MASK_ELSEWHERE`, including `CS_TransmissionVolumetrics` `6871d6e4b3ac9a10` and `CS_TransmissionVolumetricsSubmerged` `926c46bab3b86bd6`) translate cleanly instead of dropping their indirect dispatches every frame.
+  - Guarded `list::execute_indirect` against logging false per-signature `WARN`s when drops occur solely while an async pipeline is still compiling (`tracing::debug!`).
+  - Added a restart guard (`When::Start`) in `Opt::when` when toggling `Ray tracing` into or out of `off` in `F10` so live teardown no longer triggers `0x887A0006` device removal (while preserving live `full` <-> `reduced` switching and saving to `options.ini`), keeping the 4K UI overlay plane intact for proper HUD scale and FSR stability.
+
 ---
 
 ## v1.0 (AMD Edition) — Architecture Migration & Native RDNA 3 Port

@@ -58,6 +58,8 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The keys of the pipelines actually drawn or dispatched during gameplay, a line each.
+const USED_FILE: &str = "used-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -152,6 +154,8 @@ struct Noted {
     fresh_shaders: Vec<(String, Vec<u8>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+    used: HashSet<String>,
+    fresh_used: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -188,24 +192,38 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
+/// A draw or dispatch actually used the pipeline with `key`.
+pub(crate) fn note_used(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.used.insert(key.to_owned()) {
+        noted.fresh_used.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
+        !n.fresh.is_empty()
+            || !n.fresh_shaders.is_empty()
+            || !n.fresh_quads.is_empty()
+            || !n.fresh_used.is_empty()
+    })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, and the pipelines with a quad mask variant.
+/// its last whole record, and the pipelines with a quad mask variant or used in play.
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    used: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -238,16 +256,17 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh, fresh_shaders, fresh_quads) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_used) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.fresh_used),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_used.is_empty() {
         return None;
     }
     let disk = disk.get_or_insert_with(|| {
@@ -259,16 +278,19 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             shaders: stored.into_keys().collect(),
             shaders_whole,
             quads: quads(),
+            used: used(),
         }
     });
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+    let new_used: Vec<_> = fresh_used.into_iter().filter(|key| !disk.used.contains(key)).collect();
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_used: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
+            noted.fresh_used.extend(new_used);
         }
     };
     if !new_shaders.is_empty() {
@@ -278,7 +300,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
                 disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads);
+                put_back(new_shaders, new, new_quads, new_used);
                 return Some(Err(e));
             }
         }
@@ -287,7 +309,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads);
+                put_back(Vec::new(), new, new_quads, new_used);
                 return Some(Err(e));
             }
         }
@@ -301,7 +323,19 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads);
+                put_back(Vec::new(), Vec::new(), new_quads, new_used);
+                return Some(Err(e));
+            }
+        }
+    }
+    if !new_used.is_empty() {
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(USED_FILE)).and_then(|mut file| {
+            file.write_all(new_used.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+        });
+        match written {
+            Ok(()) => disk.used.extend(new_used),
+            Err(e) => {
+                put_back(Vec::new(), Vec::new(), Vec::new(), new_used);
                 return Some(Err(e));
             }
         }
@@ -327,6 +361,8 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
@@ -338,6 +374,47 @@ pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// The keys of the pipelines drawn or dispatched in earlier runs.
+pub(crate) fn used() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(USED_FILE)).unwrap_or_default();
+    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// Seeds the in-memory `DISK` cache from files already parsed by background prewarm
+/// so `save()` does not re-read ~250 MB of pipeline/shader lists from disk later.
+pub(crate) fn seed_disk(
+    keys: HashSet<String>,
+    whole: u64,
+    shaders: HashSet<String>,
+    shaders_whole: u64,
+    quads: HashSet<String>,
+    used: HashSet<String>,
+) {
+    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.is_none() {
+        *disk = Some(Disk {
+            keys,
+            whole,
+            shaders,
+            shaders_whole,
+            quads,
+            used,
+        });
+    }
+}
+
+/// Reads all creation records and shader containers with their whole-file byte lengths
+/// for background prewarming.
+pub(crate) fn load_with_sizes() -> (Vec<Listed>, u64, HashMap<String, Vec<u8>>, u64) {
+    let Some(dir) = super::blobs::dir() else {
+        return (Vec::new(), 0, HashMap::new(), 0);
+    };
+    let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
+    let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+    (records, whole, stored, shaders_whole)
 }
 
 /// One creation read back from the file.
@@ -480,6 +557,8 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0

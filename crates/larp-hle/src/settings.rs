@@ -69,9 +69,19 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
+    fn is_rt_off(&self, pick: Pick) -> bool {
+        self.def.target == Target::RayTracing
+            && pick.is_some_and(|i| (self.def.choices[i].value - 0.0).abs() < 1e-4)
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        if self.def.target == Target::RayTracing
+            && self.is_rt_off(self.running) != self.is_rt_off(self.wanted)
+        {
+            return When::Start("switching ray tracing on or off takes effect at restart to avoid GPU hang");
+        }
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")

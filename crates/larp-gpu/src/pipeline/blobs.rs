@@ -336,18 +336,30 @@ fn on_disk(name: &str) -> bool {
 
 /// What [`read`] found for a pipeline.
 enum Found {
-    /// The host's blob.
-    Blob(Arc<[u8]>),
+    /// The host's blob from the in-memory writer queue.
+    Queued(Arc<[u8]>),
+    /// The verified on-disk file buffer (`[HEADER..]` holds the blob payload).
+    Disk(Vec<u8>),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+impl Found {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Found::Queued(blob) => blob,
+            Found::Disk(bytes) => &bytes[HEADER..],
+            Found::Absent | Found::Damaged => &[],
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED[shard_of(name)].lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Queued(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -361,7 +373,7 @@ fn read(name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Disk(bytes) } else { Found::Damaged }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -482,11 +494,12 @@ pub(crate) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        found @ (Found::Queued(_) | Found::Disk(_)) => {
+            let blob = found.as_slice();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob))
             };
             match made {
                 Ok(pso) => {
@@ -686,9 +699,11 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     let written = dir_ready
         .and_then(|()| {
             use std::io::Write;
+            let mut out = Vec::with_capacity(HEADER + blob.len());
+            out.extend_from_slice(&header(blob));
+            out.extend_from_slice(blob);
             let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
+            file.write_all(&out)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
     COUNTS.write.add(began.elapsed());
@@ -803,5 +818,14 @@ mod tests {
         assert_eq!(shard_of("ff9988"), 15);
         assert_eq!(dir_byte_index("ff9988"), Some(255));
         assert_eq!(dir_byte_index("0a1234"), Some(10));
+    }
+
+    #[test]
+    fn found_disk_borrows_payload_without_extra_copy() {
+        let payload = b"pso-bytes";
+        let mut raw = super::header(payload).to_vec();
+        raw.extend_from_slice(payload);
+        let found = super::Found::Disk(raw);
+        assert_eq!(found.as_slice(), payload);
     }
 }
