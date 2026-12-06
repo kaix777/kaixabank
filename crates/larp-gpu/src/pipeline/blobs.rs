@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -328,7 +328,7 @@ pub(crate) fn passed_over() -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if QUEUED[shard_of(name)].lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
@@ -346,7 +346,7 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
+    if let Some(blob) = QUEUED[shard_of(name)].lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
@@ -446,9 +446,25 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
-/// Blobs handed to the writer and not on disk yet, by name: a second
-/// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+/// Sharded map of blobs handed to the writer and not on disk yet, by name:
+/// sharded 16 ways by first hex nibble to minimize contention across compiler threads.
+static QUEUED: [Mutex<Option<HashMap<String, Arc<[u8]>>>>; 16] = [const { Mutex::new(None) }; 16];
+/// Cached creation flags for the 256 two-hex-digit shard subdirectories (`00`..`ff`).
+static SHARD_DIRS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+fn shard_of(name: &str) -> usize {
+    let b = name.as_bytes().first().copied().unwrap_or(b'0');
+    match b {
+        b'0'..=b'9' => (b - b'0') as usize,
+        b'a'..=b'f' => (b - b'a' + 10) as usize,
+        b'A'..=b'F' => (b - b'A' + 10) as usize,
+        _ => (b as usize) & 0x0f,
+    }
+}
+
+fn dir_byte_index(name: &str) -> Option<usize> {
+    (name.len() >= 2).then(|| u8::from_str_radix(&name[..2], 16).ok()).flatten().map(usize::from)
+}
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -566,7 +582,7 @@ enum Job {
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    QUEUED
+    QUEUED[shard_of(name)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
@@ -579,7 +595,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 
 /// The entry named `name` is no longer in the queue.
 fn forget(name: &str) {
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(queued) = QUEUED[shard_of(name)].lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         queued.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
@@ -633,10 +649,19 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
+    let dir_ready = match dir_byte_index(name) {
+        Some(idx) if SHARD_DIRS[idx].load(Relaxed) => Ok(()),
+        Some(idx) => {
+            let res = path.parent().map_or(Ok(()), std::fs::create_dir_all);
+            if res.is_ok() {
+                SHARD_DIRS[idx].store(true, Relaxed);
+            }
+            res
+        }
+        None => path.parent().map_or(Ok(()), std::fs::create_dir_all),
+    };
     let tmp = path.with_extension("tmp");
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    let written = dir_ready
         .and_then(|()| {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
@@ -666,8 +691,13 @@ fn write(name: &str, blob: &[u8], replace: bool) {
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    // Do not interrupt active blob writes with 250 MB created-list parses during compilation;
+    // flush periodically only once the blob writer queue is idle, and always on shutdown.
+    if COUNTS.queue.load(Relaxed) > 0 {
+        return;
+    }
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if now < LAST.load(Relaxed) + 120_000 {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -679,11 +709,11 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
+/// At the end (`end_title`): waits up to 5 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
@@ -739,4 +769,17 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dir_byte_index, shard_of};
+
+    #[test]
+    fn shard_helpers_map_hex_prefixes_cleanly() {
+        assert_eq!(shard_of("0a1234"), 0);
+        assert_eq!(shard_of("ff9988"), 15);
+        assert_eq!(dir_byte_index("ff9988"), Some(255));
+        assert_eq!(dir_byte_index("0a1234"), Some(10));
+    }
 }

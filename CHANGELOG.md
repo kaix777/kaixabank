@@ -17,7 +17,7 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 
 ### 3. Ported `Gimzzy-Larp` Optimizations & Clean Shutdown
 - **`crates/larp-hle/src/modules/dsp.rs`:** Added `LARP_DSP_GAIN` (clipping-free default `1.0`) and `LARP_DSP_CONVOLVE` (`0|1`) controls.
-- **`crates/larp-gpu/src/pipeline/make.rs`:** Added `LARP_PIPELINE_WAIT=0|1` skip mode and a 90-second stall escape guard on menu/phase pipeline waits.
+- **`crates/larp-gpu/src/pipeline/make.rs` & `blobs.rs` (AMD ~50k PSO Wall Fix):** Reduced default AMD RDNA compiler concurrency from 12 to **6 threads** (`LARP_PIPELINE_WORKERS`), guarded `DONE` condvar wakeups behind `WAITERS`, sharded `QUEUED` 16 ways, cached `00..ff` shard directories (`SHARD_DIRS`), and deferred periodic `created-pipelines.bin` / `created-shaders.bin` saves until the blob writer queue is idle (120 s interval) or at shutdown (`Ctrl+C`), while setting `LARP_PIPELINE_WAIT=0` (`shader_wait = skip`) by default in `options.ini` and both `presets/*.bat`.
 - **`crates/larp-hle/src/modules/gameinput/mnk.rs`:** Added `LARP_KEYBOARD=0|1` toggle and `LARP_MOUSE_SENS` sensitivity multiplier.
 - **`crates/larp-hle/src/modules/lifecycle.rs`:** Ported `install_console_shutdown()` (`Ctrl+C` + `Local\KAIXABANK_STOP_<pid>`) so pipeline caches flush cleanly when stopped from console or `kaixabank-launcher.exe`.
 
