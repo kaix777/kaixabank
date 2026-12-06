@@ -1,9 +1,12 @@
 # kaixabank Project Status (`v1.1` AMD Edition)
 
 - **Repository:** `kaix777/kaixabank` (`main`)
-- **Active Release Tag:** `v1.1` (AMD Edition)
+- **Active Release Tag:** `v1.1` (AMD Edition — Verified Stable)
 - **Target Baseline Hardware:** AMD Ryzen 7 7800X3D · Radeon RX 7800 XT 16 GB (RDNA 3) · Windows 11
 - **Core Runtime Architecture:** `larp` (`D3D12MA`, Enhanced Barriers, `shader_replace`, `by_hash`) + `Gimzzy-Larp 2.0.0` audio/menu/vehicle/perf/memory/half-precision fixes + Native AMD RDNA 3 adapter/FSR/RT layer
+- **Verified Session Telemetry (`1_RX_7800_XT.bat`, `ray_tracing = reduced`, 4K UI):**
+  - Balcony: `40 (80) FPS`, `100%` GPU, `VRAM 8.6 / 14.1 GB`, `4,850` smart-prewarmed PSOs finished before world entry (`0 being made`, no pipeline progress bar).
+  - Busy City (`9,737`–`10,612 draws/frame`): `34 (68) FPS`, `1% low 25 FPS`, `0.1% low 22 FPS`, `2.5–4.3 ms preparing`, `99%` GPU, `VRAM 13.1 / 13.2 GB` (`4.4 GB streamed textures`, `1.2 GB heaps' free space` D3D12MA reuse pool headroom), zero crashes, zero stalls, zero runtime GPU/shader/descriptor WARNs.
 
 ---
 
