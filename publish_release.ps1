@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Tag = "v1.1",
+    [string]$Tag = "v1.2",
     [string]$Title = "",
     [string]$Repo = "kaix777/kaixabank",
     [string]$Branch = "main",
