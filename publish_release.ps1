@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Tag = "v1.0",
+    [string]$Tag = "v1.1",
     [string]$Title = "",
     [string]$Repo = "kaix777/kaixabank",
     [string]$Branch = "main",
@@ -198,10 +198,11 @@ function Get-ReleaseNotes {
     if (Test-Path -LiteralPath $changelogPath -PathType Leaf) {
         $raw = Get-Content -LiteralPath $changelogPath -Encoding UTF8
         $capture = $false
+        $headingPattern = '^## ' + [regex]::Escape($TagName) + '(\b|$)'
         foreach ($line in $raw) {
-            if ($line -match '^## v1\.0') {
+            if ($line -match $headingPattern) {
                 $capture = $true
-            } elseif ($capture -and $line -match '^## Post-Milestone') {
+            } elseif ($capture -and ($line -match '^---$' -or $line -match '^## ')) {
                 break
             }
             if ($capture) {

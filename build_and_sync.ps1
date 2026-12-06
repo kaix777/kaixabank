@@ -12,7 +12,7 @@ $dstExe = Join-Path $RunDir "kaixabank.exe"
 $d3dSrc = Join-Path $targetDir "release\D3D12"
 $srSrc = Join-Path $targetDir "shader-replace"
 
-Write-Host "=== kaixabank Build & Sync (v1.0 AMD Edition) ===" -ForegroundColor Cyan
+Write-Host "=== kaixabank Build & Sync (v1.1 AMD Edition) ===" -ForegroundColor Cyan
 Write-Host "Repo:   $repoRoot"
 Write-Host "Target: $RunDir"
 

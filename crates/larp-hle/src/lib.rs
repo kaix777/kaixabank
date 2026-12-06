@@ -14,6 +14,7 @@
 mod host;
 pub mod modules;
 pub mod mouselook;
+pub mod vehicle;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

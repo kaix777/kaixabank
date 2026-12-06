@@ -395,6 +395,7 @@ fn show(s: &State) {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(1, "kaixabank v1.1 (AMD Edition)", Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
