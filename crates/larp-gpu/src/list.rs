@@ -1009,6 +1009,10 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+fn barrier_needs_global_uav(b: &Barrier) -> bool {
+    b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1017,20 +1021,43 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut stack = [UAV_BARRIER; 16];
+        let mut stack_len = 0usize;
+        let mut overflow: Option<Vec<Barrier>> = None;
+        let mut needs_buffer_uav = false;
+        let mut push_barrier = |item: Barrier| {
+            if let Some(vec) = &mut overflow {
+                vec.push(item);
+            } else if stack_len < stack.len() {
+                stack[stack_len] = item;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(barriers.len() + 1);
+                vec.extend_from_slice(&stack);
+                vec.push(item);
+                overflow = Some(vec);
+            }
+        };
+        for b in barriers {
+            if !needs_buffer_uav && barrier_needs_global_uav(b) {
+                needs_buffer_uav = true;
+            }
+            if let Some(translated) = host_barrier(list, b) {
+                push_barrier(translated);
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if needs_buffer_uav {
+            push_barrier(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        let slice: &[Barrier] = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..stack_len],
+        };
+        if !slice.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1039,8 +1066,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
+                    slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    slice.len(),
                 )
             };
             // SAFETY: an open list and live resources.
@@ -2329,6 +2356,7 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
+    let mut skipped_pso = false;
     let mut pending_pso = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2337,6 +2365,10 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
+            skipped_pso = s.is_pipeline_skipped();
+            if skipped_pso {
+                return;
+            }
             pending_pso = !s.has_host_pipeline();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -2351,7 +2383,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if ran || skipped_pso {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2770,3 +2802,18 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::{Barrier, barrier_needs_global_uav};
+
+    #[test]
+    fn alias_and_null_resource_never_trigger_extra_global_uav() {
+        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        assert!(!barrier_needs_global_uav(&null_uav));
+
+        // Aliasing barriers (`kind == 1`) never wait on buffers (`buffer_bytes` isn't checked).
+        let alias = Barrier { kind: 1, flags: 0, first: 0x1000 as _, second: 0, last: 0 };
+        assert!(!barrier_needs_global_uav(&alias));
+    }
+}
