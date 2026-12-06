@@ -126,7 +126,69 @@ fn put(place: Place, panel: Panel) {
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
+    if place == Place::Middle {
+        *MIDDLE_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddleHit {
+    Page(usize),
+    Row { slot: usize, col: u16 },
+}
+
+#[derive(Clone, Copy)]
+struct MiddleRect {
+    back_w: u32,
+    back_h: u32,
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    scale: u32,
+}
+
+static MIDDLE_RECT: Mutex<Option<MiddleRect>> = Mutex::new(None);
+
+fn middle_hit_in(rect: MiddleRect, client_x: i32, client_y: i32, client_w: u32, client_h: u32) -> Option<MiddleHit> {
+    if client_w == 0 || client_h == 0 || client_x < 0 || client_y < 0 || rect.scale == 0 {
+        return None;
+    }
+    let bx = (f64::from(client_x) * f64::from(rect.back_w) / f64::from(client_w)) as i32;
+    let by = (f64::from(client_y) * f64::from(rect.back_h) / f64::from(client_h)) as i32;
+    let mx = bx - rect.x0 as i32;
+    let my = by - rect.y0 as i32;
+    if mx < 0 || my < 0 || mx >= rect.width as i32 || my >= rect.height as i32 {
+        return None;
+    }
+    let ux = (mx as u32) / rect.scale;
+    let uy = (my as u32) / rect.scale;
+    let col = (ux.saturating_sub(MARGIN) / CELL_W) as u16;
+    if (1..1 + TITLE_H).contains(&uy) {
+        if (44..56).contains(&col) {
+            return Some(MiddleHit::Page(0));
+        }
+        if (56..70).contains(&col) {
+            return Some(MiddleHit::Page(1));
+        }
+        return None;
+    }
+    let rows_top = 1 + TITLE_H + ROW_H + RULE_H;
+    if uy >= rows_top {
+        let slot = ((uy - rows_top) / ROW_H) as usize;
+        if slot < 14 {
+            return Some(MiddleHit::Row { slot, col });
+        }
+    }
+    None
+}
+
+/// Maps window client coordinates `(client_x, client_y)` inside a client area
+/// `(client_w, client_h)` onto the currently shown middle menu panel, if hit.
+pub fn middle_hit(client_x: i32, client_y: i32, client_w: u32, client_h: u32) -> Option<MiddleHit> {
+    let rect = *MIDDLE_RECT.lock().unwrap_or_else(|e| e.into_inner());
+    rect.and_then(|r| middle_hit_in(r, client_x, client_y, client_w, client_h))
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -525,6 +587,7 @@ mod copy {
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
+        scale: u32,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -594,7 +657,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, scale: 1 });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -626,6 +689,7 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            d.scale = look.scale.round().max(1.0) as u32;
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -638,6 +702,17 @@ mod copy {
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
+        if place == Place::Middle {
+            *super::MIDDLE_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::MiddleRect {
+                back_w: width,
+                back_h: height,
+                x0: x,
+                y0: y,
+                width: f.Width,
+                height: f.Height,
+                scale: d.scale.max(1),
+            });
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -655,5 +730,37 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod middle_hit_tests {
+    use super::*;
+
+    #[test]
+    fn middle_hit_maps_title_tabs_and_rows() {
+        let rect = MiddleRect {
+            back_w: 1920,
+            back_h: 1080,
+            x0: 484,
+            y0: 250,
+            width: 952,
+            height: 580,
+            scale: 1,
+        };
+        // Title row: y=15, col 48 -> Picture (Page 0), col 58 -> Untested (Page 1)
+        let pic_x = (rect.x0 + MARGIN + 48 * CELL_W + 4) as i32;
+        let unt_x = (rect.x0 + MARGIN + 58 * CELL_W + 4) as i32;
+        assert_eq!(middle_hit_in(rect, pic_x, rect.y0 as i32 + 15, 1920, 1080), Some(MiddleHit::Page(0)));
+        assert_eq!(middle_hit_in(rect, unt_x, rect.y0 as i32 + 15, 1920, 1080), Some(MiddleHit::Page(1)));
+        // Option row 0 starts at rows_top = 1 + 34 + 26 + 12 = 73
+        let row0_y = (rect.y0 + 73 + 10) as i32;
+        let val_x = (rect.x0 + MARGIN + 40 * CELL_W + 4) as i32;
+        assert_eq!(
+            middle_hit_in(rect, val_x, row0_y, 1920, 1080),
+            Some(MiddleHit::Row { slot: 0, col: 40 })
+        );
+        // Outside bounds returns None
+        assert_eq!(middle_hit_in(rect, 10, 10, 1920, 1080), None);
     }
 }

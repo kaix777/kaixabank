@@ -70,9 +70,8 @@ if "%KAIXABANK_FG%"=="0" (
 )
 set "LARP_FRAME_RATE=60"
 
-REM AMD RDNA 3 Stability, Ray Tracing FULL (RTGI + Shadows) & Optimizations
-set "LARP_RAY_TRACING=full"
-set "LARP_VEHICLE_AUTO_CENTER=auto"
+REM AMD RDNA 3 Stability, Pipeline Cache & Input Optimizations
+REM Ray Tracing (default: full RTGI + RT Shadows) & Driving Camera (default: auto) are managed via options.ini / F10 menu
 set "LARP_SUBRENDER_WORKERS=5"
 set "LARP_DSP_GAIN=1"
 set "LARP_DSP_CONVOLVE=1"
