@@ -5,12 +5,39 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_game::settings::{Page, Target, When};
+use larp_gpu::overlay::{self, Band, MiddleHit, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+
+#[derive(Debug, Clone, Copy)]
+enum PointerEvent {
+    Click(MiddleHit),
+    RightClick,
+    Wheel(i32),
+}
+
+static POINTER_EVENTS: Mutex<Vec<PointerEvent>> = Mutex::new(Vec::new());
+
+/// Queues a hit-tested left click over the F10 settings menu panel.
+pub fn push_click(hit: MiddleHit) {
+    POINTER_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(PointerEvent::Click(hit));
+}
+
+/// Queues a right click over the F10 settings menu (cancel edit / close).
+pub fn push_right_click() {
+    POINTER_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(PointerEvent::RightClick);
+}
+
+/// Queues a mouse wheel delta over the F10 settings menu.
+pub fn push_wheel(delta: i32) {
+    if delta != 0 {
+        POINTER_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(PointerEvent::Wheel(delta));
+    }
+}
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -99,11 +126,20 @@ pub fn input(held: u32, anything: bool) -> bool {
         return true;
     }
     if !s.menu.open {
+        POINTER_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if s.menu.swallow && anything {
             return true;
         }
         s.menu.swallow = false;
         return false;
+    }
+    let pointer_events = std::mem::take(&mut *POINTER_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let pointer_acted = !pointer_events.is_empty();
+    for ev in pointer_events {
+        apply_pointer(s, ev);
+        if !s.menu.open {
+            return true;
+        }
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -121,11 +157,56 @@ pub fn input(held: u32, anything: bool) -> bool {
     }
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+    }
+    if (act != 0 || pointer_acted) && s.menu.open {
+        show(s);
     }
     true
+}
+
+fn apply_pointer(s: &mut State, ev: PointerEvent) {
+    match ev {
+        PointerEvent::Wheel(delta) => {
+            act_on(s, if delta > 0 { UP } else { DOWN });
+        }
+        PointerEvent::RightClick => {
+            act_on(s, BACK);
+        }
+        PointerEvent::Click(MiddleHit::Page(p)) => {
+            if p < PAGES.len() && s.menu.page != p {
+                s.menu.page = p;
+                s.menu.edit = None;
+                s.menu.note = None;
+            }
+        }
+        PointerEvent::Click(MiddleHit::Row { slot, col }) => {
+            let page = s.menu.page;
+            let list = on_page(s, page);
+            let target = s.menu.top[page] + slot;
+            if target >= list.len() {
+                return;
+            }
+            let was_selected = s.menu.cursor[page] == target;
+            s.menu.cursor[page] = target;
+            if !was_selected {
+                s.menu.edit = None;
+                s.menu.note = None;
+                if col >= VALUE_AT && col < WHEN_AT {
+                    act_on(s, if col < VALUE_AT + 12 { LEFT } else { RIGHT });
+                }
+            } else if s.menu.edit.is_some() {
+                if col >= VALUE_AT && col < WHEN_AT {
+                    act_on(s, if col < VALUE_AT + 12 { LEFT } else { RIGHT });
+                } else {
+                    act_on(s, CONFIRM);
+                }
+            } else if col >= VALUE_AT && col < WHEN_AT {
+                act_on(s, if col < VALUE_AT + 12 { LEFT } else { RIGHT });
+            } else {
+                act_on(s, CONFIRM);
+            }
+        }
+    }
 }
 
 fn close(s: &mut State) {
@@ -161,9 +242,27 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.cursor[page] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
+    } else if act & (LEFT | RIGHT) != 0 {
+        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(var) => {
+                s.menu.note = Some(format!(
+                    "Fixed by {var} in the environment: not changed here."
+                ))
+            }
+            None => {
+                let e = index(s.opts[o].wanted);
+                let n = s.opts[o].def.choices.len() + 1;
+                let next = if act & LEFT != 0 {
+                    (e + n - 1) % n
+                } else {
+                    (e + 1) % n
+                };
+                s.menu.edit = Some(next);
+            }
+        }
+    } else if act & PREV_PAGE != 0 {
         s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+    } else if act & NEXT_PAGE != 0 {
         s.menu.page = (page + 1) % PAGES.len();
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
@@ -209,6 +308,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
+            if def.target == Target::RayTracing && s.live {
+                s.refresh_rt = true;
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
@@ -392,7 +495,7 @@ fn show(s: &State) {
     let hints = if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        "Up/Dn move   Lt/Rt edit   Tab/PgDn page   Enter set   Esc close"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     rows.push(row(Band::Plain, vec![span(1, "kaixabank v1.1 (AMD Edition)", Tone::Dim)]));
@@ -400,4 +503,90 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::settings::{Opt, RT_MODE, file};
+    use larp_game::settings::SETTINGS;
+
+    fn test_state(path: std::path::PathBuf) -> State {
+        let opts = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path,
+            file: file::File::parse(&file::default_text()),
+            opts,
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+            refresh_rt: false,
+        }
+    }
+
+    #[test]
+    fn left_right_changes_selected_option_without_switching_page() {
+        let path = std::env::temp_dir().join("kaixabank-menu-test-lr.ini");
+        let _ = std::fs::remove_file(&path);
+        let mut s = test_state(path.clone());
+        let list = on_page(&s, 0);
+        let rt_pos = list
+            .iter()
+            .position(|&idx| s.opts[idx].def.target == Target::RayTracing)
+            .expect("ray_tracing on picture page");
+        s.menu.cursor[0] = rt_pos;
+
+        // Pressing RIGHT opens edit mode on RayTracing and steps from default (0) -> off (1), staying on page 0.
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.page, 0);
+        assert_eq!(s.menu.edit, Some(1));
+
+        // Pressing RIGHT again steps to reduced (2), then CONFIRM commits.
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(2));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, None);
+        let opt_idx = list[rt_pos];
+        assert_eq!(s.opts[opt_idx].wanted, Some(1));
+        assert_eq!(RT_MODE.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // PREV_PAGE / NEXT_PAGE switch sections cleanly.
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, 1);
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pointer_click_selects_and_edits_row() {
+        let path = std::env::temp_dir().join("kaixabank-menu-test-mouse.ini");
+        let _ = std::fs::remove_file(&path);
+        let mut s = test_state(path.clone());
+
+        apply_pointer(&mut s, PointerEvent::Click(MiddleHit::Row { slot: 2, col: VALUE_AT + 14 }));
+        assert_eq!(s.menu.page, 0);
+        assert_eq!(s.menu.cursor[0], 2);
+        assert!(s.menu.edit.is_some());
+
+        apply_pointer(&mut s, PointerEvent::Click(MiddleHit::Row { slot: 2, col: LABEL_AT }));
+        assert_eq!(s.menu.edit, None);
+
+        apply_pointer(&mut s, PointerEvent::Click(MiddleHit::Page(1)));
+        assert_eq!(s.menu.page, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -621,6 +621,38 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if MENU_OPEN.load(Relaxed) {
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 calls on the window's thread; keep the cursor visible over F10.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_MOUSEWHEEL => {
+                crate::settings::push_wheel(i32::from((wparam >> 16) as u16 as i16));
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                crate::settings::push_right_click();
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN => {
+                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: valid client HWND.
+                if unsafe { wm::GetClientRect(hwnd, &mut rect) } != 0 {
+                    let x = i32::from((lparam & 0xFFFF) as u16 as i16);
+                    let y = i32::from(((lparam >> 16) & 0xFFFF) as u16 as i16);
+                    let cw = (rect.right - rect.left).max(0) as u32;
+                    let ch = (rect.bottom - rect.top).max(0) as u32;
+                    if let Some(hit) = larp_gpu::overlay::middle_hit(x, y, cw, ch) {
+                        crate::settings::push_click(hit);
+                    }
+                }
+                return Some(0);
+            }
+            _ => {}
+        }
+    }
     if !enabled() {
         return None;
     }

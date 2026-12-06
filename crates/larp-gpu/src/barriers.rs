@@ -81,7 +81,13 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -981,11 +987,40 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
-/// Full enhanced global barrier (`SYNC_ALL -> SYNC_ALL`, `ACCESS_COMMON -> ACCESS_COMMON`)
-/// used around host ray-tracing builds, copies, and compute pre-passes so shader UAV writes,
-/// non-pixel shader reads, and AS build/trace engines synchronize cleanly on AMD RDNA 3.
+const SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE: u32 =
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE: u32 =
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO: u32 =
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+const ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ: u32 =
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+const ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE: u32 =
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+
+const RT_SYNC_STAGES: u32 = SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+    | SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+    | SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO
+    | SYNC_COMPUTE_SHADING
+    | SYNC_COPY;
+
+const RT_ACCESS_FLAGS: u32 = ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+    | ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+
+const RT_SYNC_GLOBAL: Global = Global {
+    sync: [RT_SYNC_STAGES, RT_SYNC_STAGES],
+    access: [RT_ACCESS_FLAGS, RT_ACCESS_FLAGS],
+};
+
+/// Scoped enhanced global barrier covering Ray Tracing AS build/copy/postbuild,
+/// Compute shading, and Copy stages (avoiding `SYNC_ALL` graphics stalls while
+/// preserving scratch/AS serialization and TDR safety on AMD RDNA 3).
 pub(crate) fn rt_sync(list: &HostList) {
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, &[RT_SYNC_GLOBAL], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1609,5 +1644,26 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod rt_sync_tests {
+    use super::*;
+
+    #[test]
+    fn rt_sync_avoids_full_pipeline_stall() {
+        assert_eq!(RT_SYNC_GLOBAL.sync[0] & SYNC_ALL, 0);
+        assert_eq!(RT_SYNC_GLOBAL.sync[1] & SYNC_ALL, 0);
+        assert_ne!(RT_SYNC_GLOBAL.sync[0] & SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, 0);
+        assert_ne!(RT_SYNC_GLOBAL.sync[0] & SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE, 0);
+        assert_ne!(RT_SYNC_GLOBAL.sync[0] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(RT_SYNC_GLOBAL.sync[0] & SYNC_COPY, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_SHADER_RESOURCE, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_COPY_DEST, 0);
+        assert_ne!(RT_SYNC_GLOBAL.access[0] & ACCESS_COPY_SOURCE, 0);
     }
 }

@@ -32,7 +32,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{
+    BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, push_click,
+    push_right_click, push_wheel,
+};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -116,6 +119,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// `Target::RayTracing` changed while running and needs `rt_*` block fields re-applied.
+    refresh_rt: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -397,6 +402,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        refresh_rt: false,
     });
 }
 
@@ -696,6 +702,15 @@ mod floor_tests {
         assert_eq!(floor_with_mode(1, "rt_local_shadows", None, 2.0), Some(0.0));
         assert_eq!(floor_with_mode(1, "rt_gi", None, 1.0), None);
     }
+
+    #[test]
+    fn rt_mode_round_trip_restores_title_values_in_block() {
+        assert_eq!(floor_with_mode(2, "rt_local_shadows", None, 2.0).unwrap_or(2.0), 2.0);
+        assert_eq!(floor_with_mode(1, "rt_local_shadows", None, 2.0).unwrap_or(2.0), 0.0);
+        assert_eq!(floor_with_mode(0, "rt_local_shadows", None, 2.0).unwrap_or(2.0), 0.0);
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 2.0).unwrap_or(2.0), 2.0);
+        assert_eq!(floor_with_mode(0, "rt_directional_shadows", None, 2.0).unwrap_or(2.0), 0.0);
+    }
 }
 
 /// The output size this run's first settings apply made current: the size
@@ -823,17 +838,33 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let refresh_rt = std::mem::take(&mut s.refresh_rt);
     for o in &mut s.opts {
-        let Some(pick) = o.queued.take() else {
+        let queued = o.queued.take();
+        let update_rt = refresh_rt && o.def.key.starts_with("rt_");
+        if queued.is_none() && !update_rt {
             continue;
+        }
+        let pick = match queued {
+            Some(p) => {
+                o.running = p;
+                p
+            }
+            None => o.running,
         };
-        o.running = pick;
-        if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
-        {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+        if o.def.target.in_block() {
+            let written = o.env.as_ref().map(|e| e.1).or_else(|| pick.map(|i| o.def.choices[i].value));
+            let title_val = o.title.unwrap_or_else(|| unsafe { get(block, o.def.target).unwrap_or(0.0) });
+            let v = if update_rt {
+                Some(floor(o.def.key, written, title_val).unwrap_or(title_val))
+            } else {
+                written.or(o.title)
+            };
+            if let Some(v) = v {
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+            }
         }
     }
     QUEUED.store(false, Ordering::Release);

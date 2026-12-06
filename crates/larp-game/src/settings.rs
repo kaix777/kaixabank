@@ -344,7 +344,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off (keeps RTGI); off turns every ray-traced switch off.",
         target: Target::RayTracing,
         choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
-        when: When::Reset,
+        when: When::Now,
         env: Some("LARP_RAY_TRACING"),
     },
     Setting {
