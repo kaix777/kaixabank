@@ -149,9 +149,7 @@ impl Pending {
                 !asked
             };
             if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                notify_waiters();
                 return;
             }
             made = host();
@@ -174,11 +172,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_waiters();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -296,8 +290,17 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
+/// Signalled whenever a worker has made a pipeline (only when waiters exist).
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+fn notify_waiters() {
+    if WAITERS.load(Ordering::Acquire) > 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -765,6 +768,14 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    struct WaitGuard;
+    impl Drop for WaitGuard {
+        fn drop(&mut self) {
+            WAITERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    WAITERS.fetch_add(1, Ordering::AcqRel);
+    let _guard = WaitGuard;
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1222,10 +1233,28 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+fn parse_pipeline_workers(value: &str) -> Option<usize> {
+    let n = value.trim().parse::<usize>().ok()?;
+    (1..=24).contains(&n).then_some(n)
+}
+
+/// How many workers make pipelines (`LARP_PIPELINE_WORKERS` overrides):
+/// On AMD RDNA GPUs, cap at 6 workers by default to avoid Adrenalin compiler
+/// lock contention around heavy compute/mesh PSOs past ~50k pipelines.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
-    tracing::info!(workers, "host pipeline workers: started");
+    let amd = crate::host::is_amd_adapter();
+    let workers = std::env::var("LARP_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|v| parse_pipeline_workers(&v))
+        .unwrap_or_else(|| {
+            if amd {
+                (logical / 2).clamp(2, 6)
+            } else {
+                (logical * 3 / 4).clamp(2, 24)
+            }
+        });
+    tracing::info!(workers, amd, "host pipeline workers: started");
     workers
 }
 
@@ -1311,7 +1340,7 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pipeline_wait_skip;
+    use super::{parse_pipeline_wait_skip, parse_pipeline_workers};
 
     #[test]
     fn pipeline_wait_env_parses_skip_values() {
@@ -1319,5 +1348,12 @@ mod tests {
         assert!(parse_pipeline_wait_skip("skip"));
         assert!(parse_pipeline_wait_skip("off"));
         assert!(!parse_pipeline_wait_skip("1"));
+    }
+
+    #[test]
+    fn pipeline_workers_env_bounds_concurrency() {
+        assert_eq!(parse_pipeline_workers("6"), Some(6));
+        assert_eq!(parse_pipeline_workers("0"), None);
+        assert_eq!(parse_pipeline_workers("32"), None);
     }
 }
