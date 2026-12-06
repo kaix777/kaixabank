@@ -241,11 +241,22 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= place_limit(f.budget);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// Ceiling of [`may_place`]: 80% of the budget on smaller cards (leaving a
+/// fifth for streaming textures and targets) and 90% from 12 GiB up (still
+/// under [`Figures::target`], preventing premature PCIe shared spillover).
+fn place_limit(budget: u64) -> u64 {
+    if budget >= 12 << 30 {
+        budget / 10 * 9
+    } else {
+        budget / 10 * 8
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -265,14 +276,18 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| should_share_pool(f.budget))),
     })
 }
 
+fn should_share_pool(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// ([`share_pool`]): covers 8 GB cards where memory is tightest, while
+/// 12-16+ GB cards keep distinct allocations to prevent RDNA 3 DCC/HTILE
+/// metadata corruption across un-discarded aliased targets.
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -351,4 +366,22 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{place_limit, should_share_pool};
+
+    #[test]
+    fn alias_pool_shares_only_under_10gb() {
+        assert!(should_share_pool(9 << 30));
+        assert!(!should_share_pool(14 << 30));
+        assert!(!should_share_pool(22 << 30));
+    }
+
+    #[test]
+    fn place_limit_gives_large_cards_more_headroom_before_pcie_spill() {
+        assert_eq!(place_limit(10 << 30), (10 << 30) / 10 * 8);
+        assert_eq!(place_limit(13 << 30), (13 << 30) / 10 * 9);
+    }
 }

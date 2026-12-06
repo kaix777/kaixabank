@@ -39,7 +39,7 @@ if not exist "%ROOT%\logs" mkdir "%ROOT%\logs" >nul 2>&1
 
 REM Read optional launcher preferences
 set "KAIXABANK_FSR_ML=1"
-set "KAIXABANK_SHARPNESS=0.35"
+set "KAIXABANK_SHARPNESS=0.50"
 set "KAIXABANK_FG=1"
 set "KAIXABANK_VSYNC=0"
 if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"

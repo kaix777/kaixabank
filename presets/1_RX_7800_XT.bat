@@ -39,7 +39,7 @@ if not exist "%ROOT%\logs" mkdir "%ROOT%\logs" >nul 2>&1
 
 REM Read optional launcher preferences
 set "KAIXABANK_FSR_ML=1"
-set "KAIXABANK_SHARPNESS=0.35"
+set "KAIXABANK_SHARPNESS=0.50"
 set "KAIXABANK_FG=1"
 set "KAIXABANK_VSYNC=0"
 if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"
@@ -60,7 +60,7 @@ set "LARP_MNK_BINDINGS=%ROOT%\bindings.ini"
 REM Display, AMD FSR Upscaling & Frame Generation
 set "LARP_RESOLUTION=1920x1080"
 set "LARP_UPSCALER=fsr"
-set "LARP_UPSCALER_SCALE=0.58"
+set "LARP_UPSCALER_SCALE=0.67"
 set "LARP_SHARPENING=%KAIXABANK_SHARPNESS%"
 set "LARP_FRAME_GENERATOR=fsr"
 if "%KAIXABANK_FG%"=="0" (

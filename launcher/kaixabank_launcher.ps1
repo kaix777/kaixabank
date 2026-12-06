@@ -60,7 +60,7 @@ if (Test-Path -LiteralPath $configFile) {
 
 $profile = "rx_7800_xt"
 $fsrMl = "1"
-$sharpness = "0.35"
+$sharpness = "0.50"
 $fgMode = "1"
 $vsyncMode = "0"
 

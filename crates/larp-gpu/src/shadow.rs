@@ -139,11 +139,14 @@ pub(crate) struct Shadow {
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// placed in it from 64 KiB lines ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// Total bytes of `heap` (`base + main buffer size`).
     bytes: u64,
+    /// Offset in `heap` where the copy's main buffer starts (a multiple of
+    /// 64 KiB; non-zero so line-0/line-1 views have earlier grid lines).
+    base: u64,
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
@@ -1859,7 +1862,7 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let (buffer, heap) = host()?.uav_buffer_in_heap_at(crate::hostmem::Pool::FedHeap, FED_PREFIX, size)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1867,7 +1870,12 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines {
+            heap,
+            bytes: FED_PREFIX + size,
+            base: FED_PREFIX,
+            made: Mutex::new(Vec::new()),
+        });
         Some(shadow)
     }
 
@@ -1915,18 +1923,11 @@ impl Shadow {
             return None;
         }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let (k, rel_offset, bytes) = element_grid_placement(offset, element, lines.base, lines.bytes)?;
+        let from = k * FED_LINE;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+            return Some((buffer.1.clone(), rel_offset, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -1939,7 +1940,7 @@ impl Shadow {
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        Some((buffer, rel_offset, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -4671,4 +4672,68 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// Placed buffers in `Lines` start at 64 KiB heap boundaries; reserving
+/// two lines ahead of the main buffer (`FED_PREFIX`) covers all 4-byte
+/// residues of 12-byte elements (`65536 mod 12 = 4`) starting from byte 0.
+const FED_LINE: u64 = 1 << 16;
+const FED_PREFIX: u64 = 2 * FED_LINE;
+
+fn element_grid_placement(offset: u64, element: u64, base: u64, bytes: u64) -> Option<(u64, u64, u64)> {
+    if element == 0 {
+        return None;
+    }
+    let base_line = base / FED_LINE;
+    // Prefer prefix lines (from <= base) so offsets near 0 are covered cleanly.
+    for k in (0..base_line).rev() {
+        let rel = (base - k * FED_LINE).checked_add(offset)?;
+        if rel.is_multiple_of(element) {
+            let from = k * FED_LINE;
+            return (from < bytes).then_some((k, rel, bytes - from));
+        }
+    }
+    // Fallback for elements needing more distinct 64 KiB residues than prefix lines provide.
+    for step in 1..element {
+        let k = base_line + step;
+        let from = k * FED_LINE;
+        if from >= bytes {
+            break;
+        }
+        let shift = from - base;
+        if shift <= offset {
+            let rel = offset - shift;
+            if rel.is_multiple_of(element) {
+                return Some((k, rel, bytes - from));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod fed_grid_tests {
+    use super::{FED_LINE, FED_PREFIX, element_grid_placement};
+
+    #[test]
+    fn fed_grid_covers_line0_12byte_entity_box_offsets() {
+        let total = FED_PREFIX + (1 << 20);
+        // Exact offset reported by 30-min session (`35648 % 12 == 8`).
+        let (k, rel, view_bytes) = element_grid_placement(35_648, 12, FED_PREFIX, total).unwrap();
+        assert_eq!(k, 1);
+        assert_eq!(rel, FED_LINE + 35_648);
+        assert_eq!(rel % 12, 0);
+        assert_eq!(view_bytes, total - FED_LINE);
+
+        // `offset % 12 == 4` lands on line 0 (`k = 0`, 128 KiB ahead of main buffer).
+        let (k4, rel4, _) = element_grid_placement(4, 12, FED_PREFIX, total).unwrap();
+        assert_eq!(k4, 0);
+        assert_eq!(rel4, FED_PREFIX + 4);
+        assert_eq!(rel4 % 12, 0);
+
+        // Later offsets for larger elements (e.g. 24-byte) still fall back to forward lines.
+        let (k24, rel24, _) = element_grid_placement((4 * FED_LINE) + 8, 24, FED_PREFIX, total).unwrap();
+        assert_eq!(rel24 % 24, 0);
+        assert!(k24 > 0 || rel24 > 0);
+    }
 }

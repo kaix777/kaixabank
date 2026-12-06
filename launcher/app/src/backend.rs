@@ -533,7 +533,7 @@ fn write_launcher_prefs(root: &Path, profile: &str) {
     } else {
         vec![
             "set \"KAIXABANK_FSR_ML=1\"".to_owned(),
-            "set \"KAIXABANK_SHARPNESS=0.35\"".to_owned(),
+            "set \"KAIXABANK_SHARPNESS=0.50\"".to_owned(),
             "set \"KAIXABANK_FG=1\"".to_owned(),
             "set \"KAIXABANK_VSYNC=0\"".to_owned(),
         ]
