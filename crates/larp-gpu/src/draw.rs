@@ -5004,15 +5004,19 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed: Vec<(u32, ResourceType)> = if built.bytes.is_empty() {
+                Vec::new()
+            } else {
+                built
+                    .bytes
+                    .iter()
+                    .filter(|&&k| {
+                        let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                        (table_plan.every_slot || slot) && reads.has(k)
+                    })
+                    .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+                    .collect()
+            };
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5032,10 +5036,14 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                let kinds: Vec<Option<ResourceType>> = if twins.is_empty() {
+                    Vec::new()
+                } else {
+                    twins
+                        .iter()
+                        .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
+                        .collect()
+                };
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
@@ -6273,6 +6281,11 @@ impl State {
 }
 
 impl State {
+    /// Whether the currently bound pipeline already has a compiled host PSO.
+    pub(crate) fn has_host_pipeline(&self) -> bool {
+        self.pipeline != 0 && crate::pipeline::host_pipeline(self.pipeline as This).is_some()
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the

@@ -567,6 +567,16 @@ mod menu_tests {
         act_on(&mut s, PREV_PAGE);
         assert_eq!(s.menu.page, 0);
 
+        // Switching RayTracing into `off` defers until restart (`When::Start`) instead of tearing down RT live.
+        let prev_rt = RT_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(1)); // "off"
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[opt_idx].wanted, Some(0));
+        assert_eq!(s.opts[opt_idx].running, Some(1));
+        assert_eq!(RT_MODE.load(std::sync::atomic::Ordering::Relaxed), prev_rt);
+        assert!(matches!(s.opts[opt_idx].when(true), When::Start(_)));
+
         let _ = std::fs::remove_file(&path);
     }
 

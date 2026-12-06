@@ -604,7 +604,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
-        l4.ResourceBarrier(&[uav_barrier()]);
     }
     crate::barriers::rt_sync(&list);
     list.keep(&scratch);
@@ -2314,7 +2313,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; both structures live while the list holds them.
         crate::barriers::rt_sync(l);
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2334,8 +2332,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         crate::barriers::rt_sync(l);
         l.note_rt_write();
         l.keep(&from_resource);
@@ -2634,6 +2630,20 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// Chooses host BVH build flags: per-frame top-level structures and dynamic non-compacted BLASes
+/// use `PREFER_FAST_BUILD` to cut RDNA 3 build cost while keeping `PREFER_FAST_TRACE` on static geometry.
+fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    if top || (flags & ALLOW_UPDATE != 0 && flags & ALLOW_COMPACTION == 0) {
+        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2643,6 +2653,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = effective_build_flags(top, flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3020,6 +3031,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut synced_tables = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3052,7 +3064,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
-        crate::barriers::rt_sync(l);
+        if !synced_tables {
+            crate::barriers::rt_sync(l);
+            synced_tables = true;
+        }
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
@@ -3065,9 +3080,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3077,10 +3089,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = vec![uav_barrier()];
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
+        let barriers: Vec<_> = written
+            .iter()
+            .map(|w| {
+                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            })
+            .collect();
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
         for w in &written {
@@ -3353,15 +3367,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        let before = [transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
     crate::barriers::rt_sync(l);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -3388,8 +3398,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let is_update = (desc.Inputs.Flags.0
                 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0)
                 != 0;
-            if needs_build_barrier(&active_builds, is_top, is_update, desc.DestAccelerationStructureData, scratch_addr, scratch_end) {
-                l4.ResourceBarrier(&[uav_barrier()]);
+            if !active_builds.is_empty()
+                && needs_build_barrier(&active_builds, is_top, is_update, desc.DestAccelerationStructureData, scratch_addr, scratch_end)
+            {
                 crate::barriers::rt_sync(l);
                 active_builds.clear();
             }
@@ -3401,7 +3412,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
             active_builds.push((desc.DestAccelerationStructureData, scratch_addr, scratch_end));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
     }
     crate::barriers::rt_sync(l);
     l.note_rt_write();
@@ -3449,13 +3459,15 @@ fn give_sizes(
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut copied_any = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3495,12 +3507,13 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied_any = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
-    crate::barriers::rt_sync(l);
+    if copied_any {
+        crate::barriers::rt_sync(l);
+    }
 }
 
 /// Returns whether a barrier must precede a ray-tracing acceleration structure build because it
@@ -3690,16 +3703,6 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     if !unnamed.is_empty() {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
-    }
-}
-
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
     }
 }
 
@@ -5080,5 +5083,27 @@ mod tests {
         assert!(!super::SHADOW_RAYS.load(std::sync::atomic::Ordering::Acquire));
         super::set_shadow_rays(true);
         assert!(super::SHADOW_RAYS.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn effective_build_flags_prefers_fast_build_for_tlas_and_dynamic_blas() {
+        let fast_trace = super::PREFER_FAST_TRACE;
+        let fast_build = super::PREFER_FAST_BUILD;
+        let allow_update = super::ALLOW_UPDATE;
+        let allow_compact = super::ALLOW_COMPACTION;
+
+        // TLAS always switches PREFER_FAST_TRACE -> PREFER_FAST_BUILD.
+        assert_eq!(super::effective_build_flags(true, fast_trace), fast_build);
+        // Dynamic non-compacted BLAS switches PREFER_FAST_TRACE -> PREFER_FAST_BUILD.
+        assert_eq!(
+            super::effective_build_flags(false, fast_trace | allow_update),
+            allow_update | fast_build
+        );
+        // Static / compacted BLAS keeps PREFER_FAST_TRACE.
+        assert_eq!(super::effective_build_flags(false, fast_trace), fast_trace);
+        assert_eq!(
+            super::effective_build_flags(false, fast_trace | allow_update | allow_compact),
+            fast_trace | allow_update | allow_compact
+        );
     }
 }
