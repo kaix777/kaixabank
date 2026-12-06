@@ -1780,7 +1780,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<std::collections::HashSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -7726,6 +7726,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
                 WaitForSingleObject(event, INFINITE);
                 Ok(())
             })()
@@ -7882,6 +7883,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
+                let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
                 WaitForSingleObject(event, INFINITE);
                 drop(waiting);
                 Ok(after)
@@ -12811,6 +12813,7 @@ impl Host {
                 );
             }
         }
+        let _present_noted = crate::stall::doing(crate::stall::Doing::Present, 0);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {

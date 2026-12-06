@@ -42,6 +42,11 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
   - Guarded `list::execute_indirect` against logging false per-signature `WARN`s when drops occur solely while an async pipeline is still compiling (`tracing::debug!`).
   - Added a restart guard (`When::Start`) in `Opt::when` when toggling `Ray tracing` into or out of `off` in `F10` so live teardown no longer triggers `0x887A0006` device removal (while preserving live `full` <-> `reduced` switching and saving to `options.ini`), keeping the 4K UI overlay plane intact for proper HUD scale and FSR stability.
 
+### 5. `Not Responding` Stall Diagnosis, FG Pacer Lock Separation & Smart Prewarm Queue Fix
+- **`crates/larp-gpu/src/pipeline/make.rs` (`listed`, `smart_prewarm_decision`):** Fixed the `!full` smart background prewarm filter so unused pipelines sharing `target_sets` and unused `quad_of` variants (`27,442` extra PSOs in `last_run.log`) are no longer queued at startup (`30,768 -> ~3,800` used/quad/lasting PSOs), eliminating ongoing 6-worker Adrenalin shader-compiler & CPU contention minutes into city driving.
+- **`crates/larp-gpu/src/dlssfg.rs`, `stall.rs`, `host.rs`:** Separated swap-chain backbuffer copy + `Present()` serialization into `SWAP_PRESENT` (strictly outer to `PRESENTING`) and introduced `prepare_show` / `present_swap_chain` so neither `dlssfg::pacer` nor `dlssfg::present` holds `PRESENTING` across `IDXGISwapChain3::Present()`, while preventing `before_resize` from racing with background presents. Instrumented `Doing::Present`, `Doing::Idle` (on `pacer` condvar waits), and blocking `Host` card fence waits in `stall.rs`, and switched `HostList::pipelines` from `BTreeSet<String>` to `HashSet<String>` for lower per-draw overhead.
+- **`crates/larp-loader/src/stacks.rs` (`dump_stacks`):** Persisted watchdog thread stack dumps directly to `LARP_DATA_DIR/stalls.log` in addition to stderr so any future stall always preserves full call stacks on disk.
+
 ---
 
 ## v1.0 (AMD Edition) — Architecture Migration & Native RDNA 3 Port

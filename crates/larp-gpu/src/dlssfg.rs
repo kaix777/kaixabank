@@ -860,6 +860,7 @@ struct Presenting {
 // used by whoever holds the lock) and plain values.
 unsafe impl Send for Presenting {}
 
+static SWAP_PRESENT: Mutex<()> = Mutex::new(());
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::waiting`] gains a picture.
@@ -956,7 +957,13 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        if let Some(swap_chain) = self.prepare_show(host, shown) {
+            present_swap_chain(&swap_chain);
+        }
+    }
+
+    fn prepare_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+        let Some(pictures) = self.pictures.clone() else { return None };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -966,7 +973,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1009,16 +1016,7 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
-    }
-
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        ran.then(|| self.swap_chain.clone())
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1234,6 +1232,7 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         {
             // The layer's own generation (FSR's) goes off first.
+            let _swap = held(&SWAP_PRESENT);
             let mut presenting = held(&PRESENTING);
             if presenting.is_some() {
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
@@ -1249,6 +1248,8 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let _noted = crate::stall::doing(crate::stall::Doing::Present, 0);
+    let _swap = held(&SWAP_PRESENT);
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
@@ -1438,7 +1439,11 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        let swap = p.prepare_show(host, Shown::Kept);
+        drop(presenting);
+        if let Some(swap_chain) = swap {
+            present_swap_chain(&swap_chain);
+        }
         return true;
     }
     p.failures = 0;
@@ -1448,7 +1453,7 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    let swap = p.prepare_show(host, Shown::Generated(0));
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -1457,6 +1462,10 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
+    if let Some(swap_chain) = swap {
+        present_swap_chain(&swap_chain);
+    }
+    drop(_swap);
     WAITING.notify_one();
     true
 }
@@ -1746,6 +1755,8 @@ pub(crate) fn before_resize() {
             p.wait();
         }
     }
+    let _noted = crate::stall::doing(crate::stall::Doing::Present, 0);
+    let _swap = held(&SWAP_PRESENT);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -1762,6 +1773,14 @@ pub(crate) fn before_resize() {
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    let _noted = crate::stall::doing(crate::stall::Doing::Present, 0);
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    PRESENTED.fetch_add(1, Relaxed);
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -1784,6 +1803,7 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
+                let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
                     .unwrap_or_else(|e| e.into_inner())
@@ -1793,22 +1813,38 @@ fn pacer() {
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+            None => {
+                let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner())
+            }
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
+                    let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
-                    if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                    drop(presenting);
                     {
-                        if skipped != 0 {
-                            DROPPED.fetch_add(skipped, Relaxed);
+                        let _noted = crate::stall::doing(crate::stall::Doing::Present, 1);
+                        let _swap = held(&SWAP_PRESENT);
+                        let mut presenting = held(&PRESENTING);
+                        let swap = if let Some(p) = presenting.as_mut()
+                            && let Some((shown, skipped)) = take_due(&mut p.waiting, Instant::now())
+                        {
+                            if skipped != 0 {
+                                DROPPED.fetch_add(skipped, Relaxed);
+                            }
+                            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                            p.prepare_show(host, shown)
+                        } else {
+                            None
+                        };
+                        drop(presenting);
+                        if let Some(swap_chain) = swap {
+                            present_swap_chain(&swap_chain);
                         }
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
                     }
-                    presenting
+                    held(&PRESENTING)
                 }
             }
         };
