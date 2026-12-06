@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -198,18 +198,54 @@ fn parse_rt_enabled(value: &str) -> bool {
     !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
 }
 
-/// Whether host hardware ray tracing is enabled (`LARP_RAY_TRACING=1|0`).
-pub fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let on = std::env::var("LARP_RAY_TRACING")
+static SETTING_ENABLED: AtomicBool = AtomicBool::new(true);
+static SHADOW_RAYS: AtomicBool = AtomicBool::new(true);
+
+fn env_enabled() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("LARP_RAY_TRACING")
             .ok()
-            .is_none_or(|v| parse_rt_enabled(&v));
-        if !on {
-            tracing::info!("host ray tracing: disabled via LARP_RAY_TRACING=0 (clean RT OFF mode)");
-        }
-        on
+            .map(|v| parse_rt_enabled(&v))
     })
+}
+
+/// Sets whether host ray tracing initialization is allowed from settings (`off` vs `reduced`/`full`).
+/// `LARP_RAY_TRACING` in the environment wins if set.
+pub fn set_enabled(on: bool) {
+    SETTING_ENABLED.store(on, Ordering::Release);
+    if !on {
+        SHADOW_RAYS.store(false, Ordering::Release);
+    }
+}
+
+/// Sets whether ray-traced shadow shaders (`CS_TraceShadowRays_*`) trace the scene TLAS
+/// (`full`) or bind the empty TLAS (`reduced` / `off`).
+pub fn set_shadow_rays(on: bool) {
+    SHADOW_RAYS.store(on, Ordering::Release);
+}
+
+fn is_shadow_ray_shader(hash: &str) -> bool {
+    matches!(
+        hash,
+        "07c93bfb77fecebb"
+            | "96ccb14ef981fd85"
+            | "0e64f14fae060d04"
+            | "002e93a6cc2aa355"
+            | "dbdbf36298727135"
+    )
+}
+
+/// Whether host hardware ray tracing is enabled (`LARP_RAY_TRACING` or `settings.ini`).
+pub fn enabled() -> bool {
+    let on = env_enabled().unwrap_or_else(|| SETTING_ENABLED.load(Ordering::Acquire));
+    if !on {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!("host ray tracing: disabled (clean RT OFF mode, 0 MB positions pool)");
+        });
+    }
+    on
 }
 
 fn ready() -> Option<&'static Ready> {
@@ -228,6 +264,11 @@ fn ready() -> Option<&'static Ready> {
             r
         })
         .as_ref()
+}
+
+/// Whether the host ray-tracing pool and `Ready` context were initialized this run.
+pub fn active() -> bool {
+    made().is_some()
 }
 
 /// [`Ready`] if it is made, without making it.
@@ -1182,7 +1223,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     let pool = ready.copies.gpu;
     list.note_rt_read();
-    if let Some(title) = title
+    if (SHADOW_RAYS.load(Ordering::Acquire) || !is_shadow_ray_shader(hash))
+        && let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
@@ -5027,5 +5069,16 @@ mod tests {
         // TLAS or update always requires a barrier.
         assert!(needs_build_barrier(&[], true, false, 0x4000, 0x3000, 0x3800));
         assert!(needs_build_barrier(&[], false, true, 0x4000, 0x3000, 0x3800));
+    }
+
+    #[test]
+    fn rt_settings_control_enable_and_shadow_rays() {
+        assert!(super::is_shadow_ray_shader("07c93bfb77fecebb"));
+        assert!(super::is_shadow_ray_shader("dbdbf36298727135"));
+        assert!(!super::is_shadow_ray_shader("caf96a3229145fa6"));
+        super::set_shadow_rays(false);
+        assert!(!super::SHADOW_RAYS.load(std::sync::atomic::Ordering::Acquire));
+        super::set_shadow_rays(true);
+        assert!(super::SHADOW_RAYS.load(std::sync::atomic::Ordering::Acquire));
     }
 }

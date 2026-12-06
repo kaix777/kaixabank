@@ -242,7 +242,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
-        Target::RayTracing => RT_MODE.store(value.map_or(2, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
+        Target::RayTracing => {
+            let mode = value.map_or(2, |v| v as u8);
+            RT_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+            larp_gpu::set_rt_enabled(mode != 0);
+            larp_gpu::set_rt_shadow_rays(mode == 2);
+        }
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -257,7 +262,15 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
-        Target::VehicleCamera | Target::RayTracing => String::new(),
+        Target::VehicleCamera => String::new(),
+        Target::RayTracing => {
+            let mode = RT_MODE.load(std::sync::atomic::Ordering::Relaxed);
+            if mode == 0 && larp_gpu::rt_active() {
+                "Host RT shadows off; 512 MB BVH unload applies at next start.".to_owned()
+            } else {
+                String::new()
+            }
+        }
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
@@ -368,25 +381,23 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
-    println!(
-        "settings       {}: {}{}",
-        path.display(),
-        if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
-        } else {
-            format!(
-                "{} of {} options set: {}",
-                set.len(),
-                opts.iter().filter(|o| !o.def.at_launch()).count(),
-                set.join(", ")
-            )
-        },
-        if fixed.is_empty() {
-            String::new()
-        } else {
-            format!("; fixed by the environment: {}", fixed.join(", "))
-        }
-    );
+    let summary = if set.is_empty() {
+        "every option at default (the title's own values)".to_owned()
+    } else {
+        format!(
+            "{} of {} options set: {}",
+            set.len(),
+            opts.iter().filter(|o| !o.def.at_launch()).count(),
+            set.join(", ")
+        )
+    };
+    let env_note = if fixed.is_empty() {
+        String::new()
+    } else {
+        format!("; fixed by the environment: {}", fixed.join(", "))
+    };
+    tracing::info!("settings {}: {summary}{env_note}", path.display());
+    println!("settings       {}: {summary}{env_note}", path.display());
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -646,14 +657,14 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
-        println!(
-            "settings       the title's first settings apply: {}",
-            if ours.is_empty() {
-                "nothing of ours in it".to_owned()
-            } else {
-                format!("ours put in: {}", ours.join(", "))
-            }
-        );
+        let rt_mode = RT_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        let msg = if ours.is_empty() {
+            "nothing of ours in it".to_owned()
+        } else {
+            format!("ours put in: {}", ours.join(", "))
+        };
+        tracing::info!("settings apply (rt_mode={rt_mode}): {msg}");
+        println!("settings       the title's first settings apply (rt_mode={rt_mode}): {msg}");
     }
 }
 
