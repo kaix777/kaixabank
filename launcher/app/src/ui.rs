@@ -321,7 +321,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     </div>
     <div class="title-actions">
       <button class="ver-pill" id="btn-version" title="Check GitHub Releases">
-        <span id="ver-text">v1.1</span>
+        <span id="ver-text">v1.3</span>
       </button>
       <button class="win-btn" id="btn-min" title="Minimize">&#8211;</button>
       <button class="win-btn close" id="btn-close" title="Close">&#10005;</button>
@@ -334,34 +334,38 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
     <section class="panel">
       <div class="section-label">Launch Profiles (presets/)</div>
       <div class="profiles">
-        <div class="card active" id="card-rx" data-profile="rx_7800_xt">
-          <div class="card-head">
-            <span class="card-name">RX 7800 XT</span>
-            <span class="card-pill">AMD Native</span>
-          </div>
-          <div class="card-desc">
-            Tuned for Ryzen 7 7800X3D &amp; RX 7800 XT 16 GB with native AMD RDNA 3 path, FSR + FG, and RTGI ON.
-          </div>
-          <div class="badges">
-            <span class="badge">1920x1080</span>
-            <span class="badge">series-s</span>
-            <span class="badge">FSR + FG</span>
-            <span class="badge">RT ON</span>
-          </div>
-        </div>
-
-        <div class="card" id="card-sx" data-profile="series_x">
+        <div class="card active" id="card-sx" data-profile="series_x">
           <div class="card-head">
             <span class="card-name">Xbox Series X</span>
-            <span class="card-tag tag-ref">Fidelity + RT</span>
+            <span class="card-pill">Primary Default</span>
           </div>
           <div class="card-desc">
-            Xbox Series X fidelity profile with native AMD RDNA 3 shader/RT barriers, FSR + FG, and RT ON.
+            Primary Series X profile: 1920x1080 render + 4K UI, FSR Quality (0.67) + FG, RCAS 0.50, and Ray Tracing ON.
           </div>
           <div class="badges">
             <span class="badge">series-x</span>
             <span class="badge">1920x1080</span>
-            <span class="badge">FSR + FG</span>
+            <span class="badge">FSR 0.67 + FG</span>
+            <span class="badge">RCAS 0.50</span>
+            <span class="badge">4K UI</span>
+            <span class="badge">RT ON</span>
+          </div>
+        </div>
+
+        <div class="card" id="card-ss" data-profile="series_s">
+          <div class="card-head">
+            <span class="card-name">Xbox Series S</span>
+            <span class="card-tag tag-ref">Secondary</span>
+          </div>
+          <div class="card-desc">
+            Secondary Series S profile: 1920x1080 render + 4K UI, FSR Quality (0.67) + FG, RCAS 0.50, and Ray Tracing ON.
+          </div>
+          <div class="badges">
+            <span class="badge">series-s</span>
+            <span class="badge">1920x1080</span>
+            <span class="badge">FSR 0.67 + FG</span>
+            <span class="badge">RCAS 0.50</span>
+            <span class="badge">4K UI</span>
             <span class="badge">RT ON</span>
           </div>
         </div>
@@ -410,7 +414,7 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
         <div class="error-banner" id="error-banner"></div>
         <div class="run-row">
           <button class="btn-play" id="btn-play">
-            <span id="play-label">PLAY - RX 7800 XT</span>
+            <span id="play-label">PLAY - Xbox Series X</span>
           </button>
           <button class="btn-stop" id="btn-stop" title="Signal clean shutdown">Stop</button>
         </div>
@@ -608,11 +612,11 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
 
   // --- UI State & Interactions ---
   let state = null;
-  let selectedProfile = "rx_7800_xt";
+  let selectedProfile = "series_x";
 
   const el = (id) => document.getElementById(id);
-  const cardRx = el("card-rx");
   const cardSx = el("card-sx");
+  const cardSs = el("card-ss");
   const btnPlay = el("btn-play");
   const playLabel = el("play-label");
   const btnStop = el("btn-stop");
@@ -627,13 +631,13 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
 
   function selectProfile(prof) {
     selectedProfile = prof;
-    cardRx.classList.toggle("active", prof === "rx_7800_xt");
     cardSx.classList.toggle("active", prof === "series_x");
+    cardSs.classList.toggle("active", prof === "series_s");
     updatePlayButton();
     post("select:" + prof);
   }
-  cardRx.addEventListener("click", () => selectProfile("rx_7800_xt"));
   cardSx.addEventListener("click", () => selectProfile("series_x"));
+  cardSs.addEventListener("click", () => selectProfile("series_s"));
 
   el("btn-browse").addEventListener("click", () => post("browse"));
   el("btn-logs").addEventListener("click", () => post("logs"));
@@ -707,12 +711,12 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
   function updatePlayButton() {
     if (state && state.running) {
       btnPlay.classList.add("running");
-      const pname = state.runningProfile === "series_x" ? "Xbox Series X" : "RX 7800 XT";
+      const pname = state.runningProfile === "series_s" ? "Xbox Series S" : "Xbox Series X";
       playLabel.textContent = `RUNNING (${pname}) · ${formatDuration(state.elapsedSec || 0)}`;
       btnStop.classList.add("visible");
     } else {
       btnPlay.classList.remove("running");
-      const pname = selectedProfile === "series_x" ? "Xbox Series X" : "RX 7800 XT";
+      const pname = selectedProfile === "series_s" ? "Xbox Series S" : "Xbox Series X";
       playLabel.textContent = `PLAY - ${pname}`;
       btnStop.classList.remove("visible");
     }
@@ -728,15 +732,15 @@ pub const LAUNCHER_HTML: &str = r####"<!DOCTYPE html>
   function applyState(s) {
     state = s;
     if (s.profile && !s.running) {
-      selectedProfile = s.profile;
-      cardRx.classList.toggle("active", selectedProfile === "rx_7800_xt");
+      selectedProfile = s.profile === "series_s" ? "series_s" : "series_x";
       cardSx.classList.toggle("active", selectedProfile === "series_x");
+      cardSs.classList.toggle("active", selectedProfile === "series_s");
     }
 
     setDot("dot-exe", "val-exe", s.exeExists, s.exeExists ? `Ready (${s.exeSizeMb} MB)` : "Missing kaixabank.exe");
     setDot("dot-cache", "val-cache", s.cacheReady, s.cacheReady ? `Active (${s.cacheFiles} files · ${s.cacheMb} MB)` : "Cold cache (1st run builds)");
     setDot("dot-game", "val-game", s.gameExeValid, s.gameExeValid ? "Configured" : "Select .exe");
-    const presetsOk = s.presetRx && s.presetSx;
+    const presetsOk = s.presetSx && s.presetSs;
     setDot("dot-presets", "val-presets", presetsOk, presetsOk ? "2 / 2 Verified" : "Preset missing");
 
     const exeEl = el("exe-path");

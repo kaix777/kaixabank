@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Tag = "v1.2",
+    [string]$Tag = "v1.3",
     [string]$Title = "",
     [string]$Repo = "kaix777/kaixabank",
     [string]$Branch = "main",
@@ -150,7 +150,7 @@ function Build-And-Package {
         Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $lf) -Force
     }
 
-    foreach ($pf in @("1_RX_7800_XT.bat", "2_Xbox_Series_X.bat")) {
+    foreach ($pf in @("1_Xbox_Series_X.bat", "2_Xbox_Series_S.bat")) {
         $src = Join-Path $repoRoot ("presets\" + $pf)
         if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
             throw "Missing preset file: $src"

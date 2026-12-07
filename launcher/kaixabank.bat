@@ -9,8 +9,8 @@ if exist "%ROOT%\kaixabank-launcher.exe" (
     exit /b 0
 )
 
-if exist "%ROOT%\presets\1_RX_7800_XT.bat" (
-    call "%ROOT%\presets\1_RX_7800_XT.bat"
+if exist "%ROOT%\presets\1_Xbox_Series_X.bat" (
+    call "%ROOT%\presets\1_Xbox_Series_X.bat"
     exit /b %ERRORLEVEL%
 )
 

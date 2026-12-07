@@ -122,6 +122,7 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    larp_hle::modules::xmem::reserve_low4g_cushion();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
@@ -157,6 +158,7 @@ pub fn run(
     // The title's 16-bit range allocator: its slot ensure under the allocator's lock (issue #395).
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

@@ -1448,6 +1448,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::shader_cache::learn_from_removal(&stopped);
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1582,16 +1584,59 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let actual_vendor = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok().map(|d| d.VendorId))
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let actual_vendor = ids
+            .map(|(v, _)| v)
             .unwrap_or_else(|| ADAPTER_VENDOR.load(Ordering::Acquire));
         if actual_vendor != 0 {
             ADAPTER_VENDOR.store(actual_vendor, Ordering::Release);
         }
         let is_nv = actual_vendor == ADAPTER_VENDOR_NVIDIA;
-        if actual_vendor == ADAPTER_VENDOR_AMD {
-            tracing::info!("host GPU: AMD RDNA adapter active; native FFX/FSR path enabled");
+        let is_amd = actual_vendor == ADAPTER_VENDOR_AMD;
+        larp_shader::emit::set_host_amd(is_amd);
+        let generation = ids.filter(|_| is_amd).and_then(|(_, dev)| crate::amdgen::generation(dev));
+        let byte_offset_views = {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[1] != 0
+        };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        if is_amd {
+            let driver = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .map(crate::amdgen::driver_version)
+                .unwrap_or_else(|| "unknown".to_owned());
+            tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                generation = generation.map_or("unknown", crate::amdgen::AmdGen::name),
+                driver = %driver,
+                byte_offset_views,
+                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host GPU: AMD RDNA adapter active; native FFX/FSR path enabled"
+            );
+            if crate::amdgen::driver_too_old(generation, byte_offset_views) {
+                tracing::warn!(
+                    driver = %driver,
+                    generation = generation.map_or("", crate::amdgen::AmdGen::name),
+                    "host device: AMD driver does not report D3D12 ByteOffsetViews on this GPU; update Adrenalin"
+                );
+            }
+        }
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
         }
         // Before any swap chain is made (NVIDIA only).
         if is_nv {
@@ -1599,6 +1644,7 @@ fn create() -> windows::core::Result<Host> {
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
         }
+        crate::tdr::log();
         enhanced_barriers(&device)?;
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
@@ -12188,6 +12234,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -13349,6 +13396,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -13419,6 +13467,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -13471,6 +13520,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -13521,6 +13571,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, prefix, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -13557,6 +13608,75 @@ impl Host {
             }
         }
     }
+
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        self.adapter
+            .as_ref()
+            // SAFETY: live DXGI adapter queried for its static vendor/device IDs.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| (d.VendorId, d.DeviceId))
+    }
+
+    pub(crate) fn is_amd(&self) -> bool {
+        self.adapter_ids().is_some_and(|(vendor, _)| vendor == ADAPTER_VENDOR_AMD)
+    }
+
+    #[track_caller]
+    pub(crate) fn owned_title_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer, with a live heap for a placed allocation.
+        let made = unsafe {
+            if let Some((heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else {
+                crate::made::at("card buffer", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device
+                    .CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                    .map(|()| {
+                        if let Some(buffer) = &buffer {
+                            crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                            crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                            note_buffer("unordered access", buffer, size);
+                        }
+                    })
+            }
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
 }
 
 /// For adapters without device-removed data (the software one): the last
@@ -13586,38 +13706,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
-/// The commands that may have been running where a list stopped at
-/// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
-        .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
-    let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
-        let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
-            continue;
-        }
-        shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
-    }
-    text
-}
+#[path = "host/in_flight.rs"]
+mod in_flight;
+use in_flight::{STOPPED_PIXEL_PROGRAMS, in_flight};
 
 pub(crate) fn transition(
     resource: &ID3D12Resource,
@@ -13896,29 +13987,3 @@ fn pump() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Touch, meet, parse_wave_override};
-
-    #[test]
-    fn wave_override_respects_device_bounds() {
-        assert_eq!(parse_wave_override("32", 32, 64), Some(32));
-        assert_eq!(parse_wave_override("64", 32, 64), Some(64));
-        assert_eq!(parse_wave_override("64", 32, 32), None);
-        assert_eq!(parse_wave_override("16", 32, 64), None);
-    }
-
-    #[test]
-    fn meet_orders_cross_queue_rt_writes() {
-        let mut w = Touch::default();
-        w.rt_writes = true;
-        let mut r = Touch::default();
-        r.rt_reads = true;
-        let r2 = Touch::default();
-        assert!(meet(&w, &r).order);
-        assert!(meet(&r, &w).order);
-        assert!(meet(&w, &w).order);
-        assert!(!meet(&r, &r).order);
-        assert!(!meet(&r, &r2).order);
-    }
-}

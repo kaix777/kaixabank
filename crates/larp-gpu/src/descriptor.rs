@@ -300,6 +300,55 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The title released a texture whose host copy is `texture`. Nulls out
+/// shader heap slots still holding it after a short delay so old render targets
+/// are not pinned across resolution/upscaler resets.
+#[allow(dead_code)]
+pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(texture.clone());
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-released-slots".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+            if gone.is_empty() {
+                continue;
+            }
+            let _ = let_go_released(&gone);
+            drop(gone);
+        });
+    });
+}
+
+fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) -> u32 {
+    use windows::core::Interface;
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0, 0];
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            let [made, unmade] = host.unmake_released(&ptrs);
+            n[0] += made;
+            n[1] += unmade;
+        }
+    }
+    drop(heaps);
+    if n[0] >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::info!(
+            slots = n[0],
+            not_counted_made = n[1],
+            textures = gone.len(),
+            "descriptors: host slots that showed textures the title released made null"
+        );
+    }
+    n[0]
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -316,6 +365,10 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -498,6 +551,8 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Table entries of views with no resource, oldest first.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -508,6 +563,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -696,13 +752,56 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// Zeroes struct padding and unused union tail words in a placed view
+/// description so uninitialized stack bytes from the title do not create
+/// distinct [`Shape`] entries for identical views.
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    let used = if unordered {
+        match desc[1] {
+            1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
+            2 => 3,  // Texture1D
+            3 => 5,  // Texture1DArray
+            4 => 4,  // Texture2D
+            5 => 6,  // Texture2DArray
+            8 => 5,  // Texture3D
+            _ => 10, // Unknown dimension: keep all 10 view words
+        }
+    } else {
+        match desc[1] {
+            1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
+            2 => 7,  // Texture1D
+            3 => 9,  // Texture1DArray
+            4 => 8,  // Texture2D
+            5 => 10, // Texture2DArray
+            6 => 4,  // Texture2DMS
+            7 => 6,  // Texture2DMSArray
+            8 => 7,  // Texture3D
+            9 => 7,  // TextureCube
+            10 => 9, // TextureCubeArray
+            11 => 6, // RaytracingAccelerationStructure
+            _ => 10, // Unknown dimension: keep all 10 view words
+        }
+    };
+    out[..used].copy_from_slice(&desc[..used]);
+    if !unordered {
+        // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
+        out[3] = 0;
+    }
+    out[10] = desc[10];
+    out[11] = desc[11];
+    out
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let resource = crate::resource::placed_desc_key(resource);
+    let desc = normalize_placed_desc(unordered, desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -735,6 +834,31 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn views_counts() -> [u64; 8] {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        views.shapes as u64,
+        SHAPES as u64,
+        views.list.len() as u64,
+        views.list.capacity() as u64,
+        views.free.len() as u64,
+        views.ownerless.len() as u64,
+        ownerless_cap() as u64,
+        size_of::<(View, u32)>() as u64,
+    ]
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -758,6 +882,36 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless && fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while cap != 0 && self.ownerless.len() > cap {
+                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1424,6 +1578,8 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(false, &desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1506,6 +1662,8 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(true, &desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1522,6 +1680,12 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 
@@ -1713,3 +1877,52 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_placed_desc, shape_of, views_counts};
+
+    #[test]
+    fn the_views_counts_are_lengths_within_their_room() {
+        let [shapes, most, entries, room, free, ownerless, _cap, bytes] = views_counts();
+        assert!(shapes <= most && entries <= room && free <= entries && ownerless <= entries);
+        assert_eq!(most, 1 << 22);
+        assert_eq!(bytes, 136);
+    }
+
+    #[test]
+    fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
+        let mut a = [0xDEAD_BEEF; 16];
+        a[0] = 28;
+        a[1] = 3;
+        a[2] = 0x1688;
+        a[3] = 0xCAFE_BABE;
+        a[4] = 0;
+        a[5] = 4;
+        a[6] = 1;
+        a[7] = 2;
+        a[8] = 2.0f32.to_bits();
+        a[9] = 0xBAAD_F00D;
+        a[10] = 0x1111_2222;
+        a[11] = 0x0000_0001;
+
+        let norm_a = normalize_placed_desc(false, &a);
+        assert_eq!(norm_a[3], 0);
+        assert_eq!(norm_a[8], 2.0f32.to_bits());
+        assert_eq!(norm_a[9], 0);
+        assert_eq!(norm_a[10], a[10]);
+        assert_eq!(norm_a[11], a[11]);
+        assert_eq!(&norm_a[12..], &[0, 0, 0, 0]);
+
+        let mut b = a;
+        b[8] = 3.0f32.to_bits();
+        let resource = [0u32; 14];
+        assert_ne!(shape_of(false, &resource, &a).0, shape_of(false, &resource, &b).0);
+
+        let mut a_dirty = a;
+        a_dirty[3] = 0x1234_5678;
+        a_dirty[9] = 0x8765_4321;
+        a_dirty[12] = 0xAAAA_BBBB;
+        assert_eq!(shape_of(false, &resource, &a).0, shape_of(false, &resource, &a_dirty).0);
+    }
+}

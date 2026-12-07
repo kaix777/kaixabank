@@ -524,6 +524,14 @@ pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
 
 /// The report's line of title memory by address (diagnostics): the numbered copies and what
 /// the lists of shaders that read it asked of the refreshes ([`WHOLE`]) since the last call.
+/// Drops the heap entry for `host` when its descriptor heap is destroyed.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;

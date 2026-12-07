@@ -1,12 +1,11 @@
-# kaixabank Project Status (`v1.1` AMD Edition)
+# kaixabank Project Status (`v1.3` AMD Edition)
 
 - **Repository:** `kaix777/kaixabank` (`main`)
-- **Active Release Tag:** `v1.1` (AMD Edition — Verified Stable)
+- **Active Release Tag:** `v1.3` (AMD Edition — Verified)
 - **Target Baseline Hardware:** AMD Ryzen 7 7800X3D · Radeon RX 7800 XT 16 GB (RDNA 3) · Windows 11
-- **Core Runtime Architecture:** `larp` (`D3D12MA`, Enhanced Barriers, `shader_replace`, `by_hash`) + `Gimzzy-Larp 2.0.0` audio/menu/vehicle/perf/memory/half-precision fixes + Native AMD RDNA 3 adapter/FSR/RT layer
-- **Verified Session Telemetry (`1_RX_7800_XT.bat`, `ray_tracing = reduced`, 4K UI):**
-  - Balcony: `40 (80) FPS`, `100%` GPU, `VRAM 8.6 / 14.1 GB`, `4,850` smart-prewarmed PSOs finished before world entry (`0 being made`, no pipeline progress bar).
-  - Busy City (`9,737`–`10,612 draws/frame`): `34 (68) FPS`, `1% low 25 FPS`, `0.1% low 22 FPS`, `2.5–4.3 ms preparing`, `99%` GPU, `VRAM 13.1 / 13.2 GB` (`4.4 GB streamed textures`, `1.2 GB heaps' free space` D3D12MA reuse pool headroom), zero crashes, zero stalls, zero runtime GPU/shader/descriptor WARNs.
+- **Core Runtime Architecture:** `larp` (`D3D12MA`, Enhanced Barriers, `shader_replace`, `by_hash`) + `larp-main` / `larp-amd` / `GimzzyLarpSrcV3.0.0` updates + Native AMD RDNA 3 adapter / FSR / Anti-Lag 2 / Full RTGI layer
+- **Verified Session Telemetry (`1_Xbox_Series_X.bat`, `series-x`, `rt_mode=2` Full RTGI, FSR `0.67`, RCAS `0.50`, 4K UI):**
+  - World (`5878`–`9798 draws/frame`): `30.24 FPS` avg (`33.79 ms/frame`, `4.31 ms` preparing, `5.56 ms` GPU), `1% low` avg `48.85 ms` (`220.2 ms` peak), `5,902` smart-prewarmed PSOs completed (`0 dropped`, `0 being made`), `0` crashes.
 
 ---
 

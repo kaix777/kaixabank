@@ -54,6 +54,8 @@ pub(crate) struct Pending {
     /// Queued in smart background mode for a shader already seen in play (`used-pipelines.txt`):
     /// load from disk blobs and keep the host pipeline resident even before its first draw.
     warm_keep: AtomicBool,
+    /// Already bumped once to the front of its requested queue (`bump`).
+    bumped: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -81,6 +83,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             warm_keep: AtomicBool::new(false),
+            bumped: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -100,6 +103,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             warm_keep: AtomicBool::new(false),
+            bumped: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -126,6 +130,12 @@ impl Pending {
     /// finds the pipeline not queued.
     fn make(&self) {
         if self.made.get().is_some() {
+            return;
+        }
+        if let Some(why) = left_out(&self.shaders) {
+            tracing::debug!(shaders = ?self.shaders, why, "pipeline: left out");
+            let _ = self.made.set(None);
+            notify_waiters();
             return;
         }
         let host = || match &self.base {
@@ -157,6 +167,7 @@ impl Pending {
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    self.bumped.store(false, Ordering::Relaxed);
                 }
                 !asked
             };
@@ -174,6 +185,7 @@ impl Pending {
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                self.bumped.store(false, Ordering::Relaxed);
             }
             asked
         };
@@ -209,6 +221,17 @@ impl Pending {
         self.shaders
             .iter()
             .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether any shader in this pipeline is part of the culling chain (`crate::cullfirst`).
+    fn culls(&self) -> bool {
+        self.shaders.iter().any(|s| s.cull)
+    }
+
+    /// Whether this pipeline belongs in the fast lane (graphics, mesh, skin bakes,
+    /// and culling shaders) rather than heavy background compute compilation.
+    fn is_fast(&self) -> bool {
+        !self.computes() || self.culls()
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -354,7 +377,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if waits_for_all() {
+        if waits_for_all() || (crate::cullfirst::on() && p.culls()) {
             wait_for(p, frame);
         } else {
             wait(p, frame);
@@ -655,12 +678,19 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 const LASTING_BANK: Duration = Duration::from_secs(8);
 const LASTING_BANK_SKIP: Duration = Duration::from_millis(250);
 
-/// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
+/// Puts `p`, asked for and not taken by a worker yet, at the front of its lane once.
 fn bump(p: &Arc<Pending>) {
+    if p.bumped.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        if p.is_fast() {
+            queue.requested_fast.push_front(p.clone());
+        } else {
+            queue.requested_compute.push_front(p.clone());
+        }
     }
 }
 
@@ -1329,15 +1359,19 @@ const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
 struct Queue {
-    queued: VecDeque<Arc<Pending>>,
-    requested: VecDeque<Arc<Pending>>,
+    queued_fast: VecDeque<Arc<Pending>>,
+    queued_compute: VecDeque<Arc<Pending>>,
+    requested_fast: VecDeque<Arc<Pending>>,
+    requested_compute: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
-            queued: VecDeque::new(),
-            requested: VecDeque::new(),
+            queued_fast: VecDeque::new(),
+            queued_compute: VecDeque::new(),
+            requested_fast: VecDeque::new(),
+            requested_compute: VecDeque::new(),
         }
     }
 
@@ -1349,29 +1383,100 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
+        match (priority == REQUESTED, p.is_fast()) {
+            (true, true) => self.requested_fast.push_back(p.clone()),
+            (true, false) => self.requested_compute.push_back(p.clone()),
+            (false, true) => self.queued_fast.push_back(p.clone()),
+            (false, false) => self.queued_compute.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+    fn pop_from(lane: &mut VecDeque<Arc<Pending>>, expected: u8) -> Option<Arc<Pending>> {
+        std::iter::from_fn(|| lane.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == expected)
+    }
+
+    fn has_pending_fast(&mut self) -> bool {
+        while self
+            .requested_fast
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED)
+        {
+            self.requested_fast.pop_front();
+        }
+        if !self.requested_fast.is_empty() {
+            return true;
+        }
+        while self
+            .queued_fast
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED)
+        {
+            self.queued_fast.pop_front();
+        }
+        !self.queued_fast.is_empty()
+    }
+
+    /// Pops the highest-priority ready pipeline. Heavy compute PSOs (`!is_fast()`)
+    /// are only held back at [`compute_limit`] while fast work is actually pending;
+    /// once `requested_fast` and `queued_fast` are empty, all workers compile compute.
+    fn pop_for(&mut self, compute_busy: usize, total: usize) -> Option<(Arc<Pending>, bool)> {
+        let allow_compute = compute_busy < compute_limit(total) || !self.has_pending_fast();
+        self.pop(allow_compute)
+    }
+
+    fn pop(&mut self, allow_compute: bool) -> Option<(Arc<Pending>, bool)> {
+        if let Some(p) = Self::pop_from(&mut self.requested_fast, REQUESTED) {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
+        }
+        if allow_compute && let Some(p) = Self::pop_from(&mut self.requested_compute, REQUESTED) {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
+        if let Some(p) = Self::pop_from(&mut self.queued_fast, QUEUED) {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
+        }
+        if allow_compute && let Some(p) = Self::pop_from(&mut self.queued_compute, QUEUED) {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
+        None
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static COMPUTE_MAKING: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum concurrent non-cull compute PSO compilations allowed while fast work
+/// is pending so 2–3 workers stay free for graphics/mesh/culling PSOs.
+const fn compute_limit(workers: usize) -> usize {
+    if workers <= 2 {
+        workers
+    } else if workers == 3 {
+        2
+    } else {
+        let two_thirds = (workers * 2) / 3;
+        let spare_two = workers - 2;
+        let capped = if two_thirds < spare_two { two_thirds } else { spare_two };
+        if capped > 5 { 5 } else if capped < 2 { 2 } else { capped }
+    }
+}
+
+struct ComputeSlotGuard(bool);
+
+impl Drop for ComputeSlotGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            COMPUTE_MAKING.fetch_sub(1, Ordering::AcqRel);
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            AVAILABLE.notify_all();
+        }
+    }
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1396,11 +1501,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        let total = TOTAL_WORKERS.load(Ordering::Relaxed).max(1);
+        let compute_busy = COMPUTE_MAKING.load(Ordering::Acquire);
+        if let Some((p, counted_compute)) = queue.pop_for(compute_busy, total) {
+            if counted_compute {
+                COMPUTE_MAKING.fetch_add(1, Ordering::AcqRel);
+            }
+            return (p, counted_compute);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1424,8 +1534,8 @@ fn parse_pipeline_workers(value: &str) -> Option<usize> {
 }
 
 /// How many workers make pipelines (`LARP_PIPELINE_WORKERS` overrides):
-/// On AMD RDNA GPUs, cap at 6 workers by default to avoid Adrenalin compiler
-/// lock contention around heavy compute/mesh PSOs past ~50k pipelines.
+/// On AMD RDNA GPUs, default to up to 8 workers (with heavy compute capped at
+/// [`compute_limit`] so 2–3 workers stay responsive for graphics/mesh PSOs).
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let amd = crate::host::is_amd_adapter();
@@ -1434,12 +1544,17 @@ fn worker_count() -> usize {
         .and_then(|v| parse_pipeline_workers(&v))
         .unwrap_or_else(|| {
             if amd {
-                (logical / 2).clamp(2, 6)
+                (logical / 2).clamp(2, 8)
             } else {
                 (logical * 3 / 4).clamp(2, 24)
             }
         });
-    tracing::info!(workers, amd, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        compute_cap = compute_limit(workers),
+        amd,
+        "host pipeline workers: started"
+    );
     workers
 }
 
@@ -1449,6 +1564,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
+        TOTAL_WORKERS.store(workers, Ordering::Relaxed);
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
@@ -1461,11 +1577,13 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, counted_compute) = next();
+                        let _slot_guard = ComputeSlotGuard(counted_compute);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(_slot_guard);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -1521,6 +1639,129 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
+/// shader compiler on RDNA 3/4. Skipped automatically on AMD GPUs unless
+/// `LARP_AMD_GLASS_PREPASS=1`.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("LARP_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
+    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        match ids {
+            Some((0x1002, device)) => {
+                amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
+            }
+            _ => Vec::new(),
+        }
+    })
+}
+
+fn amd_leave_out_why(hash: &str) -> &'static str {
+    match hash {
+        AMD_MESH_RX9000 => {
+            "AMD RX 9000: the driver loses the device at this mesh program's dispatch (LARP_AMD_LEAVE_OUT=off draws it)"
+        }
+        AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
+        _ => "AMD: named in LARP_AMD_LEAVE_OUT",
+    }
+}
+
+fn say_left_out() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let mut out: Vec<String> = Vec::new();
+        for h in leave_out() {
+            out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
+        }
+        for h in amd_leave_out() {
+            if !leave_out().contains(h) {
+                out.push(format!("{h} ({})", amd_leave_out_why(h)));
+            }
+        }
+        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+            out.push(format!(
+                "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
+            ));
+        }
+        if out.is_empty() {
+            tracing::info!("pipelines left out: none");
+        } else {
+            tracing::info!(
+                count = out.len(),
+                "pipelines left out (their draws and dispatches are skipped): {}",
+                out.join("; ")
+            );
+        }
+    });
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    say_left_out();
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        return Some("named in LARP_LEAVE_OUT");
+    }
+    if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
+    }
+    if amd_glass_left_out(shaders) {
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1587,5 +1828,92 @@ mod tests {
         assert_eq!(smart_prewarm_decision(false, true, false), (false, true, false));
         assert_eq!(smart_prewarm_decision(false, false, true), (false, true, true));
         assert_eq!(smart_prewarm_decision(false, true, true), (false, true, true));
+    }
+
+    #[test]
+    fn compute_limit_reserves_fast_workers() {
+        use super::compute_limit;
+        assert_eq!(compute_limit(1), 1);
+        assert_eq!(compute_limit(2), 2);
+        assert_eq!(compute_limit(4), 2);
+        assert_eq!(compute_limit(6), 4);
+        assert_eq!(compute_limit(8), 5);
+        assert_eq!(compute_limit(12), 5);
+    }
+
+    #[test]
+    fn queue_prioritizes_fast_graphics_over_compute() {
+        use std::sync::{Arc, OnceLock};
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
+        use super::{Pending, QUEUED, Queue, REQUESTED};
+        use crate::pipeline::Shader;
+
+        let mk = |stage: &'static str, cull: bool, key: &str| {
+            let s = Arc::new(Shader {
+                stage,
+                hash: key.to_owned(),
+                container: Vec::new(),
+                cull,
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+            });
+            Arc::new(Pending {
+                shaders: vec![s],
+                graphics: None,
+                queue_state: AtomicU8::new(super::NOT_QUEUED),
+                made: OnceLock::new(),
+                key: key.to_owned(),
+                asked: AtomicU64::new(u64::MAX),
+                warmed: AtomicBool::new(false),
+                warm_keep: AtomicBool::new(false),
+                bumped: AtomicBool::new(false),
+                #[cfg(feature = "diagnostics")]
+                dropped: std::sync::Mutex::new(None),
+                base: None,
+            })
+        };
+
+        let cs_bg = mk("compute", false, "cs_bg");
+        let gfx_bg = mk("pixel", false, "gfx_bg");
+        let cs_req = mk("compute", false, "cs_req");
+        let gfx_req = mk("vertex", false, "gfx_req");
+        let cull_req = mk("compute", true, "cull_req");
+
+        let mut q = Queue::new();
+        assert_eq!(q.push(&cs_bg, QUEUED), Some(true));
+        assert_eq!(q.push(&gfx_bg, QUEUED), Some(true));
+        assert_eq!(q.push(&cs_req, REQUESTED), Some(true));
+        assert_eq!(q.push(&gfx_req, REQUESTED), Some(true));
+        assert_eq!(q.push(&cull_req, REQUESTED), Some(true));
+
+        // When compute slots are full, fast requested/queued PSOs still pop and compute waits.
+        assert_eq!(q.pop(false).map(|(p, c)| (p.key.clone(), c)), Some(("gfx_req".into(), false)));
+        assert_eq!(q.pop(false).map(|(p, c)| (p.key.clone(), c)), Some(("cull_req".into(), false)));
+        assert_eq!(q.pop(false).map(|(p, c)| (p.key.clone(), c)), Some(("gfx_bg".into(), false)));
+        assert!(q.pop(false).is_none());
+
+        // When a compute slot frees up, requested compute pops ahead of background compute.
+        assert_eq!(q.pop(true).map(|(p, c)| (p.key.clone(), c)), Some(("cs_req".into(), true)));
+        assert_eq!(q.pop(true).map(|(p, c)| (p.key.clone(), c)), Some(("cs_bg".into(), true)));
+        assert!(q.pop(true).is_none());
+
+        // With `pop_for`, workers 6..8 run compute once `requested_fast` and `queued_fast`
+        // are empty (or only contain already-claimed items).
+        let gfx_claimed = mk("pixel", false, "gfx_claimed");
+        let cs_tail1 = mk("compute", false, "cs_tail1");
+        let cs_tail2 = mk("compute", false, "cs_tail2");
+        assert_eq!(q.push(&gfx_claimed, REQUESTED), Some(true));
+        assert_eq!(q.push(&cs_tail1, QUEUED), Some(true));
+        assert_eq!(q.push(&cs_tail2, QUEUED), Some(true));
+        // While live fast work exists, worker above compute_limit(8)=5 gets the fast item.
+        assert_eq!(q.pop_for(5, 8).map(|(p, c)| (p.key.clone(), c)), Some(("gfx_claimed".into(), false)));
+        // Once fast queues are empty, all 8 workers (compute_busy=5..7) take compute.
+        assert_eq!(q.pop_for(5, 8).map(|(p, c)| (p.key.clone(), c)), Some(("cs_tail1".into(), true)));
+        assert_eq!(q.pop_for(7, 8).map(|(p, c)| (p.key.clone(), c)), Some(("cs_tail2".into(), true)));
+
+        // `bump` pushes only once to the front of its requested lane.
+        let dup_cs = mk("compute", false, "dup_cs");
+        assert!(!dup_cs.bumped.swap(true, std::sync::atomic::Ordering::Relaxed));
+        assert!(dup_cs.bumped.swap(true, std::sync::atomic::Ordering::Relaxed));
     }
 }

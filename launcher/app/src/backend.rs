@@ -94,11 +94,15 @@ impl AppState {
         let (cache_files, cache_mb) = dir_stats(&cache_dir);
         let cache_ready = known_pipelines.is_file() || cache_files > 0;
 
-        let preset_rx = self.root.join("presets").join("1_RX_7800_XT.bat").is_file();
         let preset_sx = self
             .root
             .join("presets")
-            .join("2_Xbox_Series_X.bat")
+            .join("1_Xbox_Series_X.bat")
+            .is_file();
+        let preset_ss = self
+            .root
+            .join("presets")
+            .join("2_Xbox_Series_S.bat")
             .is_file();
 
         let last_log = self.root.join("logs").join("last_run.log");
@@ -141,9 +145,9 @@ impl AppState {
         j.push(',');
         push_kv_raw(&mut j, "cacheMb", &format!("{cache_mb:.1}"));
         j.push(',');
-        push_kv_bool(&mut j, "presetRx", preset_rx);
-        j.push(',');
         push_kv_bool(&mut j, "presetSx", preset_sx);
+        j.push(',');
+        push_kv_bool(&mut j, "presetSs", preset_ss);
         j.push(',');
         push_kv_bool(&mut j, "logExists", log_exists);
         j.push(',');
@@ -183,10 +187,10 @@ impl AppState {
     }
 
     pub fn set_profile(&self, profile: &str) {
-        let normalized = if profile == "series_x" {
-            "series_x"
+        let normalized = if profile == "series_s" {
+            "series_s"
         } else {
-            "rx_7800_xt"
+            "series_x"
         };
         {
             let mut st = self.inner.lock().unwrap();
@@ -260,16 +264,16 @@ impl AppState {
             return;
         }
 
-        let profile = if requested_profile == "series_x" {
-            "series_x".to_owned()
+        let profile = if requested_profile == "series_s" {
+            "series_s".to_owned()
         } else {
-            "rx_7800_xt".to_owned()
+            "series_x".to_owned()
         };
 
-        let preset_rel = if profile == "series_x" {
-            "presets\\2_Xbox_Series_X.bat"
+        let preset_rel = if profile == "series_s" {
+            "presets\\2_Xbox_Series_S.bat"
         } else {
-            "presets\\1_RX_7800_XT.bat"
+            "presets\\1_Xbox_Series_X.bat"
         };
         let preset_path = self.root.join(preset_rel);
         if !preset_path.is_file() {
@@ -514,13 +518,13 @@ fn read_selected_profile(root: &Path) -> String {
         for line in text.lines() {
             if let Some(rest) = line.trim().strip_prefix("set \"KAIXABANK_PROFILE=")
                 && let Some(val) = rest.strip_suffix('"')
-                && val.trim() == "series_x"
+                && val.trim() == "series_s"
             {
-                return "series_x".to_owned();
+                return "series_s".to_owned();
             }
         }
     }
-    "rx_7800_xt".to_owned()
+    "series_x".to_owned()
 }
 
 fn write_launcher_prefs(root: &Path, profile: &str) {
@@ -861,10 +865,10 @@ mod tests {
         assert_eq!(gd, dir.to_string_lossy());
         assert_eq!(ge, fake_exe.to_string_lossy());
 
+        write_launcher_prefs(&dir, "series_s");
+        assert_eq!(read_selected_profile(&dir), "series_s");
         write_launcher_prefs(&dir, "series_x");
         assert_eq!(read_selected_profile(&dir), "series_x");
-        write_launcher_prefs(&dir, "rx_7800_xt");
-        assert_eq!(read_selected_profile(&dir), "rx_7800_xt");
 
         let raw = std::fs::read(dir.join("config.bat")).unwrap();
         assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]));

@@ -4,6 +4,28 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 
 ---
 
+## v1.3 (AMD Edition) — Xbox Series X Primary, Multi-Repo Sync & 4-Lane Pipeline Scheduler
+
+### 1. Xbox Series X Primary Profile (`series-x` / `series-s`)
+- **`presets/1_Xbox_Series_X.bat`, `presets/2_Xbox_Series_S.bat`, `options.ini`, `launcher/*`:**
+  - Promoted **Xbox Series X (`series-x`)** to the primary and default launch profile (`1920x1080`, `FSR 0.67`, `RCAS 0.50`, `FSR FG`, `4K UI`, `LARP_RAY_TRACING=1`, `LARP_PIPELINE_WORKERS=8`), and renamed the secondary profile cleanly to **Xbox Series S** (`series-s`).
+  - Kept `SHARE_UNDER = 10 << 30` and `place_limit = 90%` in `crates/larp-gpu/src/cardmem.rs` for 16 GB RDNA 3 cards.
+
+### 2. Upstream (`larp-main`), AMD (`larp-amd`) & `GimzzyLarpSrcV3.0.0` Integrations
+- **`crates/larp-gpu/src/{amdgen.rs,antilag.rs,cullfirst.rs,ownedslab.rs,residency.rs,tdr.rs,byteviews.rs,descriptor.rs,descriptor/host.rs,rt.rs,shadow.rs,mips.rs,shader_cache.rs}`:**
+  - Ported AMD generation detection (`amdgen`) and **Anti-Lag 2** (`antilag`, yielding cleanly to frame generation), `cullfirst` culling-chain guard, WDDM tiered residency (`residency`), `ownedslab` elevated allocations, TDR reporting (`tdr`), `byteviews` overflow sanitization, `descriptor` / `rt` / `shadow` (`64 MiB` `SNAPSHOT_POOL_KEPT` + AVX2 `changed_runs_avx2`) safety improvements, and `no-live-quads-learned.txt` crash-recovery learning in `shader_cache.rs`.
+- **`crates/larp-shader`, `shaders/replace/`, `apps/larp/build.rs`:**
+  - Integrated `heap_first_lane`, `bvh_fences`, `DEFAULT_NO_LIVE_QUADS`, `with_forced_wave32` fallback, `perm.rs`, opt-in `LARP_F16_NATIVE` (`f16native.rs`, default `off`), and updated `shaders/replace/` (`view_heap_layout.hlsli`, `SHIFT_STRUCTURE`, `VIEW_INTEGER` / `VIEW_SIGNED`) while preserving `finish_f16` and `mask_all_lanes`.
+- **`crates/larp-hle`, `crates/larp-game`, `apps/larp`, `crates/larp-formats`, `crates/larp-loader`:**
+  - Synced `apu.rs`, `xasync.rs`, `xgamesave.rs`, `placement.rs`, `dstorage/store.rs`, `bcpack.rs`, `detour.rs`, `xmem::reserve_low4g_cushion`, and the `AudioMixUnlock` audio mixer lock fix.
+
+### 3. 4-Lane Dynamic Pipeline Scheduler & Starvation Fix
+- **`crates/larp-gpu/src/pipeline/make.rs`:**
+  - Split pipeline queueing into 4 priority lanes (`requested_fast` -> `requested_compute` -> `queued_fast` -> `queued_compute`) and deduplicated per-frame `bump()` requests so heavy compute shaders never starve graphics/mesh/culling PSOs under `LARP_PIPELINE_WAIT=0`.
+  - Dynamic compute concurrency cap (`compute_limit(8) = 5`): reserves up to 3 fast workers while graphics/mesh/culling PSOs are queued, and unlocks all 8 workers on heavy compute once `requested_fast` and `queued_fast` drain (`5,902` PSOs -> `0 dropped`, `0 being made`).
+
+---
+
 ## v1.1 (AMD Edition) — Gimzzy Larp 2.0.0 Port & Stability Update
 
 ### 1. Audio & DirectStorage Improvements

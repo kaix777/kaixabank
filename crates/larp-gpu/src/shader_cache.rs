@@ -14,8 +14,8 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
@@ -26,8 +26,27 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Where the pixel programs device removals were seen at are kept, beside the translations
+/// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
+const LEARNED_FILE: &str = "no-live-quads-learned.txt";
+static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let learned_path = dir.join(LEARNED_FILE);
+    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
+        .collect();
+    if !learned.is_empty() {
+        tracing::info!(
+            programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
+            "shader translation: pixel programs an earlier run removed the device at leave at the kill (AMD, {LEARNED_FILE})"
+        );
+    }
+    larp_shader::emit::set_learned_no_live_quads(learned);
+    let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -73,7 +92,16 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane()),
+        ]);
+        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        for program in larp_shader::emit::heap_nonuniform_programs() {
+            hash.update(&program.to_le_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -85,10 +113,97 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        if larp_shader::emit::f16_native_live() {
+            hash.update(b"LARP_F16_NATIVE=1\0");
+        }
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// Adds the pixel programs of the commands lists stopped at in a device removal
+/// (`host::in_flight`) to the learned list, for the next start; says which are new.
+pub(crate) fn learn_from_removal(programs: &[u64]) {
+    if programs.is_empty() || !larp_shader::emit::host_is_amd_now() {
+        return;
+    }
+    let Some(path) = LEARNED_PATH.get() else { return };
+    let known: Vec<u64> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+        .collect();
+    let mut new = Vec::new();
+    for &h in programs {
+        if !known.contains(&h) && !new.contains(&h) {
+            new.push(h);
+        }
+    }
+    if new.is_empty() {
+        return;
+    }
+    let text: String = new.iter().map(|h| format!("{h:016x}\n")).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    match written {
+        Ok(()) => tracing::error!(
+            programs = %names,
+            "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
+        ),
+        Err(e) => tracing::warn!(programs = %names, "device removal: the pixel programs could not be noted: {e}"),
+    }
+}
+
+/// `LARP_F16_NATIVE` (`report` or `1`): logs the narrowing tally every 20 s
+/// while it changes, and at exit.
+fn f16_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (mode, unknown) = larp_shader::emit::f16_native_setting();
+    if let Some(v) = unknown {
+        tracing::warn!(value = v, "LARP_F16_NATIVE: not report, 1 or 0; off");
+    }
+    if mode == larp_shader::emit::F16Native::Off {
+        return;
+    }
+    tracing::info!(
+        "f16 narrowing (LARP_F16_NATIVE={}): 16-bit float narrowings counted at translation{}; a line every 20 s while it changes (programs served from the shader cache are not counted)",
+        mode.name(),
+        if mode == larp_shader::emit::F16Native::Live { ", emitted in the short exact form" } else { ", output unchanged" }
+    );
+    let spawned = std::thread::Builder::new().name("larp-f16-report".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            f16_report_line(false);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "f16 narrowing: the report thread was not started (line at exit only)");
+    }
+}
+
+fn f16_report_line(exit: bool) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let Some(line) = larp_shader::emit::f16_native_summary() else { return };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit {
+        tracing::info!("{line} (at exit)");
+    } else if last.as_ref() != Some(&line) {
+        tracing::info!("{line}");
+    }
+    *last = Some(line);
 }
 
 /// The translation of a console shader container, from the cache when
@@ -111,6 +226,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    f16_report_start();
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -153,8 +269,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 }
 
 /// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+/// diagnostics mark, the rules, and whether a learned no-live-quads exclusion applies.
+const KEYED: usize = 32 + 1 + 1 + 32 + 1;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -172,7 +288,8 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let learned = larp_shader::emit::learned_takes(container);
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
