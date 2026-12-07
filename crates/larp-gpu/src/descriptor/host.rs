@@ -23,12 +23,15 @@ struct MadeStripe(Mutex<()>);
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
-/// SRV, `3` = null buffer UAV, `4` = default null 2D SRV).
+/// SRV, `3` = null buffer UAV, `4` = default null 2D SRV, `5` = null raw buffer UAV,
+/// `6` = null typed buffer UAV of float channels).
 const NULL_KIND_OTHER: u8 = 0;
 const NULL_KIND_CBV: u8 = 1;
 const NULL_KIND_BUF_SRV: u8 = 2;
 const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
+const NULL_KIND_BUF_UAV_RAW: u8 = 5;
+const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -36,9 +39,19 @@ fn null_kind_for(view: &View) -> u8 {
         View::Constant(..) => NULL_KIND_CBV,
         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
-        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
-        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
         _ => NULL_KIND_OTHER,
+    }
+}
+
+fn null_kind_buf_uav(view: &View) -> u8 {
+    if null_uav_buffer_raw(view) {
+        NULL_KIND_BUF_UAV_RAW
+    } else if null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_FLOAT {
+        NULL_KIND_BUF_UAV_FLOAT
+    } else {
+        NULL_KIND_BUF_UAV
     }
 }
 
@@ -178,6 +191,27 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    let (stride, raw, format) = view_elements(view)?;
+    Some(if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    })
+}
+
+/// Integer/signed channel flags OR'ed into the table of strides for typed integer buffer views.
+fn view_kind(view: &View) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match view_elements(view) {
+        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
+        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -199,13 +233,7 @@ fn view_stride(view: &View) -> Option<u32> {
             (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format)
         }
     };
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
-    })
+    Some((stride, raw, format.0 as u32))
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -1173,6 +1201,42 @@ impl HostHeap {
         true
     }
 
+    /// Nulls out slots that currently hold a released texture (`super::released`).
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> [u32; 2] {
+        use windows::core::Interface;
+        if self.sampler {
+            return [0, 0];
+        }
+        let shows = |index: usize| {
+            self.kept[index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
+        };
+        let mut n = [0, 0];
+        for index in 0..(self.count as usize).min(self.kept.len()) {
+            if !shows(index) {
+                continue;
+            }
+            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !shows(index) {
+                continue;
+            }
+            self.unmake(index as u32);
+            if shows(index) {
+                null_view(self.cpu(index as u32));
+                self.keep(index as u32, None);
+                n[1] += 1;
+            }
+            n[0] += 1;
+        }
+        n
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -1288,7 +1352,7 @@ impl HostHeap {
         }
         let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
-        let stride_val = stride.unwrap_or(0);
+        let stride_val = stride.map_or(0, |s| s | view.map_or(0, view_kind));
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1879,7 +1943,8 @@ impl HostHeap {
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                crate::rt::show(handle, title, self.cpu(index))
+                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -3634,13 +3699,9 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, unordered_format(view))
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -3654,13 +3715,68 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
-/// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
-/// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
-/// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channels {
+    Float,
+    Unsigned,
+    Signed,
+}
+
+fn channels(format: u32) -> Option<Channels> {
+    Some(match crate::resource::pc_format(format) {
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Channels::Signed,
+        1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
+        _ => return None,
+    })
+}
+
+fn unordered_format(view: &View) -> Option<u32> {
+    let format = match view {
+        View::Unordered(_, _, Some(desc)) => desc[0],
+        View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
+        View::Placed(true, _, desc) => desc[0],
+        _ => 0,
+    };
+    (format != 0).then_some(format)
+}
+
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format.and_then(channels) {
+        Some(Channels::Float) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: null_uav_format(unordered_format(view)),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
+}
+
+fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: null_uav_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };

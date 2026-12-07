@@ -20,12 +20,18 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod amdgen;
+pub mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
 pub mod nvprofile;
+mod ownedslab;
 mod pix;
+mod residency;
+mod tdr;
 mod made;
 mod heaps;
 mod sparse;

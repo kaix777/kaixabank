@@ -8,7 +8,7 @@ fn main() {
         .and_then(|p| p.parent())
         .map(PathBuf::from);
 
-    let version = "v1.1";
+    let version = "v1.3";
 
     let commit = repo_root
         .as_ref()

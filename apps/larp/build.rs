@@ -86,15 +86,15 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-const UNCAPPED_DEFS: [&str; 3] = ["-DHEAP_END=2097151u", "-DTITLE_END=1703934u", "-DHEAP_VIEW=1703935u"];
-const PORTABLE_DEFS: [&str; 3] = ["-DHEAP_END=999999u", "-DTITLE_END=606782u", "-DHEAP_VIEW=606783u"];
+const UNCAPPED_DEFS: [&str; 1] = ["-DLARP_VIEW_HEAP_SIZE=2097152u"];
+const PORTABLE_DEFS: [&str; 1] = ["-DLARP_VIEW_HEAP_SIZE=1000000u"];
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defs: &[&str; 3]) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defs: &[&str; 1]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
         .args(defs)
         .arg(from)
         .arg("-Fo")
@@ -112,7 +112,7 @@ fn compile_target(
     out: &Path,
     include: Option<SystemTime>,
     build_rs: Option<SystemTime>,
-    defs: &[&str; 3],
+    defs: &[&str; 1],
 ) -> Vec<String> {
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut failed: Vec<String> = Vec::new();

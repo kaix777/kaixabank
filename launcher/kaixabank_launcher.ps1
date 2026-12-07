@@ -5,6 +5,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $RootDir) { $RootDir = $PSScriptRoot }
+if (-not $RootDir) { $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
@@ -58,7 +60,7 @@ if (Test-Path -LiteralPath $configFile) {
     }
 }
 
-$profile = "rx_7800_xt"
+$profile = "series_x"
 $fsrMl = "1"
 $sharpness = "0.50"
 $fgMode = "1"
@@ -73,7 +75,7 @@ if (Test-Path -LiteralPath $prefsFile) {
         if ($line -match 'set\s+"KAIXABANK_VSYNC=([01])"') { $vsyncMode = $Matches[1] }
     }
 }
-if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
+if ($profile -notin @("series_x", "series_s")) { $profile = "series_x" }
 
 # --- XAML (GTA 6 / Vice City Neon Sunset Palette) ---
 [xml]$xaml = @"
@@ -276,28 +278,28 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                     <StackPanel Grid.Column="0">
                         <TextBlock Text="PERFORMANCE PROFILE" FontSize="11" FontWeight="Bold" Foreground="#FF9AE6" Margin="2,0,0,10"/>
 
-                        <RadioButton x:Name="RbRx7800Xt" GroupName="ProfileGroup" Style="{StaticResource ViceRadio}" Margin="0,0,0,12">
+                        <RadioButton x:Name="RbSeriesX" GroupName="ProfileGroup" Style="{StaticResource ViceRadio}" Margin="0,0,0,12">
                             <StackPanel>
                                 <Grid>
-                                    <TextBlock Text="RX 7800 XT  (Xbox Series S Base)" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
+                                    <TextBlock Text="Xbox Series X" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
                                     <Border HorizontalAlignment="Right" CornerRadius="6" Padding="7,2" Background="#4400E5FF">
                                         <TextBlock Text="RECOMMENDED" FontSize="9.5" FontWeight="Bold" Foreground="#7CF3FF"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="1920x1080 | Series S | Native AMD RDNA 3 | FSR + FG | RT ON"
+                                <TextBlock Text="1920x1080 | series-x | 4K UI | FSR 0.67 + FG | RCAS 0.50 | RT ON"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
 
-                        <RadioButton x:Name="RbSeriesX" GroupName="ProfileGroup" Style="{StaticResource ViceRadio}" Margin="0,0,0,18">
+                        <RadioButton x:Name="RbSeriesS" GroupName="ProfileGroup" Style="{StaticResource ViceRadio}" Margin="0,0,0,18">
                             <StackPanel>
                                 <Grid>
-                                    <TextBlock Text="Xbox Series X" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
+                                    <TextBlock Text="Xbox Series S" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF"/>
                                     <Border HorizontalAlignment="Right" CornerRadius="6" Padding="7,2" Background="#44FF9E5E">
-                                        <TextBlock Text="CONSOLE MODE" FontSize="9.5" FontWeight="Bold" Foreground="#FFD4AE"/>
+                                        <TextBlock Text="SECONDARY" FontSize="9.5" FontWeight="Bold" Foreground="#FFD4AE"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="Native Xbox Series X fidelity | Native AMD RDNA 3 | FSR + FG | RT ON"
+                                <TextBlock Text="1920x1080 | series-s | 4K UI | FSR 0.67 + FG | RCAS 0.50 | RT ON"
                                            FontSize="11.5" Foreground="#D4C2EC" TextWrapping="Wrap" Margin="0,5,0,0"/>
                             </StackPanel>
                         </RadioButton>
@@ -334,8 +336,8 @@ if ($profile -notin @("rx_7800_xt", "series_x")) { $profile = "rx_7800_xt" }
                             <TextBlock Text="FSR Sharpness" FontSize="12" Foreground="#E9DCFA" Margin="0,0,0,6"/>
                             <ComboBox x:Name="CmbSharp" Height="34" Margin="0,0,0,12" FontSize="12.5"
                                       Background="#24113F" Foreground="#140826">
-                                <ComboBoxItem Content="0.35 - Balanced (Recommended)"/>
-                                <ComboBoxItem Content="0.50 - Sharp"/>
+                                <ComboBoxItem Content="0.35 - Balanced"/>
+                                <ComboBoxItem Content="0.50 - Sharp (Recommended)"/>
                                 <ComboBoxItem Content="0.70 - Extra Sharp"/>
                                 <ComboBoxItem Content="0.20 - Soft"/>
                             </ComboBox>
@@ -397,8 +399,8 @@ $titleBar = $window.FindName("TitleBar")
 $btnMin = $window.FindName("BtnMin")
 $btnClose = $window.FindName("BtnClose")
 $txtHw = $window.FindName("TxtHwStatus")
-$rb7800 = $window.FindName("RbRx7800Xt")
 $rbSx = $window.FindName("RbSeriesX")
+$rbSs = $window.FindName("RbSeriesS")
 $txtExe = $window.FindName("TxtExePath")
 $btnBrowse = $window.FindName("BtnBrowse")
 $cmbFsr = $window.FindName("CmbFsr")
@@ -421,8 +423,8 @@ if ($vramGb -gt 0) { $hwParts.Add("${vramGb} GB VRAM") }
 if ($ramGb -gt 0) { $hwParts.Add("${ramGb} GB RAM") }
 $txtHw.Text = $hwParts -join "  |  "
 
-$rb7800.IsChecked = ($profile -eq "rx_7800_xt")
-$rbSx.IsChecked = ($profile -eq "series_x")
+$rbSx.IsChecked = ($profile -ne "series_s")
+$rbSs.IsChecked = ($profile -eq "series_s")
 $txtExe.Text = $gameExe
 $cmbFsr.SelectedIndex = if ($fsrMl -eq "0") { 1 } else { 0 }
 $cmbSharp.SelectedIndex = switch ($sharpness) {
@@ -475,7 +477,7 @@ if ($slideFiles.Count -gt 0) {
 }
 
 $saveSettings = {
-    $selProf = if ($rbSx.IsChecked) { "series_x" } else { "rx_7800_xt" }
+    $selProf = if ($rbSs.IsChecked) { "series_s" } else { "series_x" }
     $selFsr = if ($cmbFsr.SelectedIndex -eq 1) { "0" } else { "1" }
     $selSharp = switch ($cmbSharp.SelectedIndex) {
         1 { "0.50" }

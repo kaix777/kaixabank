@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$RootDir,
-    [string]$ConsoleMode = "series-s",
+    [string]$ConsoleMode = "series-x",
     [Parameter(Mandatory = $true)]
     [string]$GameExe
 )
