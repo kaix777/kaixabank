@@ -1592,7 +1592,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else if picked == 7 && (!larp_hle::dlss::wanted() || !larp_hle::dlss::answers()) { 6 } else { picked };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }

@@ -235,6 +235,9 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if !dlss::wanted() {
+        if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) {
+            crate::hooks::upscaler_mode(image.base(), &mode);
+        }
         return Ok(());
     }
     let not_used = |why: &str| {
