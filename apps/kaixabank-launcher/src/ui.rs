@@ -1,5 +1,6 @@
 //! Kaixabank Launcher native GUI built with `eframe`/`egui` (zero WebView2 dependencies).
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use crate::paths::{
     self, GameExeStatus, Root, check_game_dir, folder_size_bytes, format_bytes, open_in_explorer,
     open_url, pick_folder, read_title_id,
 };
-use crate::play;
+use crate::play::{self, PrecompileControl};
 use crate::system::{GpuVendor, Hardware, SUPPORTED_RES};
 use crate::texts::{UiLang, pick};
 
@@ -97,6 +98,7 @@ pub struct KaixabankApp {
     cache_sizes: (u64, u64, u64),
     runtime_running: bool,
     running_child: Option<(std::process::Child, std::path::PathBuf)>,
+    precompile_ctrl: Option<Arc<PrecompileControl>>,
     last_proc_check: Instant,
     update_info: Option<UpdateCheck>,
     shader_replace_count: usize,
@@ -127,6 +129,7 @@ impl KaixabankApp {
             cache_sizes,
             runtime_running: paths::is_runtime_running(),
             running_child: None,
+            precompile_ctrl: None,
             last_proc_check: Instant::now(),
             update_info: None,
             shader_replace_count,
@@ -167,6 +170,8 @@ impl KaixabankApp {
                     BgEvent::PrecompileDone(res) => {
                         done = true;
                         refreshed_cache = true;
+                        self.precompile_ctrl = None;
+                        self.runtime_running = paths::is_runtime_running();
                         self.banner = Some(match res {
                             Ok(summary) => (format!("Shader precompile finished. {summary}"), false),
                             Err(e) => (format!("Precompile failed: {e}"), true),
@@ -214,12 +219,15 @@ impl KaixabankApp {
             return;
         }
         let (tx, rx) = channel();
+        let ctrl = Arc::new(PrecompileControl::new());
+        let ctrl_bg = Arc::clone(&ctrl);
         let root = self.root.clone();
         let cfg = self.cfg.clone();
         self.busy_label = Some("Precompiling shaders & pipelines...".to_owned());
+        self.precompile_ctrl = Some(ctrl);
         self.bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = play::precompile_shaders_streaming(&root, &cfg, |line| {
+            let res = play::precompile_shaders_streaming(&root, &cfg, &ctrl_bg, |line| {
                 let _ = tx.send(BgEvent::Progress(line));
             })
             .map_err(|e| play::strip_ansi(&format!("{e:#}")));
@@ -463,7 +471,11 @@ impl eframe::App for KaixabankApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if self.runtime_running {
+                        let precompile_active = self
+                            .precompile_ctrl
+                            .as_ref()
+                            .is_some_and(|c| !c.is_canceled());
+                        if self.runtime_running || precompile_active {
                             let stop_btn = egui::Button::new(
                                 RichText::new(pick(lang, "  STOP  ", "  DETENER  "))
                                     .size(14.5)
@@ -474,21 +486,45 @@ impl eframe::App for KaixabankApp {
                             .corner_radius(CornerRadius::same(6))
                             .min_size(vec2(168.0, 36.0));
                             if ui.add(stop_btn).clicked() {
-                                let pid = self.running_child.as_ref().map(|(c, _)| c.id());
-                                match play::stop_running_instance(pid) {
-                                    Ok(()) => {
-                                        self.banner = Some((
-                                            pick(
-                                                lang,
-                                                "Stop signal sent cleanly (flushing pipeline caches)...",
-                                                "Señal de parada enviada (guardando cachés de pipelines)...",
-                                            )
-                                            .to_owned(),
-                                            false,
-                                        ));
+                                if let Some(ctrl) = self.precompile_ctrl.take() {
+                                    match ctrl.cancel() {
+                                        Ok(_) => {
+                                            self.bg_rx = None;
+                                            self.busy_label = None;
+                                            self.runtime_running = paths::is_runtime_running();
+                                            self.refresh_caches();
+                                            self.banner = Some((
+                                                pick(
+                                                    lang,
+                                                    "Shader precompilation stopped.",
+                                                    "Precompilación de shaders detenida.",
+                                                )
+                                                .to_owned(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.precompile_ctrl = Some(ctrl);
+                                            self.banner = Some((format!("{e:#}"), true));
+                                        }
                                     }
-                                    Err(e) => {
-                                        self.banner = Some((format!("{e:#}"), true));
+                                } else {
+                                    let pid = self.running_child.as_ref().map(|(c, _)| c.id());
+                                    match play::stop_running_instance(pid) {
+                                        Ok(()) => {
+                                            self.banner = Some((
+                                                pick(
+                                                    lang,
+                                                    "Stop signal sent cleanly (flushing pipeline caches)...",
+                                                    "Señal de parada enviada (guardando cachés de pipelines)...",
+                                                )
+                                                .to_owned(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.banner = Some((format!("{e:#}"), true));
+                                        }
                                     }
                                 }
                             }

@@ -17,6 +17,7 @@ dist/
 
 # Local configuration & agent context (contains paths/notes for YOUR machine)
 /victory.toml
+launcher.ini
 AGENTS.md
 QWEN.md
 config.bat
@@ -25,7 +26,10 @@ config.bat
 _references/
 /game/
 /games/
-/assets/
+/assets/*
+!/assets/logo.png
+!/assets/screenshot1.png
+!/assets/screenshot2.png
 /data/
 /dump/
 /dumps/

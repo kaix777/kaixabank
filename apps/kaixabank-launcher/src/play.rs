@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -326,15 +327,94 @@ pub fn stop_running_instance(tracked_pid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+pub fn terminate_process_by_pid(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    // SAFETY: PID comes from a spawned child process tracked by this launcher; handle closed before return.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        // `ERROR_INVALID_PARAMETER` (87) means the PID is already gone.
+        if err.raw_os_error() == Some(87) {
+            return Ok(());
+        }
+        bail!("OpenProcess({pid}) failed: {err}");
+    }
+    // SAFETY: valid process handle with PROCESS_TERMINATE | PROCESS_SYNCHRONIZE.
+    let already_exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+    let ok = if already_exited {
+        true
+    } else if unsafe { TerminateProcess(handle, 1) } != 0 {
+        unsafe { WaitForSingleObject(handle, 1500) };
+        true
+    } else {
+        unsafe { WaitForSingleObject(handle, 200) == WAIT_OBJECT_0 }
+    };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: close opened process handle once.
+    unsafe { CloseHandle(handle) };
+    if !ok {
+        bail!("TerminateProcess({pid}) failed: {err}");
+    }
+    Ok(())
+}
+
+/// Shared cancellation handle and live PID for background `translate --pipelines` runs.
+#[derive(Default)]
+pub struct PrecompileControl {
+    pid: AtomicU32,
+    canceled: AtomicBool,
+}
+
+impl PrecompileControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn pid(&self) -> u32 {
+        self.pid.load(Ordering::Acquire)
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) -> Result<bool> {
+        self.canceled.store(true, Ordering::Release);
+        let pid = self.pid.swap(0, Ordering::AcqRel);
+        if pid == 0 {
+            return Ok(false);
+        }
+        terminate_process_by_pid(pid)?;
+        Ok(true)
+    }
+}
+
+struct PidGuard<'a>(&'a AtomicU32);
+
+impl Drop for PidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 pub fn precompile_shaders_streaming(
     root: &Root,
     cfg: &LauncherConfig,
+    control: &PrecompileControl,
     mut on_line: impl FnMut(String),
 ) -> Result<String> {
     use std::io::{BufRead, BufReader};
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    if control.is_canceled() {
+        return Ok("Shader precompilation stopped.".to_owned());
+    }
     let exe = root
         .runtime_exe
         .as_ref()
@@ -367,6 +447,13 @@ pub fn precompile_shaders_streaming(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("running {}", exe.display()))?;
+    control.pid.store(child.id(), Ordering::Release);
+    let _pid_guard = PidGuard(&control.pid);
+    if control.is_canceled() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok("Shader precompilation stopped.".to_owned());
+    }
 
     let stderr_handle = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
@@ -386,6 +473,9 @@ pub fn precompile_shaders_streaming(
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
+            if control.is_canceled() {
+                break;
+            }
             let clean = strip_ansi(&line);
             let trimmed = clean.trim();
             if trimmed.is_empty() {
@@ -402,10 +492,14 @@ pub fn precompile_shaders_streaming(
     }
 
     let status = child.wait()?;
+    control.pid.store(0, Ordering::Release);
     let stderr_lines = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
+    if control.is_canceled() {
+        return Ok("Shader precompilation stopped.".to_owned());
+    }
     if !status.success() {
         let tail = stderr_lines
             .iter()
@@ -646,5 +740,31 @@ mod tests {
         assert!(plan.env.iter().any(|(k, v)| k == "LARP_DISPLAY_MODE" && v == "borderless"));
         assert!(plan.env.iter().any(|(k, v)| k == "LARP_RESOLUTION" && v == "1920x1080"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn precompile_control_terminates_tracked_child_pid() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let ctrl = PrecompileControl::new();
+        ctrl.pid.store(pid, Ordering::Release);
+        assert_eq!(ctrl.pid(), pid);
+        assert!(ctrl.cancel().unwrap());
+        assert_eq!(ctrl.pid(), 0);
+        assert!(ctrl.is_canceled());
+
+        let status = child.wait().unwrap();
+        assert!(!status.success());
     }
 }

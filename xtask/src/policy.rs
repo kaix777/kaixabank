@@ -152,6 +152,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if path.starts_with("assets/") && ext.as_deref() == Some("png") {
+        if !content.starts_with(b"\x89PNG\r\n\x1a\n") {
+            problems.push("invalid PNG header".to_owned());
+        }
+        if content.len() > MAX_FILE_SIZE {
+            problems.push(format!(
+                "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+                content.len()
+            ));
+        }
+        return problems;
+    }
     let allowed = ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -247,6 +259,8 @@ mod tests {
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("presets/4_Safe_Mode_8GB_12GB_VRAM.bat", b"@echo off\n").is_empty());
         assert!(check(".github/ISSUE_TEMPLATE/bug_report.yml", b"name: Bug Report\n").is_empty());
+        assert!(check("assets/logo.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").is_empty());
+        assert!(!check("assets/bad.png", b"MZ\x90\0").is_empty());
     }
 
     #[test]

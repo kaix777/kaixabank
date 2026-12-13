@@ -93,8 +93,20 @@ try {
         }
 
         $sdlSrc = Join-Path $targetRelease "SDL3.dll"
+        $liveBin = Join-Path $stageDir "bin"
         if (Test-Path -LiteralPath $sdlSrc -PathType Leaf) {
             Copy-Item -LiteralPath $sdlSrc -Destination (Join-Path $bDir "SDL3.dll") -Force
+        } elseif ($bDir -ne $liveBin) {
+            $liveSdl = Join-Path $liveBin "SDL3.dll"
+            if (Test-Path -LiteralPath $liveSdl -PathType Leaf) {
+                Copy-Item -LiteralPath $liveSdl -Destination (Join-Path $bDir "SDL3.dll") -Force
+            }
+        }
+
+        if ((Test-Path -LiteralPath $liveBin -PathType Container) -and ($bDir -ne $liveBin)) {
+            foreach ($fsrDll in Get-ChildItem -LiteralPath $liveBin -Filter "amd_fidelityfx_*.dll" -File -ErrorAction SilentlyContinue) {
+                Copy-Item -LiteralPath $fsrDll.FullName -Destination (Join-Path $bDir $fsrDll.Name) -Force
+            }
         }
 
         $srSrc = Join-Path $repoRoot "target\shader-replace"
@@ -111,7 +123,7 @@ try {
     # Update live unpacked dist\Kaixabank-v2.0.0\ in-place, preserving user SDKs, launcher.ini, cache, data, and logs.
     Populate-ReleaseTree -DestRoot $stageDir -CleanShaderReplace $false
 
-    $sumLines = New-Object System.Collections.Generic.List[string]
+    $sumFiles = New-Object System.Collections.Generic.List[string]
     foreach ($rel in @(
         "Kaixabank Launcher.exe",
         "bin\kaixabank.exe",
@@ -120,6 +132,13 @@ try {
         "bin\D3D12\d3d12SDKLayers.dll",
         "bin\SDL3.dll"
     )) {
+        $sumFiles.Add($rel)
+    }
+    foreach ($fsrDll in Get-ChildItem -LiteralPath (Join-Path $stageDir "bin") -Filter "amd_fidelityfx_*.dll" -File -ErrorAction SilentlyContinue | Sort-Object Name) {
+        $sumFiles.Add("bin\$($fsrDll.Name)")
+    }
+    $sumLines = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $sumFiles) {
         $full = Join-Path $stageDir $rel
         if (Test-Path -LiteralPath $full -PathType Leaf) {
             $h = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
