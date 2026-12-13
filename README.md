@@ -10,61 +10,95 @@
   <img src="assets/screenshot2.png" width="49%" alt="Kaixabank Launcher - Visual Fidelity & Upscaling">
 </p>
 <p align="center">
-  <em>Izquierda: Game &amp; Runtime Setup, autodetección de hardware (GPU, VRAM, Resizable BAR) y estado de SDKs con SHA-256. Derecha: Visual Fidelity &amp; Upscaling, presets (Native 1:1 Series X, Sharp &amp; Smooth), AMD FSR 3.1/4.0, NVIDIA DLSS y Ray Tracing.</em>
+  <em>Left: Game &amp; Runtime Setup with automatic GPU/VRAM/Resizable BAR detection and SHA-256 verified SDK status. Right: Visual Fidelity &amp; Upscaling with presets, AMD FSR 3.1/4.x, NVIDIA DLSS, Frame Generation, and Ray Tracing controls.</em>
 </p>
 
 ---
 
-## Descripción Técnica
+## Overview
 
-Kaixabank es un launcher nativo y capa de compatibilidad en PC para `game_scarlett_master.exe`, facilitando la integración de DirectX 12 Agility SDK, escalado AMD FSR 3.1 + Frame Generation, gestión de sombras y Ray Tracing (RTGI), precompilación de shaders y control de ejecución en sistemas modernos.
+Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`) and Windows x64 GUI launcher (`Kaixabank Launcher.exe`) designed to run unmodified builds of `game_scarlett_master.exe` directly on Windows PCs. The compatibility layer translates Xbox D3D12.X command streams and GFX10 shaders into standard host Direct3D 12 and DXIL, pairing Microsoft DirectX 12 Agility SDK `1.620.2`, SDL3 audio/input, and AMD FidelityFX / NVIDIA Streamline SDKs with per-hardware tuning.
 
-> Este repositorio y su paquete portable no contienen archivos originales del juego, código propietario del título, cachés ni partidas guardadas. El usuario debe aportar su propia copia de `game_scarlett_master.exe`.
-
----
-
-## Características Técnicas
-
-- **Control de Ejecución:** Inicio nativo y detención segura mediante botón `STOP` (señal `Local\KAIXABANK_STOP_<pid>` en ejecución del título para vaciar cachés de pipelines y terminación directa del proceso hijo durante la precompilación) para cerrar el proceso sin bloqueos.
-- **Gráficos & Ray Tracing:** Selección entre Ray Tracing `Reduced` y `Full` (RTGI), junto con perfiles de consola `Xbox Series X` y `Xbox Series S` (conservando el fallback nativo TAA2 en Series S).
-- **Escalado & Postprocesado:** AMD FSR 3.1.6 (`Native AA (1.0)`, `Quality`, `Balanced`, `Performance`, `Ultra Perf`, `Off`), NVIDIA DLSS y Frame Generation (`Off`, `2x`, `3x`, `4x`).
-- **Rendimiento y Shaders:** Gestión de `Pipeline Wait` (`On`/`Off`), controles A/B de runtime (`LARP_DEFER_LISTS`, `LARP_SUBMIT_AHEAD`, `LARP_ALLOCATOR`, `LARP_WARM_MANIFEST`, `LARP_PREWARM_ALL`) y herramienta integrada de precarga/precompilación en streaming de shaders y pipelines (`translate --pipelines`) para mitigar el stuttering.
-- **Audio & API:** Backend SDL3 Audio y DirectX 12 Agility SDK `1.620.2`, con aprovechamiento de Resizable BAR (`GPU_UPLOAD_HEAP`), *Enhanced Barrier* coalescing y DXIL nativo para AMD RDNA 2/3/4, NVIDIA RTX e Intel Arc.
+> **Repository Policy:** This repository and its portable release archive contain no original game files, proprietary game code, saves, or local user configurations. Supply your own copy of `game_scarlett_master.exe`.
 
 ---
 
-## Guía de Uso Rápido
+## Key Features
 
-1. Extraer `Kaixabank-v2.0.0.zip` en cualquier directorio fuera de `Program Files`.
-2. Ejecutar `"Kaixabank Launcher.exe"`.
-3. Seleccionar la ruta que contiene `game_scarlett_master.exe`.
-4. Ajustar las opciones (o pulsar **Recommended**) y hacer clic en `"PLAY KAIXABANK"`.
-
-### Atajos en Ejecución
-- `F10`: Abre/cierra el menú de ajustes en vivo (sincronizado bidireccionalmente con `settings.ini` y el launcher).
-- `F9`: Muestra/oculta el panel de telemetría (FPS, frametime, resolución interna y VRAM).
-- `F2`: Libera/captura el puntero para teclado y ratón (`bindings.ini`).
-- `Alt + Enter`: Alterna pantalla completa sin bordes.
+- **Native GUI Launcher (`Kaixabank Launcher.exe`):** Zero-install Rust (`eframe`/`egui`) interface with no WebView2 dependency, automatic GPU/VRAM/Resizable BAR detection, one-click **Recommended** setup, sidebar quick telemetry, SHA-256 verified optional SDK downloads, live streaming shader precompilation without blocking console windows, and a clickable **`STOP`** button (signaling `Local\KAIXABANK_STOP_<pid>` to flush pipeline caches during gameplay, or terminating the child process cleanly during precompilation).
+- **Display & Scaling:** Defaults to Borderless Fullscreen startup (`LARP_DISPLAY_MODE=borderless`), selectable output resolutions (`1080p` / `1440p` / `4K`), optional `Real 1:1 Native Output` (`LARP_DISPLAY_SIZE`) to bypass forced 4K HUD scaling, `Native AA (1.0)` upscaler mode, and one-click presets (`Native (1:1 Series X)`, `Sharp & Smooth`, `Best picture`, `Balanced`, `Most FPS`).
+- **Graphics & Upscaling:** Hardware `Ray Tracing` (`Full` RTGI, `Reduced`, `Off`), `AMD FSR` (`3.1.6` / `4.x`), `NVIDIA DLSS`, `Frame Generation` (`Off`, `2x`, `3x`, `4x`), `AMD Anti-Lag 2` / `NVIDIA Reflex`, explicit `frame_rate` limits (`15`–`240` FPS), and automatic `Xbox Series S` native TAA2 fallback (`upscaler=off`) to prevent FidelityFX black screens.
+- **Shader & Pipeline Management:** Persistent translated shader/DXIL and host PSO caches, configurable `Pipeline Wait` behavior, dedicated background precompilation (`kaixabank.exe translate --pipelines`), and a `Full pipeline prewarm on launch` option (`LARP_PREWARM_ALL=1`) to eliminate driving traversal stutters after first warm-up.
+- **RDNA 3 & Performance Tuning:** Single-queue RDNA 3 default (async compute recording off by default on single-queue cards), configurable `Submit Ahead` (`LARP_SUBMIT_AHEAD=0` default), *Enhanced Barrier* deduplication with RDNA 3 RT aliasing/hazard guards, Resizable BAR `GPU_UPLOAD_HEAP` fast-path, `LARP_DEFER_LISTS` / `LARP_ALLOCATOR` (`system` / `mimalloc`) A/B switches, and `x86-64-v3` release binaries (`lto = "fat"`, `codegen-units = 1`).
 
 ---
 
-## Guía de Configuración Recomendada (RX 7000 / RTX 40)
+## Quick Start
 
-- **Máximo rendimiento (60+ FPS):** Ray Tracing `"Reduced"`, FSR 3.1 `"Performance"`, Frame Generation `"Enabled"` (`2x`), Pipeline Wait `"Disabled"`.
-- **Modo Cinematográfico (30 FPS estables):** Ray Tracing `"Full"`, FSR 3.1 `"Quality/Balanced"`, Frame Rate Limit `"30 FPS"`, Pipeline Wait `"Disabled"`.
-- **Fidelidad 1:1 Nativa (Benchmark / Referencia):** Preset `"Native (1:1 Series X)"` (`LARP_UPSCALER=off`, `LARP_FRAME_GENERATION=0`, `LARP_RAY_TRACING=full`).
+1. Download `Kaixabank-v2.0.0.zip` and `SHA256SUMS.txt` from the [v2.0.0 Release](https://github.com/kaix777/kaixabank/releases/tag/v2.0.0) and verify the archive checksum.
+2. Extract `Kaixabank-v2.0.0.zip` to any writable folder outside `Program Files`.
+3. Open **`Kaixabank Launcher.exe`**.
+4. Select the folder containing `game_scarlett_master.exe`, apply **Recommended** (or pick a preset), and click **`PLAY KAIXABANK`**.
+
+### In-Game Controls & Overlays
+- `F10` — Toggle live settings overlay (bidirectionally synced with `settings.ini` and the launcher).
+- `F9` — Toggle real-time frame time, internal/output resolution, CPU/GPU timing, and VRAM overlay.
+- `F2` — Release or recapture mouse cursor for Mouse & Keyboard play (`bindings.ini`).
+- `Alt + Enter` — Toggle borderless fullscreen mode.
 
 ---
 
-## Compilación desde Fuente
+## Recommended Settings & Tuning (RX 7000 / RTX 40)
 
-Requisitos: Windows 10/11 x64, MSVC Build Tools 2022 (`vcvars64.bat`) y Rust (`1.88+`, edition `2024`).
+| Profile | Ray Tracing | Upscaler & Output | Frame Generation | Pipeline Wait | Notes |
+|---|---|---|---|---|---|
+| **High FPS (60+ FPS)** | `Reduced` | `AMD FSR 3.1` / `DLSS` `Performance` (`3840x2160`) | `2x` (`Enabled`) | `Off` (`Disabled`) | Highest smooth frame rate with RT reflections/shadows kept active |
+| **Cinematic (Locked 30 FPS)** | `Full` (RTGI) | `Quality` / `Balanced` | `Off` | `Off` (`Disabled`) | `30` FPS cap for maximum lighting fidelity |
+| **1:1 Native Reference** | `Full` (RTGI) | `Off (Native TAA2)` (`3840x2160`) | `Off` | `Auto` / `Off` | Uncompromised `Native (1:1 Series X)` benchmark configuration |
 
+- **`Ray Tracing: Full` vs `Reduced`:** `Full` enables full RTGI and ray-traced lighting passes; `Reduced` retains key ray-traced passes while cutting BVH/RT shader cost significantly on RX 7000 and RTX 40 GPUs.
+- **Practical 1080p Sharpness Tip (`Sharp & Smooth`):** Selecting `3840x2160` output with `FSR 3.1 Performance` (`0.5` scale) renders the 3D scene internally at an exact `1920x1080` while outputting a crisp `2:1` integer downscale on 1080p monitors and preserving the original unscaled HUD sharpness. Alternatively, enable **`1080p 1:1 Crisp`** (`Real 1:1 Native Output`) on the `Display` tab for native `1920x1080` swap-chain output.
+
+---
+
+## Portable Package Layout
+
+```text
+Kaixabank-v2.0.0/
+├── Kaixabank Launcher.exe               Native Rust GUI launcher
+├── bin/
+│   ├── kaixabank.exe                    Xbox Series runtime & CLI tool
+│   ├── bindings.ini                     Default input/keyboard mappings
+│   ├── SDL3.dll                         SDL3 audio & controller runtime
+│   ├── amd_fidelityfx_*.dll             AMD FidelityFX FSR 3.1 / FG libraries
+│   ├── D3D12/                           DirectX 12 Agility SDK (1.620.2)
+│   └── shader-replace/                  Hand-authored / translated HLSL fixes
+├── cache/                               Local translated shader & pipeline cache
+├── data/                                Local per-title settings.ini & saves
+├── logs/                                Runtime logs & diagnostic exports
+├── README.txt
+├── NOTICE
+├── LICENSE
+└── VERSION
+```
+
+---
+
+## Building from Source
+
+### Prerequisites
+- Windows 10/11 (x64) with MSVC Build Tools 2022 (`vcvars64.bat`)
+- Rust toolchain (`1.88+`, edition `2024`)
+
+### Test & Release Build (`x86-64-v3`)
 ```powershell
-# Validación completa del workspace (política de repositorio, traductor DXIL, D3D12, HLE y launcher)
+# Run full workspace test suite (repository asset policy, DXIL translator, D3D12 host, HLE, launcher)
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set RUSTFLAGS=-C target-cpu=x86-64-v3 && cargo test --workspace --offline --locked'
 
-# Generación del paquete portable (dist\Kaixabank-v2.0.0.zip + dist\SHA256SUMS.txt)
+# Build optimized release binaries
+cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set RUSTFLAGS=-C target-cpu=x86-64-v3 && cargo build --release --offline --locked -p larp -p kaixabank-launcher'
+
+# Package portable release archive (dist\Kaixabank-v2.0.0.zip + dist\SHA256SUMS.txt)
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
 
@@ -72,5 +106,5 @@ powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 
 ## Credits & License
 
-Licenciado bajo **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — ver [LICENSE](LICENSE) y [NOTICE](NOTICE).  
-Kaixabank se apoya en investigación open-source GPL-3.0-or-later del ecosistema de traducción Xbox Series / DXIL / Direct3D 12 (incluyendo referencias de `larp`, `clancy-larp`, `vodka` y `darner`). Las DLLs opcionales de terceros (Microsoft Agility SDK, SDL3, AMD FidelityFX, NVIDIA DLSS/Streamline e Intel XeSS) permanecen sujetas a las licencias de sus respectivos autores.
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).  
+Kaixabank builds upon open-source `GPL-3.0-or-later` Xbox Series compatibility, DXIL translation, and D3D12 runtime research (`larp`, `clancy-larp`, `vodka`, and `darner`). Third-party redistributables (Microsoft DirectX 12 Agility SDK, SDL3, AMD FidelityFX, NVIDIA DLSS/Streamline, and Intel XeSS) remain subject to their respective upstream licenses.
