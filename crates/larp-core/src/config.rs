@@ -23,7 +23,7 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let env_path = |k: &str| crate::env_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -47,12 +47,12 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/kaixabank/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
-    Ok(base.join("larp").join(name))
+        .context("cannot determine a user directory; set LARP_CACHE_DIR / KAIXABANK_CACHE_DIR and LARP_DATA_DIR / KAIXABANK_DATA_DIR")?;
+    Ok(base.join("kaixabank").join(name))
 }

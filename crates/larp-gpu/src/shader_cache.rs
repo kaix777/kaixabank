@@ -127,6 +127,11 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// The shader cache identity hash for `pipeline::manifest`.
+pub(crate) fn identity() -> &'static [u8; 32] {
+    build()
+}
+
 /// Adds the pixel programs of the commands lists stopped at in a device removal
 /// (`host::in_flight`) to the learned list, for the next start; says which are new.
 pub(crate) fn learn_from_removal(programs: &[u64]) {

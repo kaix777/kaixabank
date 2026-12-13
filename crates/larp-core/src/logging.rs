@@ -55,7 +55,7 @@ static LOG_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 fn log_file() -> Option<&'static Mutex<File>> {
     LOG_FILE
         .get_or_init(|| {
-            let path = std::env::var_os("LARP_LOG_FILE")?;
+            let path = crate::env_os("LARP_LOG_FILE")?;
             if path.is_empty() {
                 return None;
             }
@@ -116,9 +116,8 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = std::env::var("LARP_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
+    let filter = crate::env("LARP_LOG")
+        .or_else(|| std::env::var("RUST_LOG").ok())
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
     let _ = tracing_subscriber::registry()

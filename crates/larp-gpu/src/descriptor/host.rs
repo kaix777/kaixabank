@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+mod stripes;
+use stripes::Stripes;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -75,9 +76,10 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[self.stripes.at(index)]`
     /// so recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
+    stripes: Stripes,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
@@ -508,6 +510,12 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let stripe_mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+            .or_else(|_| std::env::var("KAIXABANK_DESCRIPTOR_STRIPES"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1);
+        let stripes = Stripes::new(count as usize, stripe_mode);
         let h = HostHeap {
             heap,
             cpu,
@@ -518,7 +526,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1177,7 +1186,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1219,7 +1228,7 @@ impl HostHeap {
             if !shows(index) {
                 continue;
             }
-            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index as u32)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1246,7 +1255,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1713,7 +1722,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2023,7 +2032,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());

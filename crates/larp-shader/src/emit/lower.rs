@@ -688,7 +688,10 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
+    /// Loop back-edge counters and incoming `(next_count, from_block)` edges.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Next iteration counts already computed in a folded predecessor (`LARP_LOOP_EXIT`).
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3234,6 +3237,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),

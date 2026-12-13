@@ -1,6 +1,6 @@
 //! Opt-in vehicle camera auto-centre switch, build 1.0.2.1 only (RVAs from
 //! the preferred base `0x140000000`; the image's BLAKE3 hash is checked, and
-//! the bytes of the one call hooked). GIMZZY: `auto` by default, set live in F10.
+//! the bytes of the one call hooked). Default is `auto`, set live in F10.
 //!
 //! `controls.ini` `vehicle_auto_center` (or `LARP_VEHICLE_AUTO_CENTER`):
 //! `1`/`on` stock; `0`/`off` the follow camera's auto-center update is
@@ -62,13 +62,15 @@ impl AutoCenterMode {
 }
 
 /// `vehicle_auto_center` from `controls.ini` (`LARP_CONTROLS_INI`, else the
-/// folder above `larp.exe`'s, else `larp.exe`'s own), else
-/// `LARP_VEHICLE_AUTO_CENTER`; `auto` (GIMZZY) when neither is set; F10 changes it live.
+/// folder above `kaixabank.exe`'s, else `kaixabank.exe`'s own), else
+/// `LARP_VEHICLE_AUTO_CENTER` / `KAIXABANK_VEHICLE_AUTO_CENTER`; `auto` when neither is set; F10 changes it live.
 fn configured_mode() -> AutoCenterMode {
     let mut from_ini = None;
     if let Ok(exe) = std::env::current_exe() {
         let candidates = [
-            std::env::var_os("LARP_CONTROLS_INI").map(std::path::PathBuf::from),
+            std::env::var_os("LARP_CONTROLS_INI")
+                .or_else(|| std::env::var_os("KAIXABANK_CONTROLS_INI"))
+                .map(std::path::PathBuf::from),
             exe.parent().and_then(|p| p.parent()).map(|r| r.join("controls.ini")),
             exe.parent().map(|p| p.join("controls.ini")),
         ];

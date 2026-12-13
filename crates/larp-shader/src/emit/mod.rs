@@ -179,6 +179,53 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`): the default of the
+/// translator switches measured on Windows only.
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
+/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
+fn windows_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
+/// branch and leaves through the loop's own exit instead of returning from the program at the latch.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block instead of one empty block per exit. Exact: no instruction moves.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

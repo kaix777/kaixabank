@@ -290,6 +290,24 @@ fn should_share_pool(budget: u64) -> bool {
 /// metadata corruption across un-discarded aliased targets.
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// Whether small host copies are packed into shared 256 KiB heaps (`crate::copyheaps`):
+/// on every AMD card and on any card whose budget is under 10 GiB (`LARP_PACK_COPIES=1/0` overrides).
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref().map(str::trim) {
+            Ok("1" | "on") => Some(true),
+            Ok("0" | "off") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()) || f.budget < SHARE_UNDER)
+        }),
+    })
+}
+
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 

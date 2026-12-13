@@ -498,7 +498,7 @@ fn show(s: &State) {
         "Up/Dn move   Lt/Rt edit   Tab/PgDn page   Enter set   Esc close"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    rows.push(row(Band::Plain, vec![span(1, "kaixabank v1.1 (AMD Edition)", Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(1, "Kaixabank v2.0", Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,

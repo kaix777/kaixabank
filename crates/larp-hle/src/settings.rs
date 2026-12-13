@@ -165,7 +165,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = std::env::var(var).ok()?;
+    let text = std::env::var(var).ok().or_else(|| {
+        var.strip_prefix("LARP_")
+            .and_then(|suffix| std::env::var(format!("KAIXABANK_{suffix}")).ok())
+    })?;
     let value = match s.target {
         Target::UpscalerScale => text
             .trim()

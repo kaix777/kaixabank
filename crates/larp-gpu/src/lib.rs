@@ -72,7 +72,9 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drivercache;
 mod perf_flags;
+pub(crate) mod copyheaps;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -113,6 +115,7 @@ mod nullviews;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
+mod submitahead;
 pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;

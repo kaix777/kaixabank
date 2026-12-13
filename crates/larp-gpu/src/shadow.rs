@@ -52,6 +52,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod cold_skip;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -66,6 +68,8 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`): last journal mark verified fresh.
+    verified: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -139,6 +143,10 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     #[allow(dead_code)]
     slab: Option<crate::ownedslab::Placed>,
+    /// CPU-mapped ReBAR card buffer pointer for buffer objects/taken buffers (`LARP_BUFOBJ_MAPPED`), 0 if copy-fed.
+    written_in: usize,
+    /// Bytes counted against [`UPLOAD_MAPPED`] for `written_in`.
+    written_counted: u64,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -153,6 +161,8 @@ struct Lines {
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// CPU-mapped ReBAR pointer for fed heap (`LARP_FED_MAPPED`), 0 if copy-fed.
+    mapped: usize,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1440,8 +1450,68 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+fn upload_mapped() -> bool {
+    crate::perf_flags::bufobj_mapped()
+}
+
+const UPLOAD_MAPPED_MOST: u64 = 1024 << 20;
+pub(crate) static UPLOAD_MAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn upload_mapped_bytes(size: u64) -> u64 {
+    size.max(crate::copyheaps::SLAB)
+}
+
+fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    if !upload_mapped() {
+        return None;
+    }
+    let host = host()?;
+    if upload_mapped_reserve(size) {
+        let placed = crate::copyheaps::mapped_buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+        let mapped = placed.and_then(|buffer| {
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
+            // SAFETY: CPU-visible GPU_UPLOAD resource, mapped with empty read range.
+            let ok = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
+            ok.then_some((buffer, data.cast::<u8>()))
+        });
+        if let Some((buffer, data)) = mapped {
+            UPLOAD_MAPPED[1].fetch_add(1, Ordering::Relaxed);
+            return Some((buffer, data, size));
+        }
+        UPLOAD_MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+    }
+    let counted = upload_mapped_bytes(size);
+    if !upload_mapped_reserve(counted) {
+        UPLOAD_MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    match host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, data)| !data.is_null()) {
+        Some((buffer, data)) => {
+            UPLOAD_MAPPED[1].fetch_add(1, Ordering::Relaxed);
+            Some((buffer, data, counted))
+        }
+        None => {
+            UPLOAD_MAPPED[0].fetch_sub(counted, Ordering::Relaxed);
+            UPLOAD_MAPPED[2].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+fn upload_mapped_reserve(bytes: u64) -> bool {
+    if UPLOAD_MAPPED[0].fetch_add(bytes, Ordering::Relaxed) + bytes > UPLOAD_MAPPED_MOST || !crate::cardmem::may_place(bytes) {
+        UPLOAD_MAPPED[0].fetch_sub(bytes, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.written_counted != 0 {
+            UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1834,6 +1904,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            verified: Mutex::new(Vec::new()),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -1858,6 +1929,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            written_in: 0,
+            written_counted: 0,
         }
     }
 
@@ -1896,35 +1969,50 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
-        });
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let mapped = if taken && crate::copyback::readbacks::of(start as usize, len as usize).is_none() {
+            upload_mapped_for(size)
+        } else {
+            None
+        };
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let buffer = if let Some((buffer, ..)) = &mapped {
+            buffer.clone()
+        } else {
+            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+                let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            let pooled = pooled.or_else(|| {
+                let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                let buffer = host()?
+                    .owned_title_buffer(size, Some((&heap, offset)))
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                slab = Some(placed);
+                Some(buffer)
+            });
+            match pooled {
+                Some(buffer) => buffer,
+                None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                    .or_else(|| host()?.owned_title_buffer(size, None))?,
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         shadow.slab = slab;
+        if let Some((_, data, counted)) = mapped {
+            shadow.written_in = data as usize;
+            shadow.written_counted = counted;
+        }
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -1964,7 +2052,17 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap_at(crate::hostmem::Pool::FedHeap, FED_PREFIX, size)?;
+        let host = host()?;
+        let mapped = crate::perf_flags::fed_mapped()
+            .then(|| host.uav_buffer_in_mapped_heap_at(crate::hostmem::Pool::FedHeap, FED_PREFIX, size))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap_at(crate::hostmem::Pool::FedHeap, FED_PREFIX, size)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1977,8 +2075,17 @@ impl Shadow {
             bytes: FED_PREFIX + size,
             base: FED_PREFIX,
             made: Mutex::new(Vec::new()),
+            mapped,
         });
         Some(shadow)
+    }
+
+    fn writes_in(&self) -> Option<*mut u8> {
+        (self.written_in != 0 && self.readback.is_none()).then_some(self.written_in as *mut u8)
+    }
+
+    pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2082,11 +2189,20 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let mapped = upload_mapped_for(size);
+        let buffer = match &mapped {
+            Some((buffer, ..)) => buffer.clone(),
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        if let Some((_, data, counted)) = mapped {
+            shadow.written_in = data as usize;
+            shadow.written_counted = counted;
+        }
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -2872,9 +2988,11 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            let skip = cold_skip::mode() != 0;
+            let mut marks = Vec::new();
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            if let Some((now, written)) = crate::watch::writes_with_marks(from, to, skip.then_some(&mut marks)) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2883,7 +3001,7 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, &written, skip.then_some(marks.as_slice()));
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -2911,40 +3029,59 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], marks: Option<&[(usize, u64)]>) -> usize {
         let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = base..base + copied.len();
+        let mut verified = marks.is_some().then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut chunks = marks.zip(verified.as_deref_mut()).map(|(m, v)| cold_skip::Chunks::new(v, pages, m));
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
+        for span in cold_skip::spans(from / PAGE, last) {
+            if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
+                if let Some(first) = run.take() {
+                    bytes += self.copy((first * PAGE).max(from), (span.start * PAGE).min(to));
+                }
+                continue;
+            }
+            let mut all_fresh = true;
+            for page in span.clone() {
+                while writes.peek().is_some_and(|w| w.0 < page) {
                     writes.next();
-                    w
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
-                    crate::askwhy::said(y - x);
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                if *at == 0 || write > *at {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                        crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
+                        crate::askwhy::said(y - x);
+                    }
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    all_fresh &= cold_skip::fresh(*at, write);
+                    run.get_or_insert(page);
+                } else {
+                    all_fresh &= cold_skip::fresh(*at, write);
+                    if let Some(first) = run.take() {
+                        bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    }
                 }
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+            }
+            if let Some(chunks) = chunks.as_mut() {
+                chunks.walked(&span, all_fresh);
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
             bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
         }
@@ -3744,6 +3881,11 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.writes_in().is_some() {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        owned_upload_mapped(sends, shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3786,24 +3928,30 @@ fn no_upload(shadow: &Shadow) {
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
-fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
-    shadow: &Arc<Shadow>,
-    why: Upload,
-) {
+fn owned_upload_mapped(_sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>, why: Upload) {
+    let Some(data) = shadow.writes_in() else {
+        return;
+    };
+    // SAFETY: CPU-visible card mapping alive at least `shadow.len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
+    write_up(into, shadow, why);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: plain x86-64 SSE store fence.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+fn write_up(into: &mut [u8], shadow: &Arc<Shadow>, why: Upload) {
     let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
             {
                 let mut beside = vec![0u8; len as usize];
@@ -3822,8 +3970,6 @@ fn owned_upload_held(
             }
         }
         None => {
-            // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
@@ -3832,7 +3978,6 @@ fn owned_upload_held(
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
                 into.fill(0);
             }
             if !matches!(why, Upload::Readback) {
@@ -3842,6 +3987,19 @@ fn owned_upload_held(
             }
         }
     }
+}
+
+fn owned_upload_held(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
+    let len = shadow.len;
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    // SAFETY: the upload memory's mapping, `len` bytes at least.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    write_up(into, shadow, why);
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -4437,7 +4595,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let mapped_first = (first && copy.writes_in().is_some())
+                .then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+            let sends = if first && mapped_first.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4469,10 +4629,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            match (sends, mapped_first) {
+                (_, Some(sends)) => owned_upload_mapped(sends, &copy, Upload::First),
+                (Some((sends, piece)), None) => owned_upload_held(sends, piece, &copy, Upload::First),
+                (None, None) if first => no_upload(&copy),
+                (None, None) => {}
             }
             if let Some(old) = old {
                 crate::host::retire(old);

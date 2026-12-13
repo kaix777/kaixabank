@@ -2,7 +2,7 @@
 //! quitting it or launching a new game first suspends it (its suspend
 //! routines run, and it has a second to save) and then ends the process.
 //! Closing the title's window does the same here; a new launch then starts
-//! `larp` again, which waits for this process to be gone.
+//! `kaixabank` again, which waits for this process to be gone.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -57,7 +57,7 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 }
 
 /// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+const TITLE_PROC: PCWSTR = w!("kaixabank.wndproc");
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,

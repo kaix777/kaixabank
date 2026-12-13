@@ -1,18 +1,18 @@
 [CmdletBinding()]
 param(
-    [string]$RunDir = "C:\GTA6\port\RAZDA4A-XEN-run"
+    [string]$RunDir = (Join-Path $PSScriptRoot "dist")
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = $PSScriptRoot
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
-$srcExe = Join-Path $targetDir "release\larp.exe"
+$srcExe = Join-Path $targetDir "release\kaixabank.exe"
 $dstExe = Join-Path $RunDir "kaixabank.exe"
 $d3dSrc = Join-Path $targetDir "release\D3D12"
 $srSrc = Join-Path $targetDir "shader-replace"
 
-Write-Host "=== kaixabank Build & Sync (v1.3 AMD Edition) ===" -ForegroundColor Cyan
+Write-Host "=== Kaixabank Build & Sync (v2.0) ===" -ForegroundColor Cyan
 Write-Host "Repo:   $repoRoot"
 Write-Host "Target: $RunDir"
 

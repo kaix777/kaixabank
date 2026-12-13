@@ -2351,6 +2351,22 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, layout: Option<u64>) {
+        let slots = &mut self.table_slots[usize::from(compute)];
+        let s = slot as usize;
+        if slots.len() <= s {
+            slots.resize_with(s + 1, SlotTable::default);
+        }
+        let at = &mut slots[s];
+        if let Some(layout) = layout {
+            at.built.prior = at.built.made;
+            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+        } else if at.table != handle || at.described == Described::None {
+            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        }
+        set(self.roots(compute), slot, Root::Table(handle));
+    }
+
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
     }
@@ -5222,6 +5238,10 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        let _reading = match described {
+            Described::Persistent(i) => crate::list::table_reading(i),
+            _ => None,
+        };
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,

@@ -75,17 +75,17 @@ impl F16Native {
     }
 }
 
-/// The mode of a switch value (`None`: unset); the second is the value
-/// when it is none of the known ones (then off).
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
 fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
     let Some(v) = v else {
-        return (F16Native::Off, None);
+        return (F16Native::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
-        "" | "0" | "off" => (F16Native::Off, None),
+        "0" | "off" => (F16Native::Off, None),
         "report" => (F16Native::Report, None),
-        "1" | "on" => (F16Native::Live, None),
+        "" | "1" | "on" => (F16Native::Live, None),
         _ => (F16Native::Off, Some(v)),
     }
 }
@@ -443,9 +443,10 @@ mod tests {
     use super::{F16Native, parse};
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert_eq!(parse(None).0, F16Native::Off);
+    fn the_switch_parses_with_live_default() {
+        assert_eq!(parse(None).0, F16Native::Live);
         assert_eq!(parse(Some("0")).0, F16Native::Off);
+        assert_eq!(parse(Some("off")).0, F16Native::Off);
         assert_eq!(parse(Some(" Report ")).0, F16Native::Report);
         assert_eq!(parse(Some("1")).0, F16Native::Live);
         let (mode, unknown) = parse(Some("yes"));

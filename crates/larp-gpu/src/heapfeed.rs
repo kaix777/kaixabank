@@ -214,6 +214,7 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    mapped: usize,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -234,6 +235,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    mapped: 0,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -326,6 +328,21 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.mapped != 0 {
+            let into = (self.mapped + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `into` is the mapped card buffer's range for `[from, to)`, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), into, to - from) };
+                written_through();
+                return Ok(());
+            }
+            take(from, into, to - from);
+            written_through();
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -346,6 +363,21 @@ impl Feed {
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+/// Drains write-combined CPU stores to the mapped card buffer before releasing the lock.
+fn written_through() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: plain x86-64 SSE store fence.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+fn feed_mapped_now() -> bool {
+    feed().mapped != 0
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -378,6 +410,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.mapped = shadow.fed_mapped().map_or(0, |m| m as usize);
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -410,10 +443,16 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if feed_mapped_now() {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps, written directly from title memory (LARP_FED_MAPPED)"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }

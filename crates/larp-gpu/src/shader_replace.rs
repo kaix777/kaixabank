@@ -213,6 +213,58 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
+pub(crate) fn identity() -> [u8; 32] {
+    match FOLDER.get() {
+        Some(Ok(files)) => files.identity(larp_shader::emit::view_heap_limit()),
+        _ => *blake3::hash(b"no shader replacements").as_bytes(),
+    }
+}
+
+impl Loaded {
+    fn identity(&self, heap_limit: u32) -> [u8; 32] {
+        let active = select_variant(self, heap_limit);
+        let mut hash = blake3::Hasher::new();
+        let mut keys: Vec<_> = active.keys().collect();
+        keys.sort_unstable();
+        hash.update(&(keys.len() as u64).to_le_bytes());
+        hash.update(&heap_limit.to_le_bytes());
+        for key in keys {
+            let file = &active[key];
+            hash.update(&(key.0.len() as u64).to_le_bytes());
+            hash.update(key.0.as_bytes());
+            hash.update(&(key.1.len() as u64).to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+            hash.update(&[u8::from(file.heap)]);
+            hash.update(&(file.views.len() as u64).to_le_bytes());
+            for v in &file.views {
+                hash.update(&[v.k, v.slot, u8::from(v.positions)]);
+                hash.update(&v.dword.to_le_bytes());
+            }
+            match &file.interface {
+                Some(iface) => {
+                    hash.update(&[1]);
+                    hash.update(&[u8::from(iface.group_base.is_some())]);
+                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+                    hash.update(&[u8::from(iface.strides)]);
+                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                    for (words, cmp) in &iface.samplers {
+                        for w in words {
+                            hash.update(&w.to_le_bytes());
+                        }
+                        hash.update(&[u8::from(*cmp)]);
+                    }
+                }
+                None => {
+                    hash.update(&[0]);
+                }
+            }
+        }
+        *hash.finalize().as_bytes()
+    }
+}
+
 /// The usable files matching `heap_limit`, read by [`open`] at the start.
 fn files(heap_limit: u32) -> &'static HashMap<(String, &'static str), File> {
     let loaded = FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start");

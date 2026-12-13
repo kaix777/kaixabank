@@ -911,6 +911,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1035,4 +1036,18 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+/// Reserve 8 MiB of stack by default for deferred list / shader translation
+/// workers so deep DXIL/D3D12 call chains never overflow the default 2 MiB stack.
+pub fn worker_builder() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    let asked = std::env::var("LARP_WORKER_STACK_MB")
+        .or_else(|_| std::env::var("KAIXABANK_WORKER_STACK_MB"))
+        .ok();
+    let mb = asked
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .min(1024);
+    if mb == 0 { builder } else { builder.stack_size(mb << 20) }
 }

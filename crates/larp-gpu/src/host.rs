@@ -9,15 +9,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PCWSTR};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
@@ -282,8 +281,15 @@ pub(crate) struct CopyUp {
 }
 
 mod copy_runs;
+mod cardwait;
+mod cpu;
+mod sweepfree;
+mod window;
 pub(crate) use copy_runs::CopyRef;
 use copy_runs::copy_runs;
+pub(crate) use cpu::{cpu_topology, disable_thread_power_throttling, subrender_workers_hint};
+pub use window::{alt_enter, cursor_free, on_window_input, window_input};
+use window::window;
 
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
@@ -449,6 +455,8 @@ fn sweep() {
     {
         return;
     }
+    crate::drivercache::start();
+    crate::heaps::trim_idle_card_spare();
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
 }
@@ -731,6 +739,7 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let Some(object) = sweepfree::capture(object) else { return };
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -796,6 +805,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -8993,8 +9003,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let run_sweep = || {
+            if sweepfree::enabled() {
+                sweepfree::sweep();
+            } else {
+                sweep();
+            }
+        };
         if !behind {
-            sweep();
+            run_sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // With the present sent ahead nothing else brings a moment
@@ -9007,7 +9024,7 @@ impl Host {
                 READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
                 READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            sweep();
+            run_sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
@@ -9443,7 +9460,11 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            if cardwait::mode() != cardwait::Mode::Off {
+                                cardwait::wait(self.event, "a synchronous submission", || {});
+                            } else {
+                                WaitForSingleObject(self.event, INFINITE);
+                            }
                         }
                         stood(started);
                         working(true);
@@ -11966,9 +11987,12 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        if cardwait::mode() != cardwait::Mode::Off {
+            cardwait::wait(event, what, || {});
+        } else {
+            // SAFETY: an event of ours.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+        }
     }
 }
 
@@ -12472,6 +12496,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -12583,6 +12608,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::submitahead::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -13609,6 +13635,139 @@ impl Host {
         }
     }
 
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_mapped_heap_at(
+        &self,
+        pool: Pool,
+        prefix: u64,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: query D3D12 options16 for GPU upload heap support.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            tracing::info!("host buffers: no CPU-mapped card heap (GPUUploadHeapSupported off); fed by copies");
+            return None;
+        }
+        let total = prefix.checked_add(size)?;
+        crate::made::at("card buffer", total);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(total, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: total.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size = total, "host buffers: no CPU-mapped heap; fed by copies");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, prefix, size)?;
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: CPU-visible GPU_UPLOAD buffer mapped with zero read range.
+        let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) };
+        if mapped.is_err() || data.is_null() {
+            tracing::warn!(size, "host buffers: CPU-mapped fed buffer Map failed; fed by copies");
+            return None;
+        }
+        note_buffer("unordered access, CPU-mapped ReBAR heap", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
+    #[track_caller]
+    pub(crate) fn mapped_buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        let supported = *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: query GPUUploadHeapSupported once.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        });
+        if !supported {
+            return None;
+        }
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no CPU-mapped buffer heap");
+                None
+            }
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no buffer heap");
+                None
+            }
+        }
+    }
+
     pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
         self.adapter
             .as_ref()
@@ -13727,263 +13886,6 @@ pub(crate) fn transition(
                 StateAfter: after,
             }),
         },
-    }
-}
-
-/// What the input side (`larp-hle` gameinput's mouse and keyboard) does
-/// with a window message: `Some(result)` when it handled it (the procedure
-/// returns that), `None` to go on.
-pub type WindowInput = fn(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize>;
-
-static WINDOW_INPUT: std::sync::OnceLock<WindowInput> = std::sync::OnceLock::new();
-
-/// Sets the input side's handler of window messages, once.
-pub fn on_window_input(f: WindowInput) {
-    let _ = WINDOW_INPUT.set(f);
-}
-
-/// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), after [`alt_enter`]: what the input side made of `message`.
-pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
-    WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
-}
-
-/// A window of the given client size, owned by its own message thread.
-fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("larp-window".into())
-        .spawn(move || {
-            let made = make_window(width, height);
-            let ok = made.is_ok();
-            let _ = sender.send(made.map(|h| h.0 as usize));
-            if ok {
-                pump();
-            }
-        })
-        .map_err(|_| windows::core::Error::empty())?;
-    let hwnd = receiver
-        .recv()
-        .map_err(|_| windows::core::Error::empty())??;
-    Ok(HWND(hwnd as *mut _))
-}
-
-extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
-    }
-    if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(handled);
-    }
-    // SAFETY: the default handling for our window.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-}
-
-/// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
-pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    // F2 frees the mouse pointer and shows it over the picture; F2 again leaves it to the window.
-    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
-        const VK_F2: usize = 0x71;
-        if message == WM_KEYDOWN && wparam == VK_F2 {
-            if lparam & (1 << 30) == 0 {
-                toggle_free_cursor();
-            }
-            return true;
-        }
-        if message == WM_SETCURSOR && FREE_CURSOR.load(Ordering::Acquire) {
-            show_arrow();
-            return true;
-        }
-    }
-    // Alt held: bit 29 of the key's flags.
-    const ALT: isize = 1 << 29;
-    // The key was already down: a repeat.
-    const REPEAT: isize = 1 << 30;
-    const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
-        _ => false,
-    };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
-    }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
-    }
-    true
-}
-
-// The mouse pointer, freed with F2.
-static FREE_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// F2 has freed the mouse pointer: the title is to get nothing from the mouse.
-pub fn cursor_free() -> bool {
-    FREE_CURSOR.load(Ordering::Acquire)
-}
-
-fn show_arrow() {
-    // SAFETY: the system's own arrow, set for the pointer.
-    unsafe {
-        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-            SetCursor(Some(arrow));
-        }
-    }
-}
-
-fn toggle_free_cursor() {
-    let free = !FREE_CURSOR.fetch_xor(true, Ordering::AcqRel);
-    // SAFETY: plain calls on the window's own thread.
-    unsafe {
-        if free {
-            let _ = ClipCursor(None);
-            for _ in 0..16 {
-                if ShowCursor(true) >= 0 {
-                    break;
-                }
-            }
-            show_arrow();
-        } else {
-            SetCursor(None);
-        }
-    }
-    tracing::info!(free, "mouse pointer: F2");
-}
-
-/// How a window was before [`switch_borderless`] made it cover its monitor.
-struct Windowed {
-    hwnd: usize,
-    style: isize,
-    ex_style: isize,
-    placement: WINDOWPLACEMENT,
-}
-
-// SAFETY: a window's handle as a number and plain values.
-unsafe impl Send for Windowed {}
-
-static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
-
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
-    unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-            tracing::debug!("Alt+Enter: the window is back as it was");
-            return;
-        }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
-            return;
-        }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
-    }
-}
-
-fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("larp");
-    // SAFETY: registers our class once and creates a window of it.
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: CLASS,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-    }
-}
-
-fn pump() {
-    let mut message = MSG::default();
-    // SAFETY: the standard message loop of this thread's window.
-    unsafe {
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
     }
 }
 

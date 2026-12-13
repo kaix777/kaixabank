@@ -7,8 +7,11 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var)
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let val = std::env::var_os(var).or_else(|| {
+            var.strip_prefix("LARP_")
+                .and_then(|suffix| std::env::var_os(format!("KAIXABANK_{suffix}")))
+        });
+        let on = val.is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -45,5 +48,35 @@ pub(crate) fn opt_release_held() -> bool {
         &ON,
         "LARP_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
+    )
+}
+
+#[inline]
+pub(crate) fn fed_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_FED_MAPPED",
+        "the fed graphics heap in card memory the CPU maps",
+    )
+}
+
+#[inline]
+pub(crate) fn bufobj_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BUFOBJ_MAPPED",
+        "buffer objects' and taken buffers' copies in card memory the CPU maps",
+    )
+}
+
+#[inline]
+pub(crate) fn record_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RECORD_PRIORITY",
+        "the title's recording threads run as high as its job threads",
     )
 }

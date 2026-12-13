@@ -1186,6 +1186,7 @@ fn write_record(handle: u64, view: View) -> bool {
     if handle == 0 {
         return false;
     }
+    crate::tablefill::will_write(handle, 1);
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
@@ -1676,6 +1677,7 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    crate::tablefill::will_write(handle, 1);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1709,6 +1711,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         // Slot by slot, each write counted in its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.

@@ -85,7 +85,7 @@ set "LARP_SKIP_PIPELINES=240cb516c1af0bc3"
 set "LARP_PERF_OVERLAY=1"
 
 echo ============================================================================
-echo  kaixabank v1.2 ^(AMD Edition^) - Xbox Series X Profile ^(Primary Default^)
+echo  Kaixabank v2.0 - Xbox Series X Profile
 echo  Console  : series-x ^| 1920x1080 + 4K UI
 echo  Pipeline : FSR Quality ^(0.67^) + RCAS ^(0.50^) + FSR FG ^| RT ON
 echo  Runtime  : %ROOT%\kaixabank.exe

@@ -91,6 +91,9 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When the heap became empty (ms since host start); `None` when not
+    /// empty or tracked only once `put_back` leaves it empty.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -160,6 +163,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -206,7 +210,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -249,6 +253,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if h.empty() && kind == Kind::Card as usize {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -256,7 +263,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    release(kind, released);
+}
+
+/// A heap taken off its pool, released (outside the pools' lock): counted,
+/// and its memory the host's again.
+fn release(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
@@ -264,6 +276,53 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         drop(h);
     }
 }
+
+/// How long a card heap's spare stays empty before [`trim_idle_card_spare`]
+/// may release it: buffers made and let go every frame keep reusing it.
+const SPARE_IDLE_MS: u64 = 5_000;
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Whether [`trim_idle_card_spare`] runs; `LARP_SPARE_TRIM=0` keeps the spares.
+fn spare_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_SPARE_TRIM").or_else(|_| std::env::var("KAIXABANK_SPARE_TRIM"));
+        !val.is_ok_and(|v| v.trim() == "0")
+    })
+}
+
+/// While the card's memory in use is at the layer's target or past it, the
+/// spare card heap (kept empty for the next buffers, see "Heaps go back")
+/// is released once it has been empty for [`SPARE_IDLE_MS`]: on a small card
+/// that heap is memory the textures want. Under the pools' lock, so an
+/// allocation racing it either takes the heap (and clears its age) or makes
+/// another. Called from the host's sweep, once a second.
+pub(crate) fn trim_idle_card_spare() {
+    if !spare_trim_on() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let kind = Kind::Card as usize;
+    let released = {
+        let mut pools = pools();
+        pools[kind]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    if released.is_some() {
+        let n = SPARES_TRIMMED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(kind, trimmed = n, "placed buffers: an idle spare card heap released (LARP_SPARE_TRIM)");
+    }
+    release(kind, released);
+}
+
+/// Spare card heaps [`trim_idle_card_spare`] released.
+static SPARES_TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first

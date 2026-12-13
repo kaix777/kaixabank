@@ -32,6 +32,31 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// Retained handle to a [`Fence`] so deferred calls in `crate::submitahead` keep it alive.
+pub(crate) struct FenceRef(This);
+
+// SAFETY: Fence objects are free-threaded and reference-counted cleanly.
+unsafe impl Send for FenceRef {}
+// SAFETY: as above.
+unsafe impl Sync for FenceRef {}
+
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        crate::object::add_ref(this);
+        Self(this)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -95,6 +120,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            crate::submitahead::drain(crate::submitahead::Drain::Fence);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

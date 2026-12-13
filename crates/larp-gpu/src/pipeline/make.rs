@@ -159,7 +159,33 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         let warm_keep = self.warm_keep.load(Ordering::Relaxed);
         let warming = !self.lasting() && !warm_keep && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        let manifest_skip = decision == super::manifest::Warm::Skip;
+        let (mut made, passed) = if manifest_skip {
+            (None, true)
+        } else {
+            let _ = super::blobs::take_last_name();
+            let (made, passed) = super::blobs::unless_on_disk(warming, host);
+            let name = super::blobs::take_last_name();
+            let checked = match (decision, expected.as_deref()) {
+                (super::manifest::Warm::Verify, Some(exp)) => {
+                    super::manifest::verified(&self.key, exp, name.as_deref())
+                }
+                _ => true,
+            };
+            if made.is_some() || passed {
+                super::manifest::note(&self.key, name);
+            } else if !checked {
+                super::manifest::forget(&self.key);
+            }
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,10 +198,18 @@ impl Pending {
                 !asked
             };
             if released {
+                if manifest_skip {
+                    super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                }
                 notify_waiters();
                 return;
             }
+            let _ = super::blobs::take_last_name();
             made = host();
+            if made.is_some() {
+                super::manifest::note(&self.key, super::blobs::take_last_name());
+            }
         }
         let compute = made.is_some() && self.computes();
         let keep_lasting = made.is_some() && self.lasting();
@@ -1023,6 +1057,7 @@ fn listed() {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL as i32);
         }
         let began = Instant::now();
+        super::manifest::load();
         let (list, whole, containers, shaders_whole) = super::created::load_with_sizes();
         let with_variant = super::created::quads();
         let used_keys = super::created::used();
@@ -1534,24 +1569,34 @@ fn parse_pipeline_workers(value: &str) -> Option<usize> {
 }
 
 /// How many workers make pipelines (`LARP_PIPELINE_WORKERS` overrides):
-/// On AMD RDNA GPUs, default to up to 8 workers (with heavy compute capped at
-/// [`compute_limit`] so 2–3 workers stay responsive for graphics/mesh PSOs).
+/// Dynamically bounded using physical & logical CPU cores alongside active
+/// `subrender` recording threads (5..=8) to prevent oversubscription, while
+/// reserving 2-3 workers for graphics/mesh PSOs via [`compute_limit`].
 fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let (physical, logical) = crate::host::cpu_topology();
+    let subrender = crate::host::subrender_workers_hint();
     let amd = crate::host::is_amd_adapter();
     let workers = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("KAIXABANK_PIPELINE_WORKERS"))
         .ok()
         .and_then(|v| parse_pipeline_workers(&v))
         .unwrap_or_else(|| {
+            // Reserve headroom for subrender threads + submit/present threads so
+            // background PSO compiles do not thrash physical execution units.
+            let headroom = subrender.saturating_sub(3);
+            let avail = logical.saturating_sub(headroom).max(2);
             if amd {
-                (logical / 2).clamp(2, 8)
+                avail.min(physical.clamp(4, 8)).clamp(2, 8)
             } else {
-                (logical * 3 / 4).clamp(2, 24)
+                (avail * 3 / 4).min((physical * 2).clamp(4, 24)).clamp(2, 24)
             }
         });
     tracing::info!(
         workers,
         compute_cap = compute_limit(workers),
+        physical,
+        logical,
+        subrender,
         amd,
         "host pipeline workers: started"
     );
@@ -1622,6 +1667,7 @@ fn say_drained() {
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),

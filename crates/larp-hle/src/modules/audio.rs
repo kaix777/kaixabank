@@ -348,7 +348,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // "writable" cleared, move only under both: the decoder's pass, or a read
 // command that found `voice` free (`LARP_AUDIO_BUFFER_MS` below).
 //
-// Keeping the rings full (ported from Gimzzy-Larp / DropItLikeItsHot):
+// Keeping the rings full:
 // the title mixes a 5.3 ms block at a time and takes what its rings hold;
 // a ring not refilled in time is a voice that drops out for a block,
 // heard as a crackle.
