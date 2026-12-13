@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.0.1",
     [switch]$SkipBuild,
     [switch]$SkipZip
 )
@@ -120,7 +120,7 @@ try {
         }
     }
 
-    # Update live unpacked dist\Kaixabank-v2.0.0\ in-place, preserving user SDKs, launcher.ini, cache, data, and logs.
+    # Update live unpacked dist\Kaixabank-v<Version>\ in-place, preserving user SDKs, launcher.ini, cache, data, and logs.
     Populate-ReleaseTree -DestRoot $stageDir -CleanShaderReplace $false
 
     $sumFiles = New-Object System.Collections.Generic.List[string]

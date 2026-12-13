@@ -40,7 +40,7 @@ if not exist "%ROOT%\logs" mkdir "%ROOT%\logs" >nul 2>&1
 REM Read optional launcher preferences
 set "KAIXABANK_FSR_ML=1"
 set "KAIXABANK_SHARPNESS=0.50"
-set "KAIXABANK_FG=1"
+set "KAIXABANK_FG=0"
 set "KAIXABANK_VSYNC=0"
 if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"
 
@@ -63,11 +63,7 @@ set "LARP_UPSCALER=fsr"
 set "LARP_UPSCALER_SCALE=0.67"
 set "LARP_SHARPENING=%KAIXABANK_SHARPNESS%"
 set "LARP_FRAME_GENERATOR=fsr"
-if "%KAIXABANK_FG%"=="0" (
-    set "LARP_FRAME_GENERATION=0"
-) else (
-    set "LARP_FRAME_GENERATION=2"
-)
+set "LARP_FRAME_GENERATION=0"
 set "LARP_FRAME_RATE=60"
 
 REM Stability, Pipeline Cache & Audio/Input Optimizations
@@ -76,18 +72,17 @@ set "LARP_RAY_TRACING=1"
 set "LARP_SUBRENDER_WORKERS=5"
 set "LARP_DSP_GAIN=1"
 set "LARP_DSP_CONVOLVE=1"
-set "LARP_PIPELINE_WAIT=0"
+set "LARP_PIPELINE_WAIT=1"
 set "LARP_PIPELINE_WORKERS=8"
 set "LARP_PREWARM_ALL=0"
 set "LARP_KEYBOARD=1"
 set "LARP_MOUSE_SENS=1.0"
-set "LARP_SKIP_PIPELINES=240cb516c1af0bc3"
 set "LARP_PERF_OVERLAY=1"
 
 echo ============================================================================
-echo  Kaixabank v2.0 - Xbox Series X Profile
+echo  Kaixabank v2.0.1 - Xbox Series X Profile
 echo  Console  : series-x ^| 1920x1080 + 4K UI
-echo  Pipeline : FSR Quality ^(0.67^) + RCAS ^(0.50^) + FSR FG ^| RT ON
+echo  Pipeline : FSR Quality ^(0.67^) + RCAS ^(0.50^) + FG Off ^| RT ON
 echo  Runtime  : %ROOT%\kaixabank.exe
 echo ============================================================================
 echo.

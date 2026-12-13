@@ -431,17 +431,14 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-fn release_held_at_present(late: bool) {
+fn release_held_at_present(_late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
-    }
-    drain_held(true);
+    drain_held(false);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -1077,9 +1074,8 @@ extern "system" fn present(
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
-    // The present is sent ahead too: what waits for a value a flight will
-    // write runs behind that flight, and nothing is settled here; what a
-    // queue holds runs in its own order before anything is forced.
+    // The present is sent ahead too: only queues whose fences and memory
+    // waits are genuinely satisfied advance; nothing is forced past unmet waits.
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {

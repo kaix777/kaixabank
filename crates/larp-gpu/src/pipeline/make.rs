@@ -379,13 +379,12 @@ fn notify_waiters() {
     }
 }
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads. Always waits up to
+/// [`WAIT_BUDGET`] so draws/geometry are never discarded due to a short skip cap.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
-/// Reduced per-frame wait budget when `LARP_PIPELINE_WAIT=0` (`skip`) is active.
-const WAIT_BUDGET_SKIP: Duration = Duration::from_millis(16);
 
-fn frame_wait_budget(skip: bool) -> Duration {
-    if skip { WAIT_BUDGET_SKIP } else { WAIT_BUDGET }
+fn frame_wait_budget(_skip: bool) -> Duration {
+    WAIT_BUDGET
 }
 
 /// Pipelines queued and not made yet.
@@ -710,7 +709,6 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 ///   streams in) still finds some, and frames are held for no more than a
 ///   quarter of any long stretch.
 const LASTING_BANK: Duration = Duration::from_secs(8);
-const LASTING_BANK_SKIP: Duration = Duration::from_millis(250);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of its lane once.
 fn bump(p: &Arc<Pending>) {
@@ -784,30 +782,19 @@ pub(crate) fn making_now() -> u64 {
 
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
-const LASTING_FRAME_SKIP: Duration = Duration::from_millis(100);
 
-fn lasting_limits(skip: bool) -> (Duration, Duration) {
-    if skip {
-        (LASTING_FRAME_SKIP, LASTING_BANK_SKIP)
-    } else {
-        (LASTING_FRAME, LASTING_BANK)
-    }
+fn lasting_limits(_skip: bool) -> (Duration, Duration) {
+    (LASTING_FRAME, LASTING_BANK)
 }
 
 /// Wait limits (`frame_limit`, `bank_limit`) and whether the calling thread may
 /// compile the pipeline inline via `make_here` when no worker has claimed it.
 ///
-/// One-shot `BAKE_PIXEL_SHADERS` (character skin/decoration bakes) always keep
-/// the full wait budget and inline compilation even under `LARP_PIPELINE_WAIT=0`,
-/// so skin bakes are never dropped for a whole session; recurring compute shaders
-/// keep the short skip caps to eliminate multi-second city stutters.
-fn lasting_wait_policy(skip: bool, is_bake: bool, is_compute: bool) -> (Duration, Duration, bool) {
-    if is_bake {
-        (LASTING_FRAME, LASTING_BANK, !is_compute)
-    } else {
-        let (frame_limit, bank_limit) = lasting_limits(skip);
-        (frame_limit, bank_limit, !skip && !is_compute)
-    }
+/// Full wait limits and inline non-compute compilation remain enabled at all times
+/// so draws and geometry are never dropped while pipelines finish compiling.
+fn lasting_wait_policy(_skip: bool, _is_bake: bool, is_compute: bool) -> (Duration, Duration, bool) {
+    let (frame_limit, bank_limit) = lasting_limits(false);
+    (frame_limit, bank_limit, !is_compute)
 }
 
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
@@ -1009,18 +996,21 @@ fn parse_pipeline_wait_skip(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "skip")
 }
 
-/// Whether `LARP_PIPELINE_WAIT=0` skips blocking at menu/phase boundaries.
+/// Skipping pipeline waits is disabled so draws and geometry are never dropped;
+/// if `LARP_PIPELINE_WAIT=0` is set in the environment, log once and keep waiting active.
 fn pipeline_wait_skip() -> bool {
-    static SKIP: OnceLock<bool> = OnceLock::new();
-    *SKIP.get_or_init(|| {
-        let skip = std::env::var("LARP_PIPELINE_WAIT")
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        if std::env::var("LARP_PIPELINE_WAIT")
             .ok()
-            .is_some_and(|v| parse_pipeline_wait_skip(&v));
-        if skip {
-            tracing::info!("pipelines: skip menu/phase wait enabled (LARP_PIPELINE_WAIT=0)");
+            .is_some_and(|v| parse_pipeline_wait_skip(&v))
+        {
+            tracing::warn!(
+                "pipelines: ignoring LARP_PIPELINE_WAIT skip request; full pipeline wait remains active to preserve geometry fidelity"
+            );
         }
-        skip
-    })
+    });
+    false
 }
 
 const SMART_PREWARM_KEEP_CAP: usize = 4096;
@@ -1200,13 +1190,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    if pipeline_wait_skip() {
-        tracing::info!(
-            queued = WAITING.load(Ordering::Relaxed),
-            "pipelines: skipping phase wait (LARP_PIPELINE_WAIT=0)"
-        );
-        return;
-    }
+    let _ = pipeline_wait_skip();
     const STALL_TIMEOUT: Duration = Duration::from_secs(90);
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
@@ -1363,9 +1347,8 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    // Under `LARP_PIPELINE_WAIT=0` (`skip`), never block the title thread in `make_here`:
-    // let the background worker pool compile non-lasting pipelines cleanly.
-    if !skip && !p.computes() && claim(p) {
+    // Always allow non-compute inline compilation when waiting so geometry draws are never dropped.
+    if !p.computes() && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
@@ -1813,7 +1796,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, LASTING_BANK, LASTING_FRAME, WAIT_BUDGET, WAIT_BUDGET_SKIP, frame_wait_budget, lasting_limits,
+        Duration, LASTING_BANK, LASTING_FRAME, WAIT_BUDGET, frame_wait_budget, lasting_limits,
         lasting_wait_policy, parse_pipeline_wait_skip, parse_pipeline_workers, parse_prewarm_all,
         smart_prewarm_decision,
     };
@@ -1827,23 +1810,27 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_wait_budget_drops_to_16ms_when_skipping() {
-        assert_eq!(frame_wait_budget(true), Duration::from_millis(16));
-        assert_eq!(frame_wait_budget(true), WAIT_BUDGET_SKIP);
+    fn pipeline_wait_budget_never_drops_below_full_budget() {
+        assert_eq!(frame_wait_budget(true), WAIT_BUDGET);
         assert_eq!(frame_wait_budget(false), WAIT_BUDGET);
-        assert_eq!(lasting_limits(true), (Duration::from_millis(100), Duration::from_millis(250)));
+        assert_eq!(frame_wait_budget(false), Duration::from_millis(500));
+        assert_eq!(lasting_limits(true), (LASTING_FRAME, LASTING_BANK));
         assert_eq!(lasting_limits(false), (LASTING_FRAME, LASTING_BANK));
     }
 
     #[test]
-    fn bake_pipelines_keep_full_wait_and_inline_compile_when_skipping() {
+    fn wait_policy_always_preserves_full_wait_and_inline_compile() {
         assert_eq!(
             lasting_wait_policy(true, true, false),
             (LASTING_FRAME, LASTING_BANK, true)
         );
         assert_eq!(
             lasting_wait_policy(true, false, true),
-            (Duration::from_millis(100), Duration::from_millis(250), false)
+            (LASTING_FRAME, LASTING_BANK, false)
+        );
+        assert_eq!(
+            lasting_wait_policy(true, false, false),
+            (LASTING_FRAME, LASTING_BANK, true)
         );
         assert_eq!(
             lasting_wait_policy(false, false, false),

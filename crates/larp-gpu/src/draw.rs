@@ -4757,9 +4757,8 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a mesh dispatch of `(x, y, z)` thread groups on the host.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         if self.masked_out() {
             return;
         }
@@ -4769,7 +4768,7 @@ impl State {
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     #[cfg(not(feature = "diagnostics"))]
                     list.note_program(|| self.program_text("mesh"));
                     #[cfg(feature = "diagnostics")]
@@ -4777,9 +4776,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { l6.DispatchMesh(x, y, z) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]

@@ -16,11 +16,13 @@
 //!   buffers from their host copies, each geometry's 3x4 transform as the title's bytes at the
 //!   call ([`Job::transforms`]); the console's packed index format 53, as 16-bit indices, and
 //!   its quantised vertex format 16 decoded by passes of ours first), a top level from its
-//!   instance descriptions with every prebuilt bottom level's title address replaced by its
-//!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
-//!   structure, and is counted). An update needs the structure it updates; without one it is
-//!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   instance descriptions with every prebuilt bottom level's title address replaced synchronously
+//!   by its host structure's (every requested BLAS build/rehydrate completes on the command list
+//!   before the TLAS build reads it; only an unmapped/freed non-zero address absent from [`live`]
+//!   receives mask 0 and null AS as a DXR safety guard against invalid device addresses, and
+//!   is counted). An update needs the structure it updates; without one it is a full build,
+//!   counted. Its scratch is the range of the title's scratch buffer the call names
+//!   ([`title_scratch`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -2370,9 +2372,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        // SAFETY: an open list; both structures live while the list holds them.
-        crate::barriers::rt_sync(l);
+        let copy_positions = from_range.is_some() && range.is_some();
+        let (pre_targets, pre_len) = pre_copy_uav_targets(
+            &from_resource,
+            &resource,
+            copy_positions.then_some(&ready.copies._pool),
+        );
+        let pre_barriers = pre_targets.map(pool_uav_barrier);
+        // SAFETY: an open list; both structures (and the positions pool) live while the list holds them.
         unsafe {
+            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2392,7 +2401,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        crate::barriers::rt_sync(l);
+        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+        unsafe {
+            if copy_positions {
+                l4.ResourceBarrier(&[pool_uav_barrier(&resource), pool_uav_barrier(&ready.copies._pool)]);
+            } else {
+                l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
+            }
+        }
         l.note_rt_write();
         l.keep(&from_resource);
         l.keep(&resource);
@@ -3091,7 +3107,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
-    let mut synced_tables = false;
+    let mut instances_prepared = InstanceBatch::default();
+    let mut table_upload: Option<(usize, usize, u64, u64)> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3110,25 +3127,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        let (table_gpu, offsets_gpu) = match table_upload {
+            Some((tp, op, tg, og)) if tp == table.as_ptr() as usize && op == offsets.as_ptr() as usize => (tg, og),
+            _ => {
+                let bytes = (table.len() as u64 * 8).max(16);
+                let Some((tg, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the table fits.
+                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+                let bytes = (offsets.len() as u64 * 4).max(16);
+                let Some((og, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+                table_upload = Some((table.as_ptr() as usize, offsets.as_ptr() as usize, tg, og));
+                (tg, og)
+            }
+        };
+        let (first, synchronize) = instances_prepared.push(array.at, passes);
+        if first {
+            ready.copies.instances.bind(l);
+            l.keep(&ready.counts);
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
-        if !synced_tables {
-            crate::barriers::rt_sync(l);
-            synced_tables = true;
-        }
         unsafe {
+            match synchronize {
+                InstanceWait::None => {}
+                InstanceWait::PriorWork => {
+                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]));
+                }
+                InstanceWait::SameArray => {
+                    l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]);
+                }
+            }
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
@@ -3142,7 +3175,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, out.clone(), holds, ranges));
@@ -3163,9 +3195,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
+    // The distinct destination resources of `descs`, for scoped UAV barriers around the builds.
+    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate), and its scratch byte requirement.
-    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
+    // offset in it, for a rehydrate), its scratch byte requirement, and its destination size.
+    let mut build_memory: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3249,6 +3283,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            let result_size = if updating { m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size) } else { info.ResultDataMaxSizeInBytes };
             match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
@@ -3257,19 +3292,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push((Ok(at), need)),
+                Some((at, _)) => build_memory.push((Ok(at), need, result_size)),
                 None => {
-                    scratch_at.push((Err(scratch_len), need));
+                    build_memory.push((Err(scratch_len), need, result_size));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
             }
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
-                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
-                None => info.ResultDataMaxSizeInBytes,
+                None => result_size,
             };
             l.keep(&resource);
+            collect_build_resource(&mut build_resources, &resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3405,6 +3440,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     if descs.is_empty() {
+        if !instances_prepared.arrays.is_empty() {
+            // SAFETY: an open list; scoped to the instance dispatch's shared writes.
+            unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+        }
         if passes {
             l.note_rt_write();
         }
@@ -3421,18 +3460,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            if !instances_prepared.arrays.is_empty() {
+                // SAFETY: an open list; scoped to the instance dispatch's shared writes.
+                unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+            }
             return passes;
         };
         Some(scratch)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+    let mut before = build_barriers(&build_resources, scratch.as_ref(), title_scratch);
     if let Some(p) = &post {
-        let before = [transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
-        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer starts in common.
         unsafe { l4.ResourceBarrier(&before) };
     }
-    crate::barriers::rt_sync(l);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3440,40 +3486,40 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
-    // Track destination addresses and scratch intervals since the last barrier so BLAS builds
-    // sharing or overlapping title scratch serialize cleanly on RDNA 3 instead of colliding.
-    let mut active_builds: Vec<(u64, u64, u64)> = Vec::new();
+    let mut batch = (descs.len() > 1).then(BuildBatch::default);
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
-            let scratch_addr = match at {
+        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+            desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let scratch_end = scratch_addr.saturating_add(need.max(256));
-            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-            let is_update = (desc.Inputs.Flags.0
-                & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0)
-                != 0;
-            if !active_builds.is_empty()
-                && needs_build_barrier(&active_builds, is_top, is_update, desc.DestAccelerationStructureData, scratch_addr, scratch_end)
-            {
-                crate::barriers::rt_sync(l);
-                active_builds.clear();
+            if batch.as_mut().is_some_and(|batch| {
+                batch.push(
+                    jobs[*k].top,
+                    desc.DestAccelerationStructureData,
+                    result_size,
+                    desc.ScratchAccelerationStructureData,
+                    scratch_size,
+                )
+            }) {
+                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
             }
-            desc.ScratchAccelerationStructureData = scratch_addr;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
-            active_builds.push((desc.DestAccelerationStructureData, scratch_addr, scratch_end));
         }
+        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        if let Some(p) = &post {
+            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        l4.ResourceBarrier(&after);
     }
-    crate::barriers::rt_sync(l);
     l.note_rt_write();
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3517,14 +3563,6 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[transition(
-                &post.resource,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-        }
         l.keep(&post.resource);
     }
     let mut copied_any = false;
@@ -3572,13 +3610,154 @@ fn give_sizes(
         }
     }
     if copied_any {
-        crate::barriers::rt_sync(l);
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
     }
+}
+
+/// Instance dispatches share a pipeline and can overlap when they write
+/// different pool allocations.
+#[derive(Default)]
+struct InstanceBatch {
+    arrays: std::collections::HashSet<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InstanceWait {
+    None,
+    PriorWork,
+    SameArray,
+}
+
+impl InstanceBatch {
+    /// Whether to bind the pass and whether to order preceding GPU work.
+    fn push(&mut self, at: u64, already_ordered: bool) -> (bool, InstanceWait) {
+        let first = self.arrays.is_empty();
+        let repeated = !self.arrays.insert(at);
+        let wait = if first && !already_ordered {
+            InstanceWait::PriorWork
+        } else if repeated {
+            self.arrays.clear();
+            self.arrays.insert(at);
+            InstanceWait::SameArray
+        } else {
+            InstanceWait::None
+        };
+        (first, wait)
+    }
+}
+
+/// Builds at one level can overlap while both results and scratch are
+/// disjoint. A TLAS reads mapped BLAS outputs, so switching levels ends the batch.
+#[derive(Default)]
+struct BuildBatch {
+    top: Option<bool>,
+    results: BTreeMap<u64, u64>,
+    scratch: BTreeMap<u64, u64>,
+}
+
+impl BuildBatch {
+    /// Adds a build and reports whether a barrier must precede it.
+    fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        let dest_end = dest.saturating_add(result_size.max(1));
+        let scratch_end = scratch.saturating_add(scratch_size.max(1));
+        let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
+            ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
+        };
+        let barrier = self.top.is_some_and(|old| old != top)
+            || overlaps(&self.results, dest, dest_end)
+            || overlaps(&self.scratch, scratch, scratch_end);
+        if barrier {
+            self.results.clear();
+            self.scratch.clear();
+        }
+        self.top = Some(top);
+        self.results.insert(dest, dest_end);
+        self.scratch.insert(scratch, scratch_end);
+        barrier
+    }
+}
+
+fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    }
+}
+
+fn resource_uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: the barrier borrows the live resource for its call.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
+            }),
+        },
+        ..uav_barrier()
+    }
+}
+
+fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut core::ffi::c_void> = Vec::new();
+    let mut barriers = Vec::new();
+    for resource in resources {
+        let ptr = resource.as_raw();
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            barriers.push(resource_uav_barrier(resource));
+        }
+    }
+    barriers
+}
+
+fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let barriers = scoped_uav_barriers(resources);
+    if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
+}
+
+fn build_barriers(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    title_scratch: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch))
+}
+
+fn collect_build_resource(resources: &mut Vec<ID3D12Resource>, resource: &ID3D12Resource) {
+    if resources.iter().all(|r| r.as_raw() != resource.as_raw()) {
+        resources.push(resource.clone());
+    }
+}
+
+fn pool_uav_barrier(pool: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    resource_uav_barrier(pool)
+}
+
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
 }
 
 /// Returns whether a barrier must precede a ray-tracing acceleration structure build because it
 /// builds a top-level AS (consuming earlier BLAS writes), performs an in-place update, or aliases a
 /// destination or scratch interval already used since the last barrier.
+#[cfg(test)]
 fn needs_build_barrier(
     active: &[(u64, u64, u64)],
     is_top: bool,
@@ -3944,10 +4123,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
-/// that address replaced by its host structure's, found in the table of (title, host) pairs
+/// that address replaced synchronously by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
-/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). Every
+/// visible bottom-level AS requested by the title is built/rehydrated before this pass runs;
+/// only an unmapped/freed non-zero BLAS address missing from `live` gets mask 0 and null AS as a
+/// DXR null-pointer safety guard (keeping instance indices intact) and is counted in `misses`.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -5186,5 +5367,41 @@ mod tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn scoped_rt_batching_and_pre_copy_targets() {
+        use super::{
+            BuildBatch, InstanceBatch, InstanceWait, build_barriers, pre_copy_uav_targets, scoped_uav_barriers,
+            uav_barrier, uav_barriers_or_global,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource,
+        };
+
+        let mut instances = InstanceBatch::default();
+        assert_eq!(instances.push(0x1000, false), (true, InstanceWait::PriorWork));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x1000, true), (false, InstanceWait::SameArray));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::SameArray));
+
+        let mut build = BuildBatch::default();
+        assert!(!build.push(false, 0x1000, 0x400, 0x8000, 0x400));
+        assert!(!build.push(false, 0x2000, 0x400, 0x8400, 0x400));
+        assert!(build.push(false, 0x2200, 0x400, 0x9000, 0x400));
+        assert!(build.push(true, 0x3000, 0x400, 0xA000, 0x400));
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+
+        let fallback = uav_barriers_or_global(std::iter::empty::<&ID3D12Resource>());
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        assert!(scoped_uav_barriers(std::iter::empty::<&ID3D12Resource>()).is_empty());
+        assert_eq!(build_barriers(&[], None, true).len(), 1);
+        assert_eq!(uav_barrier().Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
     }
 }

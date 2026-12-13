@@ -1296,15 +1296,9 @@ impl<'a> Lower<'a> {
         (over, next)
     }
 
-    /// The iteration limit of this program's loops, as a constant.
+    /// The iteration limit of this program's loops, as a constant (`1 << 20` by default).
     fn iteration_limit(&mut self) -> V {
-        let limit = match crate::emit::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        self.s.m.i32(limit)
+        self.s.m.i32(crate::emit::loop_limit())
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

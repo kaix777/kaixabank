@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="220" alt="Kaixabank Logo">
 </p>
 
-<h1 align="center">Kaixabank Launcher (v2.0.0)</h1>
+<h1 align="center">Kaixabank Launcher (v2.0.1)</h1>
 <h3 align="center">A lightweight Windows x64 launcher and compatibility layer companion for game_scarlett_master.exe</h3>
 
 <p align="center">
@@ -35,8 +35,8 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 
 ## Quick Start
 
-1. Download `Kaixabank-v2.0.0.zip` and `SHA256SUMS.txt` from the [v2.0.0 Release](https://github.com/kaix777/kaixabank/releases/tag/v2.0.0) and verify the archive checksum.
-2. Extract `Kaixabank-v2.0.0.zip` to any writable folder outside `Program Files`.
+1. Download `Kaixabank-v2.0.1.zip` and `SHA256SUMS.txt` from the [v2.0.1 Release](https://github.com/kaix777/kaixabank/releases/tag/v2.0.1) and verify the archive checksum.
+2. Extract `Kaixabank-v2.0.1.zip` to any writable folder outside `Program Files`.
 3. Open **`Kaixabank Launcher.exe`**.
 4. Select the folder containing `game_scarlett_master.exe`, apply **Recommended** (or pick a preset), and click **`PLAY KAIXABANK`**.
 
@@ -52,9 +52,9 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 
 | Profile | Ray Tracing | Upscaler & Output | Frame Generation | Pipeline Wait | Notes |
 |---|---|---|---|---|---|
-| **High FPS (60+ FPS)** | `Reduced` | `AMD FSR 3.1` / `DLSS` `Performance` (`3840x2160`) | `2x` (`Enabled`) | `Off` (`Disabled`) | Highest smooth frame rate with RT reflections/shadows kept active |
-| **Cinematic (Locked 30 FPS)** | `Full` (RTGI) | `Quality` / `Balanced` | `Off` | `Off` (`Disabled`) | `30` FPS cap for maximum lighting fidelity |
-| **1:1 Native Reference** | `Full` (RTGI) | `Off (Native TAA2)` (`3840x2160`) | `Off` | `Auto` / `Off` | Uncompromised `Native (1:1 Series X)` benchmark configuration |
+| **High FPS (60+ FPS)** | `Reduced` | `AMD FSR 3.1` / `DLSS` `Performance` (`3840x2160`) | `2x` (`Enabled`) | `On` (`Full Wait`) | Highest smooth frame rate with RT reflections/shadows kept active |
+| **Cinematic (Locked 30 FPS)** | `Full` (RTGI) | `Quality` / `Balanced` | `Off` | `On` (`Full Wait`) | `30` FPS cap for maximum lighting fidelity |
+| **1:1 Native Reference** | `Full` (RTGI) | `Off (Native TAA2)` (`3840x2160`) | `Off` | `Auto` / `On` | Uncompromised `Native (1:1 Series X)` benchmark configuration |
 
 - **`Ray Tracing: Full` vs `Reduced`:** `Full` enables full RTGI and ray-traced lighting passes; `Reduced` retains key ray-traced passes while cutting BVH/RT shader cost significantly on RX 7000 and RTX 40 GPUs.
 - **Practical 1080p Sharpness Tip (`Sharp & Smooth`):** Selecting `3840x2160` output with `FSR 3.1 Performance` (`0.5` scale) renders the 3D scene internally at an exact `1920x1080` while outputting a crisp `2:1` integer downscale on 1080p monitors and preserving the original unscaled HUD sharpness. Alternatively, enable **`1080p 1:1 Crisp`** (`Real 1:1 Native Output`) on the `Display` tab for native `1920x1080` swap-chain output.
@@ -64,7 +64,7 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 ## Portable Package Layout
 
 ```text
-Kaixabank-v2.0.0/
+Kaixabank-v2.0.1/
 ├── Kaixabank Launcher.exe               Native Rust GUI launcher
 ├── bin/
 │   ├── kaixabank.exe                    Xbox Series runtime & CLI tool
@@ -98,7 +98,7 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 # Build optimized release binaries
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set RUSTFLAGS=-C target-cpu=x86-64-v3 && cargo build --release --offline --locked -p larp -p kaixabank-launcher'
 
-# Package portable release archive (dist\Kaixabank-v2.0.0.zip + dist\SHA256SUMS.txt)
+# Package portable release archive (dist\Kaixabank-v2.0.1.zip + dist\SHA256SUMS.txt)
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
 
