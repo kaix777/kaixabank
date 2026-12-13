@@ -299,7 +299,12 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    let total = if larp_hle::dxgi::asked_display_size().is_some() {
+        2 * surface(w, h)
+    } else {
+        2 * surface(3840, 2160) + 2 * surface(w, h)
+    };
+    u32::try_from(total.next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.

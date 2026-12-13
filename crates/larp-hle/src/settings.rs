@@ -257,7 +257,19 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => {
+            let scale = value.unwrap_or(0.5);
+            let safe = if larp_gpu::console::current() == larp_gpu::console::Console::SeriesS && scale > 0.99 {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!("upscaler: native 1.0 scale unsupported on Series S; clamping to quality (2/3)");
+                });
+                2.0 / 3.0
+            } else {
+                scale
+            };
+            larp_gpu::dlss::ask_scale(safe);
+        }
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
@@ -802,6 +814,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ if larp_gpu::dxgi::asked_display_size().is_some() => {
+                write(block, 0x638, Kind::Bool, 0.0);
+            }
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

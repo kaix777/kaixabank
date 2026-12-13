@@ -54,12 +54,18 @@ pub(super) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+pub(super) const WM_APP_BORDERLESS: u32 = WM_APP + 1;
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_APP_BORDERLESS && hwnd.0 as usize == SHOWN_IN.load(Ordering::Acquire) {
+        switch_borderless(hwnd);
+        return LRESULT(0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }

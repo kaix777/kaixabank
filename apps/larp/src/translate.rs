@@ -198,6 +198,7 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let progress_done = AtomicUsize::new(0);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -233,6 +234,12 @@ pub fn run(
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            let n = progress_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(250) {
+                                use std::io::Write as _;
+                                println!("progress: {n} shaders processed ({})", entry.path().file_name().unwrap_or_default().to_string_lossy());
+                                let _ = std::io::stdout().flush();
+                            }
                         }
                         lock(&total).merge(t);
                     });

@@ -219,18 +219,53 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+/// The size of the display the console reports: 3840x2160 by default, or
+/// overridden by `LARP_DISPLAY_SIZE=host|<w>x<h>` (e.g. `1920x1080` for true
+/// 1:1 native output without 4K UI stretching).
+pub fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        let asked = std::env::var("LARP_DISPLAY_SIZE")
+            .or_else(|_| std::env::var("KAIXABANK_DISPLAY_SIZE"))
+            .ok();
+        let size = match asked.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("host") => host_display_size(),
+            Some(text) => parse_size(text),
+            None => None,
+        }
+        .unwrap_or((3840, 2160));
+        tracing::info!(width = size.0, height = size.1, asked = ?asked, "display: the mode reported to the title");
         size
     })
+}
+
+/// Explicitly requested swapchain output size (`LARP_DISPLAY_SIZE`), if set.
+pub fn asked_display_size() -> Option<(u32, u32)> {
+    let raw = std::env::var_os("LARP_DISPLAY_SIZE")
+        .or_else(|| std::env::var_os("KAIXABANK_DISPLAY_SIZE"))?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(display_size())
+}
+
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((640..=16384).contains(&w) && (360..=16384).contains(&h)).then_some((w, h))
+}
+
+fn host_display_size() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: primary display current settings queried into sized DEVMODEW.
+    unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+        .filter(|&(w, h)| w >= 640 && h >= 360)
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks
