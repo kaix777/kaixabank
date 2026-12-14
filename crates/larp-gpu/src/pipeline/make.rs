@@ -1551,6 +1551,31 @@ fn parse_pipeline_workers(value: &str) -> Option<usize> {
     (1..=24).contains(&n).then_some(n)
 }
 
+fn resolve_worker_count(
+    physical: usize,
+    logical: usize,
+    subrender: usize,
+    amd: bool,
+    nvidia: bool,
+    asked: Option<usize>,
+) -> usize {
+    asked.unwrap_or_else(|| {
+        // Reserve headroom for subrender threads + submit/present threads so
+        // background PSO compiles do not thrash physical execution units.
+        let headroom = subrender.saturating_sub(3);
+        let avail = logical.saturating_sub(headroom).max(2);
+        if amd {
+            avail.min(physical.clamp(4, 8)).clamp(2, 8)
+        } else if nvidia {
+            // NVIDIA's user-mode D3D12 driver serializes Create*PipelineState on a
+            // coarse global lock; capping background workers at 4 prevents lock contention.
+            avail.min(4).clamp(2, 4)
+        } else {
+            (avail * 3 / 4).min((physical * 2).clamp(4, 24)).clamp(2, 24)
+        }
+    })
+}
+
 /// How many workers make pipelines (`LARP_PIPELINE_WORKERS` overrides):
 /// Dynamically bounded using physical & logical CPU cores alongside active
 /// `subrender` recording threads (5..=8) to prevent oversubscription, while
@@ -1559,21 +1584,12 @@ fn worker_count() -> usize {
     let (physical, logical) = crate::host::cpu_topology();
     let subrender = crate::host::subrender_workers_hint();
     let amd = crate::host::is_amd_adapter();
-    let workers = std::env::var("LARP_PIPELINE_WORKERS")
+    let nvidia = !amd && crate::host::is_nvidia_adapter();
+    let asked = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("KAIXABANK_PIPELINE_WORKERS"))
         .ok()
-        .and_then(|v| parse_pipeline_workers(&v))
-        .unwrap_or_else(|| {
-            // Reserve headroom for subrender threads + submit/present threads so
-            // background PSO compiles do not thrash physical execution units.
-            let headroom = subrender.saturating_sub(3);
-            let avail = logical.saturating_sub(headroom).max(2);
-            if amd {
-                avail.min(physical.clamp(4, 8)).clamp(2, 8)
-            } else {
-                (avail * 3 / 4).min((physical * 2).clamp(4, 24)).clamp(2, 24)
-            }
-        });
+        .and_then(|v| parse_pipeline_workers(&v));
+    let workers = resolve_worker_count(physical, logical, subrender, amd, nvidia, asked);
     tracing::info!(
         workers,
         compute_cap = compute_limit(workers),
@@ -1581,6 +1597,7 @@ fn worker_count() -> usize {
         logical,
         subrender,
         amd,
+        nvidia,
         "host pipeline workers: started"
     );
     workers
@@ -1948,5 +1965,14 @@ mod tests {
         let dup_cs = mk("compute", false, "dup_cs");
         assert!(!dup_cs.bumped.swap(true, std::sync::atomic::Ordering::Relaxed));
         assert!(dup_cs.bumped.swap(true, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn worker_count_caps_nvidia_at_4_without_changing_amd() {
+        use crate::pipeline::make::resolve_worker_count;
+        assert_eq!(resolve_worker_count(7, 16, 5, true, false, None), 7);
+        assert_eq!(resolve_worker_count(15, 32, 8, false, true, None), 4);
+        assert_eq!(resolve_worker_count(15, 32, 8, false, true, Some(10)), 10);
+        assert_eq!(resolve_worker_count(15, 32, 8, false, false, None), 20);
     }
 }

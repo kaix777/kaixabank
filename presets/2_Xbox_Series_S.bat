@@ -80,7 +80,7 @@ set "LARP_MOUSE_SENS=1.0"
 set "LARP_PERF_OVERLAY=1"
 
 echo ============================================================================
-echo  Kaixabank v2.0.1 - Xbox Series S Profile
+echo  Kaixabank v2.0.2 - Xbox Series S Profile
 echo  Console  : series-s ^| 1920x1080 + 4K UI
 echo  Pipeline : FSR Quality ^(0.67^) + RCAS ^(0.50^) + FG Off ^| RT ON
 echo  Runtime  : %ROOT%\kaixabank.exe

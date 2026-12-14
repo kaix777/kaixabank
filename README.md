@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="220" alt="Kaixabank Logo">
 </p>
 
-<h1 align="center">Kaixabank Launcher (v2.0.1)</h1>
+<h1 align="center">Kaixabank Launcher (v2.0.2)</h1>
 <h3 align="center">A lightweight Windows x64 launcher and compatibility layer companion for game_scarlett_master.exe</h3>
 
 <p align="center">
@@ -29,14 +29,14 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 - **Display & Scaling:** Defaults to Borderless Fullscreen startup (`LARP_DISPLAY_MODE=borderless`), selectable output resolutions (`1080p` / `1440p` / `4K`), optional `Real 1:1 Native Output` (`LARP_DISPLAY_SIZE`) to bypass forced 4K HUD scaling, `Native AA (1.0)` upscaler mode, and one-click presets (`Native (1:1 Series X)`, `Sharp & Smooth`, `Best picture`, `Balanced`, `Most FPS`).
 - **Graphics & Upscaling:** Hardware `Ray Tracing` (`Full` RTGI, `Reduced`, `Off`), `AMD FSR` (`3.1.6` / `4.x`), `NVIDIA DLSS`, `Frame Generation` (`Off`, `2x`, `3x`, `4x`), `AMD Anti-Lag 2` / `NVIDIA Reflex`, explicit `frame_rate` limits (`15`–`240` FPS), and automatic `Xbox Series S` native TAA2 fallback (`upscaler=off`) to prevent FidelityFX black screens.
 - **Shader & Pipeline Management:** Persistent translated shader/DXIL and host PSO caches, configurable `Pipeline Wait` behavior, dedicated background precompilation (`kaixabank.exe translate --pipelines`), and a `Full pipeline prewarm on launch` option (`LARP_PREWARM_ALL=1`) to eliminate driving traversal stutters after first warm-up.
-- **RDNA 3 & Performance Tuning:** Single-queue RDNA 3 default (async compute recording off by default on single-queue cards), configurable `Submit Ahead` (`LARP_SUBMIT_AHEAD=0` default), *Enhanced Barrier* deduplication with RDNA 3 RT aliasing/hazard guards, Resizable BAR `GPU_UPLOAD_HEAP` fast-path, `LARP_DEFER_LISTS` / `LARP_ALLOCATOR` (`system` / `mimalloc`) A/B switches, and `x86-64-v3` release binaries (`lto = "fat"`, `codegen-units = 1`).
+- **Hardware-Aware Performance Tuning:** Single-queue RDNA 3 default on AMD (`0x1002`), native multi-queue async compute + direct list recording (`LARP_DEFER_LISTS=off`) + 4-worker PSO cap on NVIDIA (`0x10de`) to avoid driver lock contention, configurable `Submit Ahead` (`LARP_SUBMIT_AHEAD=0` default), *Enhanced Barrier* deduplication with RDNA 3 RT aliasing/hazard guards, Resizable BAR `GPU_UPLOAD_HEAP` fast-path, `LARP_ALLOCATOR` (`system` / `mimalloc`) A/B switch, and `x86-64-v3` release binaries (`lto = "fat"`, `codegen-units = 1`).
 
 ---
 
 ## Quick Start
 
-1. Download `Kaixabank-v2.0.1.zip` and `SHA256SUMS.txt` from the [v2.0.1 Release](https://github.com/kaix777/kaixabank/releases/tag/v2.0.1) and verify the archive checksum.
-2. Extract `Kaixabank-v2.0.1.zip` to any writable folder outside `Program Files`.
+1. Download `Kaixabank-v2.0.2.zip` and `SHA256SUMS.txt` from the [v2.0.2 Release](https://github.com/kaix777/kaixabank/releases/tag/v2.0.2) and verify the archive checksum.
+2. Extract `Kaixabank-v2.0.2.zip` to any writable folder outside `Program Files`.
 3. Open **`Kaixabank Launcher.exe`**.
 4. Select the folder containing `game_scarlett_master.exe`, apply **Recommended** (or pick a preset), and click **`PLAY KAIXABANK`**.
 
@@ -64,7 +64,7 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 ## Portable Package Layout
 
 ```text
-Kaixabank-v2.0.1/
+Kaixabank-v2.0.2/
 ├── Kaixabank Launcher.exe               Native Rust GUI launcher
 ├── bin/
 │   ├── kaixabank.exe                    Xbox Series runtime & CLI tool
@@ -98,7 +98,7 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 # Build optimized release binaries
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set RUSTFLAGS=-C target-cpu=x86-64-v3 && cargo build --release --offline --locked -p larp -p kaixabank-launcher'
 
-# Package portable release archive (dist\Kaixabank-v2.0.1.zip + dist\SHA256SUMS.txt)
+# Package portable release archive (dist\Kaixabank-v2.0.2.zip + dist\SHA256SUMS.txt)
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
 ```
 

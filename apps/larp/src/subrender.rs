@@ -636,23 +636,67 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
-fn async_compute_wanted() -> bool {
+fn async_compute_env() -> Option<String> {
     std::env::var("LARP_ASYNC_COMPUTE")
+        .or_else(|_| std::env::var("KAIXABANK_ASYNC_COMPUTE"))
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncComputeMode {
+    ForcedOn,
+    ForcedOff,
+    AutoAmdSingleQueue,
+    AutoNativeMultiQueue,
+}
+
+fn resolve_async_compute(env_val: Option<&str>, is_amd: bool) -> AsyncComputeMode {
+    if let Some(v) = env_val {
+        let lower = v.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "on" | "true" | "yes") {
+            return AsyncComputeMode::ForcedOn;
+        }
+        if matches!(lower.as_str(), "0" | "off" | "false" | "no") {
+            return AsyncComputeMode::ForcedOff;
+        }
+    }
+    if is_amd {
+        AsyncComputeMode::AutoAmdSingleQueue
+    } else {
+        AsyncComputeMode::AutoNativeMultiQueue
+    }
+}
+
+fn should_patch_async_compute(mode: AsyncComputeMode) -> bool {
+    matches!(mode, AsyncComputeMode::AutoAmdSingleQueue | AsyncComputeMode::ForcedOff)
 }
 
 fn patch_async_compute(s: &'static Subrender, base: usize) {
-    if async_compute_wanted() {
-        tracing::info!("recording threads: async compute left on (LARP_ASYNC_COMPUTE=1)");
-        return;
+    let mode = resolve_async_compute(async_compute_env().as_deref(), larp_hle::host_is_amd());
+    match mode {
+        AsyncComputeMode::ForcedOn => {
+            tracing::info!("recording threads: async compute left on (LARP_ASYNC_COMPUTE=1)");
+            return;
+        }
+        AsyncComputeMode::AutoNativeMultiQueue => {
+            tracing::info!("recording threads: async compute left on (multi-queue enabled for non-AMD GPU)");
+            return;
+        }
+        AsyncComputeMode::AutoAmdSingleQueue | AsyncComputeMode::ForcedOff => {}
     }
     let mut off = s.async_compute.old.to_vec();
     let at = off.len() - 1;
     off[at] = 0;
     // SAFETY: `s.async_compute` matches the exact mapped image bytes before any title thread runs.
     match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &off) } {
-        Ok(()) => tracing::info!("recording threads: async compute off (single-queue RDNA 3 mode)"),
+        Ok(()) => tracing::info!(
+            "recording threads: async compute off ({})",
+            if matches!(mode, AsyncComputeMode::ForcedOff) {
+                "LARP_ASYNC_COMPUTE=0"
+            } else {
+                "single-queue RDNA 3 mode"
+            }
+        ),
         Err(e) => tracing::warn!(
             "recording threads: async compute's switch at title+{:#x} not patched: {e}",
             s.async_compute.rva
@@ -707,9 +751,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
+    let async_mode = resolve_async_compute(async_compute_env().as_deref(), larp_hle::host_is_amd());
+    match place(s, base, tls, threads, should_patch_async_compute(async_mode)) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+            if should_patch_async_compute(async_mode) { "off" } else { "on" }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -717,7 +763,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(
+    s: &'static Subrender,
+    base: usize,
+    tls: u32,
+    threads: usize,
+    disable_async_compute: bool,
+) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -819,7 +871,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    if !async_compute_wanted() {
+    if disable_async_compute {
         patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
@@ -828,10 +880,22 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::async_compute_wanted;
+    use super::{AsyncComputeMode, resolve_async_compute, should_patch_async_compute};
 
     #[test]
-    fn async_compute_defaults_off_for_single_queue_rdna3() {
-        assert!(!async_compute_wanted());
+    fn async_compute_defaults_off_only_for_amd_rdna3() {
+        let amd_default = resolve_async_compute(None, true);
+        assert_eq!(amd_default, AsyncComputeMode::AutoAmdSingleQueue);
+        assert!(should_patch_async_compute(amd_default));
+
+        let nv_default = resolve_async_compute(None, false);
+        assert_eq!(nv_default, AsyncComputeMode::AutoNativeMultiQueue);
+        assert!(!should_patch_async_compute(nv_default));
+
+        assert_eq!(resolve_async_compute(Some("1"), true), AsyncComputeMode::ForcedOn);
+        assert!(!should_patch_async_compute(AsyncComputeMode::ForcedOn));
+
+        assert_eq!(resolve_async_compute(Some("0"), false), AsyncComputeMode::ForcedOff);
+        assert!(should_patch_async_compute(AsyncComputeMode::ForcedOff));
     }
 }

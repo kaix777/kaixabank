@@ -1,5 +1,5 @@
 ========================================================================
-  KAIXABANK v2.0.1 — Portable Xbox Series Runtime & Launcher
+  KAIXABANK v2.0.2 — Portable Xbox Series Runtime & Launcher
 ========================================================================
 
 QUICK START (1 STEP):

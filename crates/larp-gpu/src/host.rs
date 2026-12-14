@@ -1604,6 +1604,7 @@ fn create() -> windows::core::Result<Host> {
         let is_nv = actual_vendor == ADAPTER_VENDOR_NVIDIA;
         let is_amd = actual_vendor == ADAPTER_VENDOR_AMD;
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_nvidia(is_nv);
         let generation = ids.filter(|_| is_amd).and_then(|(_, dev)| crate::amdgen::generation(dev));
         let byte_offset_views = {
             let mut options = [0i32; 4];

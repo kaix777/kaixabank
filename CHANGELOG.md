@@ -4,6 +4,16 @@ All notable architectural milestones and optimization blocks for **`kaixabank`**
 
 ---
 
+## v2.0.2 — NVIDIA Stability, Driver Lock & Warm Manifest Tuning (AMD RDNA 3 Unchanged)
+
+- **Multi-Queue / Async Compute Restored on Non-AMD GPUs (`apps/larp/src/subrender.rs`):** Restricted the `s.async_compute = 0` (`single-queue RDNA 3 mode`) patch exclusively to AMD GPUs (`0x1002`), leaving native multi-queue async compute active on NVIDIA (`0x10de`) and Intel GPUs (with `LARP_ASYNC_COMPUTE=0/1` explicit overrides preserved).
+- **`LARP_DEFER_LISTS` Off by Default on NVIDIA (`crates/larp-gpu/src/list/thin.rs`):** Defaulted deferred command list translation to `off` (`false`) on NVIDIA (`0x10de`) when unset in the environment, eliminating extra worker queue latency and `Present` wait stalls on NVIDIA while keeping AMD/Intel defaults untouched (`LARP_DEFER_LISTS=1`/`auto` opt-in).
+- **NVIDIA PSO Worker Cap at 4 (`crates/larp-gpu/src/pipeline/make.rs`):** Capped default `LARP_PIPELINE_WORKERS` to `4` on NVIDIA (`0x10de`) instead of scaling up to 20–24 workers across high-core-count CPUs, preventing thread oversubscription and contention on NVIDIA's global `Create*PipelineState` driver lock (AMD RDNA scaling remains 100% unchanged).
+- **NVIDIA Translator & Driver `select` Fix (`crates/larp-gpu/src/host.rs`, `crates/larp-shader/src/emit/lower.rs`):** Wired `larp_shader::emit::set_host_nvidia(is_nv)` during D3D12 device initialization alongside `set_host_amd`, and replaced the nested ternary `select` in `first_lane` half-exchange with a single combined condition (`use_hi = in_hi & lo_none`) to avoid an NVIDIA driver miscompile when both wave halves are empty.
+- **Warm Manifest Stability Across RT Toggles (`crates/larp-gpu/src/pipeline/manifest.rs`):** Added `LARP_RAY_TRACING` and `KAIXABANK_RAY_TRACING` to `RUNTIME_ONLY` so switching between ray tracing on/off (`openworld` <-> `openworld-rtoff`) or console profiles sharing a cache directory no longer triggers `stale identity` manifest rebuilds.
+
+---
+
 ## v2.0.1 — Audit & Fair-Test Fidelity Hardening (4/4 Gate Compliance)
 
 - **Gate 1 — Zero Geometry/Draw Drops (`crates/larp-gpu/src/pipeline/make.rs`, `presets/*.bat`, `options.ini`):** Removed the `16 ms` (`WAIT_BUDGET_SKIP`) / `100 ms` (`LASTING_FRAME_SKIP`) skip budgets and ignored `skip` mode so pipeline compilation always waits without discarding draws or geometry; removed `LARP_PIPELINE_WAIT=0` and `LARP_SKIP_PIPELINES` from all presets (`presets/1_Xbox_Series_X.bat`, `presets/2_Xbox_Series_S.bat`) and switched `options.ini` to `shader_wait = full`.

@@ -74,6 +74,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FED_MAPPED",
     "LARP_BUFOBJ_MAPPED",
     "LARP_ALLOCATOR",
+    "LARP_RAY_TRACING",
+    "KAIXABANK_RAY_TRACING",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &["LARP_PRELOAD_", "LARP_LOG_", "KAIXABANK_LOG_"];
@@ -498,7 +500,15 @@ mod tests {
     #[test]
     fn runtime_knobs_and_paths_keep_manifest_identity() {
         let baseline = sample_parts().identity();
-        for key in ["LARP_LOG_FILE", "LARP_WARM_MANIFEST", "LARP_CONTROLS", "LARP_PROMPTS", "LARP_CACHE_DIR"] {
+        for key in [
+            "LARP_LOG_FILE",
+            "LARP_WARM_MANIFEST",
+            "LARP_CONTROLS",
+            "LARP_PROMPTS",
+            "LARP_CACHE_DIR",
+            "LARP_RAY_TRACING",
+            "KAIXABANK_RAY_TRACING",
+        ] {
             let mut vars = vec![(OsString::from("LARP_TEST_SWITCH"), OsString::from("1"))];
             vars.push((OsString::from(key), OsString::from("custom")));
             let mut changed = sample_parts();

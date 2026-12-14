@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.1",
+    [string]$Version = "2.0.2",
     [switch]$SkipBuild,
     [switch]$SkipZip
 )
@@ -92,20 +92,42 @@ try {
             }
         }
 
-        $sdlSrc = Join-Path $targetRelease "SDL3.dll"
-        $liveBin = Join-Path $stageDir "bin"
-        if (Test-Path -LiteralPath $sdlSrc -PathType Leaf) {
-            Copy-Item -LiteralPath $sdlSrc -Destination (Join-Path $bDir "SDL3.dll") -Force
-        } elseif ($bDir -ne $liveBin) {
-            $liveSdl = Join-Path $liveBin "SDL3.dll"
-            if (Test-Path -LiteralPath $liveSdl -PathType Leaf) {
-                Copy-Item -LiteralPath $liveSdl -Destination (Join-Path $bDir "SDL3.dll") -Force
-            }
+        $priorBins = @($stageDir)
+        $existingStages = Get-ChildItem -LiteralPath $distBase -Directory -Filter "Kaixabank-v*" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($d in $existingStages) {
+            if ($d.FullName -ne $stageDir) { $priorBins += $d.FullName }
         }
 
-        if ((Test-Path -LiteralPath $liveBin -PathType Container) -and ($bDir -ne $liveBin)) {
-            foreach ($fsrDll in Get-ChildItem -LiteralPath $liveBin -Filter "amd_fidelityfx_*.dll" -File -ErrorAction SilentlyContinue) {
-                Copy-Item -LiteralPath $fsrDll.FullName -Destination (Join-Path $bDir $fsrDll.Name) -Force
+        function Resolve-StagedBinFile {
+            param([string]$RelPath)
+            $relSrc = Join-Path $targetRelease $RelPath
+            if (Test-Path -LiteralPath $relSrc -PathType Leaf) { return $relSrc }
+            foreach ($base in $priorBins) {
+                $candidate = Join-Path (Join-Path $base "bin") $RelPath
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+            return $null
+        }
+
+        $sdlSrc = Resolve-StagedBinFile "SDL3.dll"
+        if ($sdlSrc) {
+            Copy-Item -LiteralPath $sdlSrc -Destination (Join-Path $bDir "SDL3.dll") -Force
+        }
+
+        $fsrCopied = $false
+        foreach ($base in $priorBins) {
+            $baseBin = Join-Path $base "bin"
+            $fsrDlls = Get-ChildItem -LiteralPath $baseBin -Filter "amd_fidelityfx_*.dll" -File -ErrorAction SilentlyContinue
+            if ($fsrDlls) {
+                foreach ($fsrDll in $fsrDlls) {
+                    $dstFsr = Join-Path $bDir $fsrDll.Name
+                    if ($fsrDll.FullName -ne $dstFsr) {
+                        Copy-Item -LiteralPath $fsrDll.FullName -Destination $dstFsr -Force
+                    }
+                }
+                $fsrCopied = $true
+                break
             }
         }
 
@@ -117,6 +139,10 @@ try {
             }
             New-Item -ItemType Directory -Path $srDst -Force | Out-Null
             Copy-Item -Path (Join-Path $srSrc "*") -Destination $srDst -Recurse -Force
+        }
+        $dxilCount = @(Get-ChildItem -LiteralPath $srDst -Filter "*.dxil" -File -ErrorAction SilentlyContinue).Count
+        if ($dxilCount -lt 1) {
+            throw "Missing compiled replacement shaders in $srDst"
         }
     }
 

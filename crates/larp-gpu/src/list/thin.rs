@@ -68,23 +68,42 @@ const MOST_THREADS: usize = 32;
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
 /// host device).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferMode {
+    Off,
+    On,
+    Auto,
+}
+
+fn resolve_defer_lists(asked: Option<&str>, is_nvidia: bool) -> DeferMode {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => DeferMode::Off,
+        Some("auto") => DeferMode::Auto,
+        Some(_) => DeferMode::On,
+        None if is_nvidia => DeferMode::Off,
+        None => DeferMode::On,
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS")
             .or_else(|_| std::env::var("KAIXABANK_DEFER_LISTS"))
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        let enabled = !matches!(asked.as_deref(), Some("0" | "off" | "false" | "no"));
-        if !enabled {
+            .ok();
+        let is_nvidia = crate::host::is_nvidia_adapter();
+        let mode = resolve_defer_lists(asked.as_deref(), is_nvidia);
+        if mode == DeferMode::Off {
+            if asked.is_none() && is_nvidia {
+                tracing::info!("deferred lists: off by default on NVIDIA (set LARP_DEFER_LISTS=1 to enable)");
+            }
             return false;
         }
         if crate::host::host().is_none() {
             tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
             return false;
         }
-        let _ = AUTO.set(auto);
+        let _ = AUTO.set(mode == DeferMode::Auto);
         start();
         true
     })
@@ -2593,5 +2612,15 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn defer_lists_defaults_off_only_for_nvidia() {
+        use crate::list::thin::{DeferMode, resolve_defer_lists};
+        assert_eq!(resolve_defer_lists(None, false), DeferMode::On);
+        assert_eq!(resolve_defer_lists(None, true), DeferMode::Off);
+        assert_eq!(resolve_defer_lists(Some("1"), true), DeferMode::On);
+        assert_eq!(resolve_defer_lists(Some("auto"), true), DeferMode::Auto);
+        assert_eq!(resolve_defer_lists(Some("0"), false), DeferMode::Off);
     }
 }
