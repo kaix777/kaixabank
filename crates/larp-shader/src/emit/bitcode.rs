@@ -8,9 +8,14 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod d2;
+mod load_vec;
 pub mod opt;
+mod mesh_fold;
 mod pairs;
 mod uniform;
+mod uniform_analysis;
+mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -127,6 +132,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -306,6 +312,28 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// Mandatory RDNA 4 workaround: emit LLVM 3.7 fast-math (`0x1f`) on safe f32 ops.
     fast_fp: bool,
+    /// Whether this module is a pixel shader (`early_depth_recover`, compute-only gating).
+    pub(crate) pixel: bool,
+    /// Whether exact mesh vertex/primitive counts were emitted live (`meshexact`).
+    pub(crate) exact_mesh_counts: bool,
+    /// Whether host wave32 lane pairing (`pair_lanes`) is enabled.
+    pub(crate) lane_pairs: bool,
+    /// Legacy mul sites eligible for `W14-FINITE-LEGACY-MUL`.
+    pub(crate) legacy_mul_sites: crate::det::HashSet<u32>,
+    /// `Bin::Add` instruction ids emitted by console `v_mad_legacy_f32` / `v_mac_legacy_f32`.
+    pub(crate) legacy_mad_sites: Vec<(u32, u32)>,
+    /// `Select` instruction ids emitted by `Lower::legacy_mul` eligible for FLM3 guard removal.
+    legacy_mul_guards: Vec<u32>,
+    /// `Bin::Add` instruction ids eligible for post-guard `FMad` fusion in `fuse_fmad_candidates`.
+    fmad_candidates: Vec<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `strip_bounded_loop_guards`.
+    loop_limit_guards: Vec<u32>,
+    /// Whether single-trip byte-loop optimization is permitted (`bounded_loops`).
+    allow_byte_loop: bool,
+    /// Before CSE, direct `SLOT_TABLES` projections keyed by original base and byte displacement.
+    table_words: Vec<(usize, V, u32, V)>,
+    /// Cached uniform-analysis solutions keyed by structural image.
+    uniform_solutions: uniform_analysis::UniformityCache,
 }
 
 impl Module {
@@ -429,6 +457,11 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    #[allow(dead_code)]
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -462,6 +495,75 @@ impl Module {
     /// Number of instructions emitted so far.
     pub(super) fn inst_count(&self) -> usize {
         self.insts.len()
+    }
+
+    /// The IEEE 754 bit pattern of an f32 constant; `None` for anything else.
+    #[allow(dead_code)]
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE 754 bit pattern of an f16 constant; `None` for anything else.
+    #[allow(dead_code)]
+    pub fn half_bits(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_legacy_mad_site(&mut self, add: V, prod: V) {
+        let V::Inst(add_i) = add else { return };
+        let V::Inst(mut prod_i) = prod else { return };
+        for _ in 0..4 {
+            match self.insts[prod_i as usize].op {
+                Op::Bin(Bin::Mul, _, _) => {
+                    self.legacy_mad_sites.push((add_i, prod_i));
+                    return;
+                }
+                Op::Select(_, a, b) => {
+                    if let V::Inst(bi) = b
+                        && matches!(self.insts[bi as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = bi;
+                    } else if let V::Inst(ai) = a
+                        && matches!(self.insts[ai as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = ai;
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
     }
 
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
@@ -602,6 +704,10 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -734,6 +840,25 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    // Move the outgoing edges along with the suffix, preserving successor phis.
+    pub(super) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -1041,6 +1166,10 @@ impl Module {
         self.fast_fp = on;
     }
 
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
     fn f32_value(&self, v: V) -> Option<f32> {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
@@ -1272,6 +1401,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

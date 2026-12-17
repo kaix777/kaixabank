@@ -155,6 +155,36 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
     (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`LARP_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]).
+pub mod mesh_report_cell {
+    pub const GROUPS: u32 = 0;
+    pub const VERTICES: u32 = 1;
+    pub const VERTICES_DECLARED: u32 = 2;
+    pub const PRIMITIVES: u32 = 3;
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    pub const OVER_MAX: u32 = 5;
+    pub const UNEQUAL: u32 = 6;
+    pub const CUT_PRIMITIVES: u32 = 7;
+    pub const CUT_VERTICES: u32 = 8;
+    pub const CUT_INDICES: u32 = 9;
+    pub const FALLBACK_GROUPS: u32 = 10;
+    #[allow(dead_code)]
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: two past [`heap_view_slot`].
+pub fn mesh_report_slot() -> u32 {
+    heap_view_slot() + 2
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -324,6 +354,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Quad-masked pixel shader variant (`lower::QUAD_MASK`): injects `discard`.
+    pub quad_mask: bool,
     /// Every UAV heap handle is globally coherent (`LARP_COHERENT_VIEWS=1`).
     pub coherent_views: bool,
     /// This module emits the SM 6.10 native triangle-position ray query intrinsic.
@@ -335,6 +367,7 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    pub(crate) clamped: crate::det::HashSet<V>,
     main: V,
     pub entry: usize,
 }
@@ -375,6 +408,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.set_pixel(pixel);
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -417,12 +451,14 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            quad_mask: false,
             coherent_views: false,
             triangle_positions_6_10: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            clamped: Default::default(),
             main,
             entry,
         }
@@ -433,12 +469,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -447,6 +490,7 @@ impl Shader {
             None
         };
         self.m.pair_lanes(counter)?;
+        self.m.lane_pairs = true;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
@@ -498,7 +542,10 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && !(most >= 0x7fff_ffc0 && self.clamped.contains(&args[at]))
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -690,6 +737,16 @@ impl Shader {
         self.annotate(block, h, 14 | cmp, 0)
     }
 
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable raw buffer.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
@@ -809,6 +866,7 @@ impl Shader {
     /// target, no depth or stencil and stores nothing.
     pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
         use super::bitcode::{Bin, Cast, pred};
+        self.quad_mask = true;
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
@@ -828,6 +886,53 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// `W14-MESH-WORKGROUP-FOLD` + `W14-MESH-WORKGROUP-FOLD-V2`:
+    /// on Wave32 hosts, folds a 64/96/128-lane mesh shader whose lanes never interact
+    /// into a single 32-lane warp looping `threads / 32` times, then hoists every-iteration
+    /// lane-free reads into block 0.
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        if passes & super::bitcode::opt::FOLD == 0
+            || !super::w14_mesh_workgroup_fold_enabled()
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        if let Some((preheader, header, latch)) = self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32) {
+            if super::w14_mesh_workgroup_fold_v2_enabled() {
+                self.m.hoist_folded_mesh_reads_at(preheader, header, latch);
+            }
+            if super::mesh_fold_dyn() {
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    self.m.optimise_cleanup(post);
+                }
+            }
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         self.m.set_fast_fp(super::rdna4_fast_fp());
@@ -841,15 +946,62 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::bitcode::opt::passes_for(super::shader_opt(), compute);
+        let mut passes = super::bitcode::opt::passes_for(super::shader_opt(), compute);
         if passes != 0 {
+            if super::shader_d2() {
+                passes |= super::bitcode::opt::D2;
+            }
             let branches = super::bitcode::opt::AmdBranches::for_shader(
                 super::lower::host_is_amd(),
                 super::by_hash::current_hash(),
             );
-            self.m.optimise_with_branches(passes, branches);
+            if passes & super::bitcode::opt::LOADS != 0
+                && super::w4_table_span()
+                && !self.m.lane_pairs
+            {
+                let _ = self.m.join_table_words();
+            }
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: compute && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with_ctx(passes, &ctx, branches);
+            // Compute-only fast-skip branch recovery around heavy private material cones.
+            // Strictly forbidden on pixel stages so derivatives / quad helper lanes stay intact.
+            if compute && !self.pixel && self.mesh.is_none() && self.geometry.is_none() {
+                self.m.guard_material_work();
+            }
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::FOLD != 0
+                && super::mesh_guard_merge()
+                && self.m.merge_mesh_guards()
+            {
+                let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+                self.m.optimise_cleanup(cleanup);
+            }
+            let exact = self.m.exact_mesh_counts
+                && !self.m.lane_pairs
+                && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+                && passes & super::bitcode::opt::FOLD != 0;
+            let mesh_folded = self.try_fold_mesh_wave32(passes);
+            if exact
+                && !mesh_folded
+                && self.threads == Some([128, 1, 1])
+                && self.lds_dwords == 0
+                && super::mesh_early_counts()
+                && self.m.early_mesh_counts()
+            {
+                let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+                self.m.optimise_cleanup(cleanup);
+            }
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -860,6 +1012,12 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         let mut resources = None;
@@ -1273,6 +1431,16 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// Whether a clean pixel shader can recover `ForceEarlyDepthStencil`.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1321,6 +1489,11 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+pub(crate) fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_EARLY_DEPTH_RECOVER"))
 }
 
 #[cfg(test)]
@@ -1394,6 +1567,87 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
+        let check = |pixel: bool, quad_mask: bool, configure: fn(&mut Shader, usize), extra_kind: Option<u8>| -> bool {
+            let mut s = Shader::new(pixel);
+            s.quad_mask = quad_mask;
+            let b = s.entry;
+            if pixel {
+                s.outputs.push(SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 0,
+                    cols: 4,
+                    row: Some(0),
+                    col: 0,
+                    interp: 0,
+                    comp: 3,
+                    usage: 0b1111,
+                    half: false,
+                });
+                if let Some(kind) = extra_kind {
+                    s.outputs.push(SigElement {
+                        name: "SV_Depth".into(),
+                        index: 0,
+                        kind,
+                        cols: 1,
+                        row: Some(1),
+                        col: 0,
+                        interp: 0,
+                        comp: 3,
+                        usage: 0b0001,
+                        half: false,
+                    });
+                }
+            } else {
+                s.threads = Some([64, 1, 1]);
+            }
+            configure(&mut s, b);
+            s.m.terminate(b, Term::Ret);
+            let used = s.m.usage();
+            let recovered = s.can_recover_early_depth(&used);
+            let dxbc = s.finish();
+            assert_eq!(&dxbc[..4], b"DXBC");
+            recovered
+        };
+
+        assert!(check(true, false, |_, _| {}, None));
+        assert!(!check(false, false, |_, _| {}, None));
+        assert!(!check(true, true, |_, _| {}, None));
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let cond = s.m.bool(true);
+                let voidt = s.t.void;
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[cond]);
+            },
+            None,
+        ));
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let h = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let four = s.m.i32(4);
+                let voidt = s.t.void;
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero, undef, zero, zero, zero, zero, mask, four]);
+            },
+            None,
+        ));
+        let rov_s = Shader::new(true);
+        let mut rov_used = rov_s.m.usage();
+        rov_used.rovs = true;
+        assert!(!rov_s.can_recover_early_depth(&rov_used));
+        for kind in [14u8, 17, 18, 19, 20] {
+            assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
+        }
     }
 }
 

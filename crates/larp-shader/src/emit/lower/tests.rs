@@ -441,14 +441,17 @@ mod int_image_load_tests {
         assert_eq!(super::super::resolve_host_float_bits(0b1111, false, true), 0b1101);
         assert_eq!(super::super::resolve_host_float_bits(0b1111, true, false), 0b1111);
 
-        // v_mul_legacy_f32 v0, v1, v2
+        // v_mul_legacy_f32 v0, v1, v2 (run under sound FLM mode so FLM3 doesn't pre-elide the guard)
         let mul_body = [vop2(0x07, 0, 2, 256 + 1)];
         let prev = super::super::set_test_host_float_bits(Some(0));
-        let base = emit_image_load_cs(&mul_body);
-        super::super::set_test_host_float_bits(Some(0b1101));
-        let amd = emit_image_load_cs(&mul_body);
-        super::super::set_test_host_float_bits(Some(0b1111));
-        let nv = emit_image_load_cs(&mul_body);
+        let (base, amd, nv) = crate::emit::with_flm_fmad(true, || {
+            let base = emit_image_load_cs(&mul_body);
+            super::super::set_test_host_float_bits(Some(0b1101));
+            let amd = emit_image_load_cs(&mul_body);
+            super::super::set_test_host_float_bits(Some(0b1111));
+            let nv = emit_image_load_cs(&mul_body);
+            (base, amd, nv)
+        });
         super::super::set_test_host_float_bits(prev);
 
         assert_ne!(base, amd, "AMD default HOST_FLOAT (0b1101) must emit single-compare legacy_mul");

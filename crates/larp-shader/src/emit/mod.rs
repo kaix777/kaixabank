@@ -108,6 +108,7 @@ mod f16native;
 pub mod host;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -125,6 +126,9 @@ pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
     program_lines as f16_native_program_lines, summary as f16_native_summary,
 };
+pub use meshexact::{
+    MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary,
+};
 pub use sampler::StaticSampler;
 pub use lower::{
     amd_widen, bvh_fences_enabled, coherent_views_enabled, heap_first_lane,
@@ -139,6 +143,249 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+thread_local! {
+    static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W14_MESH_WORKGROUP_FOLD` (default on): folds 64/96/128-lane pure mesh shaders
+/// into a single 32-lane wave loop on Wave32 hosts.
+pub fn w14_mesh_workgroup_fold_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W14_MESH_WORKGROUP_FOLD"))
+}
+
+pub fn with_w14_mesh_workgroup_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_MESH_FOLD_OVR, Some(on), f)
+}
+
+/// `LARP_W14_MESH_WORKGROUP_FOLD_V2` (default on): uniform-budgeted read hoisting
+/// for Wave32-folded mesh shaders.
+pub fn w14_mesh_workgroup_fold_v2_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_V2_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W14_MESH_WORKGROUP_FOLD_V2"))
+}
+
+pub fn with_w14_mesh_workgroup_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_MESH_FOLD_V2_OVR, Some(on), f)
+}
+
+/// `LARP_E3_MESH_FOLD_DYN` (default on): dynamic-count uniform-prologue mesh fold.
+pub fn mesh_fold_dyn() -> bool {
+    if let Some(v) = E3_MESH_FOLD_DYN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_E3_MESH_FOLD_DYN"))
+}
+
+pub fn with_e3_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_MESH_FOLD_DYN_OVR, Some(on), f)
+}
+
+/// `LARP_MESH_GUARD_MERGE` (opt-in `=1` on NVIDIA Wave32): merges consecutive identical mesh guards.
+pub(crate) fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_MESH_GUARD_MERGE")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
+
+/// `LARP_W4_EARLY_COUNTS` (opt-in `=1` on NVIDIA Wave32): hoists exact mesh counts earlier.
+pub(crate) fn mesh_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_W4_EARLY_COUNTS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
+
+thread_local! {
+    static FLM_FMAD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LEGACY_MUL_ZERO_SIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_FINITE_LEGACY_MUL_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_FMAD_CONTRACT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOAD_VECTORIZE_ALIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_LOAD_VEC_WIDE_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_UNIFORM_VIEWID_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W32_PRESSURE_HOIST_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SHADER_D2` (default on; `0` disables): runs exact D2 lifting passes.
+pub fn shader_d2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_SHADER_D2"))
+}
+
+/// `LARP_BOUNDED_LOOPS` (default on; `0` disables): strips provably bounded `LOOP_LIMIT` guards.
+pub fn bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_BOUNDED_LOOPS"))
+}
+
+/// `LARP_W14_FINITE_LEGACY_MUL` (opt-in `=1`; default off so proven `LARP_FLM3` runs).
+pub fn w14_finite_legacy_mul_enabled() -> bool {
+    if let Some(v) = W14_FINITE_LEGACY_MUL_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_W14_FINITE_LEGACY_MUL")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_w14_finite_legacy_mul<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_FINITE_LEGACY_MUL_OVR, Some(on), f)
+}
+
+/// `LARP_FLM3` (default on unless `LARP_W14_FINITE_LEGACY_MUL` is enabled or `=0`).
+pub fn flm3_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| {
+        std::env::var("LARP_FLM3")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+    }) {
+        Some(v) => v,
+        None => !w14_finite_legacy_mul_enabled(),
+    }
+}
+
+/// `LARP_FLM_FMAD` (opt-in `=1`, default off): strict sound-mode guard stripping.
+pub fn flm_fmad_enabled() -> bool {
+    if let Some(v) = FLM_FMAD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FLM_FMAD")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_flm_fmad<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FLM_FMAD_OVR, Some(on), f)
+}
+
+/// `LARP_LEGACY_MUL_ZERO_SIGN` (opt-in `=1`, default off): preserves +0 for zero factors.
+pub fn legacy_mul_zero_sign_enabled() -> bool {
+    if let Some(v) = LEGACY_MUL_ZERO_SIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LEGACY_MUL_ZERO_SIGN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_legacy_mul_zero_sign<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LEGACY_MUL_ZERO_SIGN_OVR, Some(on), f)
+}
+
+/// `LARP_E3_FMAD_CONTRACT` (default on; `0` disables): contracts legacy muls with ads.
+pub fn e3_fmad_contract_enabled() -> bool {
+    if let Some(v) = E3_FMAD_CONTRACT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_E3_FMAD_CONTRACT"))
+}
+
+pub fn with_e3_fmad_contract<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_FMAD_CONTRACT_OVR, Some(on), f)
+}
+
+/// `LARP_LOAD_VECTORIZE_ALIGN` (default on; `0` disables): proven raw buffer load vectorization & alignment.
+pub fn load_vectorize_align_enabled() -> bool {
+    if let Some(v) = LOAD_VECTORIZE_ALIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_LOAD_VECTORIZE_ALIGN"))
+}
+
+pub fn with_load_vectorize_align<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LOAD_VECTORIZE_ALIGN_OVR, Some(on), f)
+}
+
+/// `LARP_E3_LOAD_VEC_WIDE` (opt-in `=1`, default off): widens rawBufferLoad.i32 coalescing & heap shift guards.
+pub fn e3_load_vec_wide_enabled() -> bool {
+    if let Some(v) = E3_LOAD_VEC_WIDE_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_E3_LOAD_VEC_WIDE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+#[allow(dead_code)]
+pub fn with_e3_load_vec_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_LOAD_VEC_WIDE_OVR, Some(on), f)
+}
+
+/// `LARP_E3_UNIFORM_VIEWID` (opt-in `=1`, default off): host table uniformity assumptions.
+pub fn e3_uniform_viewid_enabled() -> bool {
+    if let Some(v) = E3_UNIFORM_VIEWID_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_E3_UNIFORM_VIEWID")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_e3_uniform_viewid<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_UNIFORM_VIEWID_OVR, Some(on), f)
+}
+
+/// `LARP_W32_PRESSURE_HOIST` (default on; `0` disables): pressure-budgeted D2 deschoist.
+pub fn w32_pressure_hoist_enabled() -> bool {
+    if let Some(v) = W32_PRESSURE_HOIST_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W32_PRESSURE_HOIST"))
+}
+
+pub fn with_w32_pressure_hoist<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W32_PRESSURE_HOIST_OVR, Some(on), f)
+}
+
+/// `LARP_W4_TABLE_SPAN` (opt-in `=1` on NVIDIA Wave32): merges direct `SLOT_TABLES` word projections.
+pub(crate) fn w4_table_span() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_W4_TABLE_SPAN")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
 
 /// Mandatory RDNA 4 (`RX 9000`: `0x7550`/`0x7590`) workaround: strict IEEE float math on
 /// RDNA 4 hangs the device on the first world frame in `Gather_Classified_0` (`c7feccae4e01e454`)
@@ -1222,7 +1469,7 @@ fn widen_with(
 /// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
-fn corner_index_mask() -> u32 {
+pub(super) fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
         0x1FF
@@ -1245,7 +1492,8 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads). A single console wave may also use group memory, since both lanes
+/// of each pair access it in console instruction order within one host wave.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

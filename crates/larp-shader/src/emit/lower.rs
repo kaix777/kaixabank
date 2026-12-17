@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
+use super::meshexact::MeshExact;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -36,6 +37,8 @@ mod perm;
 
 #[path = "lower/tail.rs"]
 mod tail;
+#[path = "meshcounts.rs"]
+mod meshcounts;
 #[cfg(test)]
 #[path = "lower/tests.rs"]
 mod tests;
@@ -88,6 +91,10 @@ pub(crate) struct Lowered {
     pub wave_size: Option<u32>,
     /// `LARP_F16_NATIVE` set: the 16-bit float narrowings, by producing operation.
     pub f16_sites: super::f16native::Sites,
+    /// `LARP_MESH_EXACT`: mesh count classification (`"exact"` or rejection reason).
+    pub mesh_class: Option<&'static str>,
+    /// `LARP_MESH_EXACT=verify`: output shape recorded alongside `mesh_class`.
+    pub mesh_shape: Option<super::meshexact::Shape>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -124,7 +131,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
-            Ok(l) => return Ok(l),
+            Ok(l) => {
+                meshcounts::settled(parts, &l);
+                return Ok(l);
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -579,6 +589,15 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// `LARP_MESH_EXACT`: configured mode and per-program plan / counts.
+    mesh_mode: MeshExact,
+    mesh_plan: Option<super::meshexact::Plan>,
+    mesh_class: Option<&'static str>,
+    mesh_counts: Option<(V, V)>,
+    mesh_report: Option<(V, V)>,
+    mesh_shape: super::meshexact::Shape,
+    mesh_call: Option<usize>,
+    mesh_writes: Vec<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -2508,6 +2527,22 @@ pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn env_switch_on(name: &str) -> bool {
+    env_switch_value(std::env::var(name).ok().as_deref())
+}
+
+/// [`env_switch_on`] of a variable's value (`None`: not set).
+pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(s) => !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -3018,6 +3053,7 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
@@ -3245,7 +3281,19 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_plan = Some(plan);
+                        mesh_class = Some("exact");
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3378,6 +3426,14 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_mode,
+            mesh_plan,
+            mesh_class,
+            mesh_counts: None,
+            mesh_report: None,
+            mesh_shape: Default::default(),
+            mesh_call: None,
+            mesh_writes: Vec::new(),
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4129,9 +4185,13 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        let mesh_shape = self.mesh_shape_now();
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
         }
@@ -4191,6 +4251,8 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
             f16_sites: std::mem::take(&mut self.f16_sites),
+            mesh_class: self.mesh_class,
+            mesh_shape,
         })
     }
 
@@ -5838,6 +5900,20 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        let strict = super::legacy_mul_zero_sign_enabled();
+        let sound = super::flm_fmad_enabled();
+        let tag_mul = |s: &mut Shader, sel: V| {
+            if super::flm3_enabled() {
+                s.m.mark_legacy_mul_guard(sel);
+            }
+            if super::w14_finite_legacy_mul_enabled()
+                && (super::shader_opt() & super::bitcode::opt::FOLD != 0)
+                && let V::Inst(i) = sel
+            {
+                s.m.legacy_mul_sites.insert(i);
+            }
+            sel
+        };
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
         // factor, only the other one's compare is left. Finite factors are not enough
         // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
@@ -5852,7 +5928,19 @@ impl<'a> Lower<'a> {
             };
             if let Some(asked) = asked {
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
+                let sel = self.s.m.select(c, z, zero, m);
+                return tag_mul(&mut self.s, sel);
+            }
+        }
+        // FLM3 compile-time finite/nonzero pruning before emitting FMin/two-compare guard.
+        if super::flm3_enabled() && !strict && !sound {
+            let fa = !self.s.m.may_produce_nonfinite(a, 64, None);
+            let fb = !self.s.m.may_produce_nonfinite(b, 64, None);
+            if (fa && fb)
+                || (fa && self.s.m.is_nonzero_float(a, 6, None))
+                || (fb && self.s.m.is_nonzero_float(b, 6, None))
+            {
+                return m;
             }
         }
         // One compare for both: the smaller magnitude is zero where either is. `FMin`
@@ -5861,12 +5949,14 @@ impl<'a> Lower<'a> {
             let (a, b) = (self.unary(6, a), self.unary(6, b));
             let least = self.binary(36, a, b);
             let z = self.s.m.cmp(c, pred::OEQ, least, zero);
-            return self.s.m.select(c, z, zero, m);
+            let sel = self.s.m.select(c, z, zero, m);
+            return tag_mul(&mut self.s, sel);
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let sel = self.s.m.select(c, z, zero, m);
+        tag_mul(&mut self.s, sel)
     }
 
     // ---- lane booleans ----
@@ -6945,6 +7035,11 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        // `LARP_MESH_EXACT=1` with a plan: the call and the culls go at the
+        // plan's block exit, with the program's own counts (`mesh_counts_at`).
+        if self.mesh_exact_live() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6953,6 +7048,21 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_counted(e);
+        self.mesh_pre_cull(mesh, p, false);
+        if self.mesh_mode.counts() && self.mesh_plan.is_none() {
+            self.mesh_fallback_group();
+        }
+        Ok(())
+    }
+
+    /// Mesh: the culls of every primitive of the declared count before any
+    /// lane exports its own, in the current block; under `index < p` where
+    /// lanes reach past `p` (or, with `always`, everywhere: `p` the
+    /// program's own count).
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6968,7 +7078,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6981,7 +7091,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10739,17 +10848,23 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
-        let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
-        addr = self.s.m.bin(c, Bin::Add, addr, k);
+        let base_addr = self.i32_of(base)?;
+        let displacement = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let k = self.s.m.i32(displacement);
+        let mut addr = self.s.m.bin(c, Bin::Add, base_addr, k);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler))
+        let slot = self.heap_slot(root, addr, sampler);
+        if root == RootType::Table
+            && !sampler
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && super::w4_table_span()
+        {
+            self.s.m.note_table_word(c, base_addr, displacement, slot);
+        }
+        Ok(slot)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -11394,19 +11509,27 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let r = self.s.m.bin(c, Bin::Add, m, acc);
+                        self.s.m.mark_legacy_mad_site(r, m);
+                        self.s.m.mark_fmad_candidate(r);
+                        r
                     }
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
+                let legacy = name == "v_mad_legacy_f32";
+                let m = if legacy {
                     self.legacy_mul(inst, a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if legacy {
+                    self.s.m.mark_legacy_mad_site(r, m);
+                    self.s.m.mark_fmad_candidate(r);
+                }
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

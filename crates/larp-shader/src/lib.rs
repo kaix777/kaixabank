@@ -26,6 +26,25 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// Restores a thread-local translation override on unwind as well as normal return.
+pub(crate) fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -55,12 +74,25 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/load_vec.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/coalesce_rq.rs"),
+        include_str!("emit/bitcode/opt/finite_legacy_mul.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
+        include_str!("emit/bitcode/opt/narrow_selects.rs"),
         include_str!("emit/bitcode/opt/tails.rs"),
         include_str!("emit/bitcode/opt/values.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/uniform.rs"),
+        include_str!("emit/bitcode/uniform_analysis.rs"),
+        include_str!("emit/bitcode/uniformity.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -69,7 +101,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/perm.rs"),
+        include_str!("emit/lower/tail.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),
@@ -103,22 +139,45 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_AMD_FAST_FP",
     "LARP_AMD_WIDEN",
+    "LARP_BOUNDED_LOOPS",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
+    "LARP_E3_FMAD_CONTRACT",
+    "LARP_E3_LOAD_VEC_WIDE",
+    "LARP_E3_MESH_FOLD_DYN",
+    "LARP_E3_UNIFORM_VIEWID",
+    "LARP_EARLY_DEPTH_RECOVER",
+    "LARP_FLM3",
+    "LARP_FLM_FMAD",
     "LARP_HOST_FLOAT",
     "LARP_JOIN_EDGES",
+    "LARP_LEGACY_MUL_ZERO_SIGN",
+    "LARP_LIGHTING_GATES",
+    "LARP_LOAD_VECTORIZE_ALIGN",
     "LARP_LOOP_EXIT",
+    "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_EXACT",
+    "LARP_MESH_GUARD_MERGE",
     "LARP_NATIVE_BFE",
     "LARP_NATIVE_HALF",
     "LARP_PACKED_SHIFT",
     "LARP_RAY_GUARD",
     "LARP_RT_TMIN",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TILED_SHADOWS",
     "LARP_TILE_ALLOC_PATCH",
     "LARP_TILE_BALANCE_CLAMP",
     "LARP_UNIFORM_LOADS",
+    "LARP_W14_FINITE_LEGACY_MUL",
+    "LARP_W14_MESH_WORKGROUP_FOLD",
+    "LARP_W14_MESH_WORKGROUP_FOLD_V2",
+    "LARP_W32_PRESSURE_HOIST",
+    "LARP_W4_EARLY_COUNTS",
+    "LARP_W4_TABLE_SPAN",
+    "LARP_WAVE_FAST_SKIP",
+    "LARP_WAVE_UNIFORM_OPT",
 ];

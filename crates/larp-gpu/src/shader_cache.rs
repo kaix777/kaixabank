@@ -110,6 +110,21 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::uniform_loads()),
             u8::from(larp_shader::emit::native_bfe()),
             u8::from(larp_shader::emit::packed_shifts()),
+            u8::from(larp_shader::emit::shader_d2()),
+            u8::from(larp_shader::emit::bounded_loops_enabled()),
+            u8::from(larp_shader::emit::flm3_enabled()),
+            u8::from(larp_shader::emit::flm_fmad_enabled()),
+            u8::from(larp_shader::emit::legacy_mul_zero_sign_enabled()),
+            u8::from(larp_shader::emit::w14_finite_legacy_mul_enabled()),
+            u8::from(larp_shader::emit::e3_fmad_contract_enabled()),
+            u8::from(larp_shader::emit::load_vectorize_align_enabled()),
+            u8::from(larp_shader::emit::e3_load_vec_wide_enabled()),
+            u8::from(larp_shader::emit::e3_uniform_viewid_enabled()),
+            u8::from(larp_shader::emit::w32_pressure_hoist_enabled()),
+            u8::from(larp_shader::emit::w14_mesh_workgroup_fold_enabled()),
+            u8::from(larp_shader::emit::w14_mesh_workgroup_fold_v2_enabled()),
+            u8::from(larp_shader::emit::mesh_fold_dyn()),
+            larp_shader::emit::mesh_exact() as u8,
         ]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
