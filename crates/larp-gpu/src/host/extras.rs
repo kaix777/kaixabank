@@ -7,6 +7,17 @@ use windows::core::Interface;
 use super::{ADAPTER_VENDOR_AMD, Host, MADE, Pool, fail, is_amd_adapter, keep_small, note_buffer, on_wine, retire};
 
 impl Host {
+    /// `LARP_SWEEP_SETTLE=1`: settle all flights every 5 s before sweeping when
+    /// running behind flights (off by default to avoid periodic frame-pacing stalls).
+    pub(super) fn sweep_settle() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_SWEEP_SETTLE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+        })
+    }
+
     /// Whether to coalesce multi-run copy-queue work into a single list using
     /// `ID3D12GraphicsCommandList7::Barrier` (`LARP_COPY_ENHANCED_BARRIER`).
     /// Off by default on native Windows AMD (`amdxc64.dll` can hang `0x887A0006`

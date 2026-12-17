@@ -44,10 +44,10 @@
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
-    ".globl larp_read_in_place",
-    ".def larp_read_in_place; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place",
-    "larp_read_in_place:",
+    ".globl vx_copy_movsb",
+    ".def vx_copy_movsb; .scl 2; .type 32; .endef",
+    ".seh_proc vx_copy_movsb",
+    "vx_copy_movsb:",
     "push rdi",
     ".seh_pushreg rdi",
     "push rsi",
@@ -56,15 +56,109 @@ std::arch::global_asm!(
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
-    ".globl larp_read_in_place_at",
-    "larp_read_in_place_at:",
+    ".globl vx_copy_movsb_from",
+    "vx_copy_movsb_from:",
     "rep movsb",
+    ".globl vx_copy_movsb_to",
+    "vx_copy_movsb_to:",
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
     "ret",
-    ".globl larp_read_in_place_fault",
-    "larp_read_in_place_fault:",
+    ".globl vx_copy_movsb_fault",
+    "vx_copy_movsb_fault:",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl vx_copy_avx",
+    ".def vx_copy_avx; .scl 2; .type 32; .endef",
+    ".seh_proc vx_copy_avx",
+    "vx_copy_avx:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    ".globl vx_copy_avx_from",
+    "vx_copy_avx_from:",
+    "cmp rcx, 128",
+    "jb 3f",
+    ".p2align 4",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "cmp rcx, 128",
+    "jae 2b",
+    "3:",
+    "cmp rcx, 32",
+    "jb 4f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "jmp 3b",
+    // Under 32 bytes left: two moves that overlap in the middle, of the largest size that fits.
+    "4:",
+    "cmp rcx, 16",
+    "jb 5f",
+    "vmovdqu xmm0, xmmword ptr [rsi]",
+    "vmovdqu xmm1, xmmword ptr [rsi + rcx - 16]",
+    "vmovdqu xmmword ptr [rdi], xmm0",
+    "vmovdqu xmmword ptr [rdi + rcx - 16], xmm1",
+    "jmp 9f",
+    "5:",
+    "cmp rcx, 8",
+    "jb 6f",
+    "mov rax, qword ptr [rsi]",
+    "mov rdx, qword ptr [rsi + rcx - 8]",
+    "mov qword ptr [rdi], rax",
+    "mov qword ptr [rdi + rcx - 8], rdx",
+    "jmp 9f",
+    "6:",
+    "cmp rcx, 4",
+    "jb 7f",
+    "mov eax, dword ptr [rsi]",
+    "mov edx, dword ptr [rsi + rcx - 4]",
+    "mov dword ptr [rdi], eax",
+    "mov dword ptr [rdi + rcx - 4], edx",
+    "jmp 9f",
+    "7:",
+    "test rcx, rcx",
+    "jz 9f",
+    "8:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 8b",
+    "9:",
+    ".globl vx_copy_avx_to",
+    "vx_copy_avx_to:",
+    "vzeroupper",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl vx_copy_avx_fault",
+    "vx_copy_avx_fault:",
+    "vzeroupper",
     "mov eax, 1",
     "pop rsi",
     "pop rdi",
@@ -74,12 +168,46 @@ std::arch::global_asm!(
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
-    fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
-    static larp_read_in_place_at: u8;
-    static larp_read_in_place_fault: u8;
+    fn vx_copy_movsb(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn vx_copy_avx(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static vx_copy_movsb_from: u8;
+    static vx_copy_movsb_to: u8;
+    static vx_copy_movsb_fault: u8;
+    static vx_copy_avx_from: u8;
+    static vx_copy_avx_to: u8;
+    static vx_copy_avx_fault: u8;
+}
+
+/// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page faulted reading (part of
+/// `dst` may be written). Uses the 32-byte AVX routine where the processor has AVX, else `rep movsb`.
+#[cfg(target_arch = "x86_64")]
+unsafe fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    static AVX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: the caller's: `dst` holds `len` bytes of ours, `src` is expected readable.
+    unsafe {
+        if *AVX.get_or_init(|| std::arch::is_x86_feature_detected!("avx")) {
+            vx_copy_avx(dst, src, len)
+        } else {
+            vx_copy_movsb(dst, src, len)
+        }
+    }
+}
+
+/// Where a fault at `rip` goes on: the failure return of the copy routine whose source
+/// reads hold `rip`, or `None` for a fault that is not ours.
+#[cfg(target_arch = "x86_64")]
+fn fault_return(rip: usize) -> Option<usize> {
+    let a = |s: &u8| std::ptr::from_ref(s) as usize;
+    // SAFETY: only the statics' addresses are taken.
+    unsafe {
+        [
+            (a(&vx_copy_avx_from), a(&vx_copy_avx_to), a(&vx_copy_avx_fault)),
+            (a(&vx_copy_movsb_from), a(&vx_copy_movsb_to), a(&vx_copy_movsb_fault)),
+        ]
+        .into_iter()
+        .find(|&(from, to, _)| (from..to).contains(&rip))
+        .map(|(_, _, fault)| fault)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,12 +226,12 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let Some(fault) = fault_return(context.Rip as usize) else {
                 return EXCEPTION_CONTINUE_SEARCH;
-            }
+            };
             // Not expected (the source is known readable, the destination
             // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+            context.Rip = fault as u64;
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
@@ -364,5 +492,59 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx_tests {
+    use super::*;
+
+    fn each_routine() -> Vec<(&'static str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> {
+        let mut r: Vec<(&'static str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> = vec![("movsb", vx_copy_movsb)];
+        if std::arch::is_x86_feature_detected!("avx") {
+            r.push(("avx", vx_copy_avx));
+        }
+        r
+    }
+
+    #[test]
+    fn every_length_and_alignment_copies_exactly() {
+        let src: Vec<u8> = (0..1200u32).map(|i| (i * 7 + 3) as u8).collect();
+        for (name, f) in each_routine() {
+            for s_off in 0..33 {
+                for d_off in [0usize, 1, 15, 16, 31] {
+                    for len in (0..300).chain([511, 512, 513, 1000]) {
+                        let mut dst = vec![0xEEu8; 1200 + 64];
+                        // SAFETY: both ranges lie inside their vectors.
+                        let r = unsafe { f(dst.as_mut_ptr().add(d_off), src.as_ptr().add(s_off), len) };
+                        assert_eq!(r, 0, "{name}");
+                        assert_eq!(&dst[d_off..d_off + len], &src[s_off..s_off + len], "{name} {s_off} {d_off} {len}");
+                        assert!(dst[..d_off].iter().all(|&b| b == 0xEE), "{name}: wrote before");
+                        assert!(dst[d_off + len..].iter().all(|&b| b == 0xEE), "{name}: wrote past");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_that_faults_is_a_failure_not_a_crash() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        install();
+        // SAFETY: two pages of our own; the second made unreadable.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert!(!base.is_null());
+            let mut old = 0;
+            assert!(windows_sys::Win32::System::Memory::VirtualProtect(base.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) != 0);
+            for (name, f) in each_routine() {
+                let mut dst = vec![0u8; 4096];
+                // From 1,000 bytes before the unreadable page, across it.
+                let r = f(dst.as_mut_ptr(), base.add(4096 - 1000), 3000);
+                assert_eq!(r, 1, "{name}");
+                assert_eq!(f(dst.as_mut_ptr(), base, 4096), 0, "{name}");
+            }
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 }
