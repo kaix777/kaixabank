@@ -43,6 +43,7 @@ pub mod settings;
 
 pub use host::HostPolicy;
 pub use larp_gpu::{is_amd_adapter as host_is_amd, is_nvidia_adapter as host_is_nvidia};
+pub use larp_gpu::{opt_fence_wait, wait_on_address};
 pub use modules::lifecycle::install_console_shutdown;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;

@@ -17,6 +17,8 @@ mod poolfull;
 mod run;
 mod shader;
 mod subrender;
+mod table_locks;
+mod title_code;
 mod translate;
 mod vehfree;
 mod vehlock;

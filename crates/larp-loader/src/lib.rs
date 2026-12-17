@@ -22,6 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod callhook;
+pub use iced_x86;
 mod console_insn;
 mod crash;
 mod detour;
