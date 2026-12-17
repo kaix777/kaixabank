@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -49,6 +50,7 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
@@ -71,6 +73,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/sites/derive.rs"),
+        include_str!("emit/sites/local.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tile_balance.rs"),
         include_str!("emit/validator.rs"),

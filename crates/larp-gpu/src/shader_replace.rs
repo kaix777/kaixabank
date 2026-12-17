@@ -157,6 +157,46 @@ type Loaded = VariantMap<File>;
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Loaded, String>> = OnceLock::new();
 
+/// Whether the host device supports SM 6.10 inline triangle-position queries.
+static TRIANGLE_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+/// Whether any loaded replacement reads the layer's triangle-positions pool.
+static POSITIONS_READ: OnceLock<bool> = OnceLock::new();
+
+/// Records whether the host device supports SM 6.10 triangle-position queries.
+pub(crate) fn set_triangle_positions(supported: bool) {
+    let set = *TRIANGLE_POSITIONS.get_or_init(|| supported);
+    tracing::info!(
+        supported = set,
+        "host device: shader model 6.10 (triangle corners from the structure)"
+    );
+}
+
+/// Whether the host device runs shader model 6.10 triangle-corner queries on
+/// BLAS acceleration structures (`set_triangle_positions`).
+pub(crate) fn triangle_positions() -> bool {
+    TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
+}
+
+/// Whether translated shaders or active replacements read the triangle positions pool.
+pub(crate) fn positions_read() -> bool {
+    if !triangle_positions() {
+        return true;
+    }
+    *POSITIONS_READ.get_or_init(|| {
+        let read = FOLDER
+            .get()
+            .and_then(|f| f.as_ref().ok())
+            .is_none_or(|loaded| {
+                select_variant(loaded, larp_shader::emit::view_heap_limit())
+                    .values()
+                    .any(|f| f.views.iter().any(|v| v.positions))
+            });
+        tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
+        read
+    })
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);

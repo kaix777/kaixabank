@@ -631,7 +631,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let sited = super::sites::feed(h, &mut f);
+    if sited {
+        any = true;
+        f.bool(super::sites::skip_procedural());
+        if super::sites::triangle_positions_6_10() && super::sites::has_extended_fields(h) {
+            f.u64(610);
+        }
+        if super::sites::committed_guard() {
+            f.u64(1);
+        }
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

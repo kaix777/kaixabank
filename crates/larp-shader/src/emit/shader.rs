@@ -323,6 +323,8 @@ pub(crate) struct Shader {
     pub ordered_views: bool,
     /// Every UAV heap handle is globally coherent (`LARP_COHERENT_VIEWS=1`).
     pub coherent_views: bool,
+    /// This module emits the SM 6.10 native triangle-position ray query intrinsic.
+    pub(super) triangle_positions_6_10: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -413,6 +415,7 @@ impl Shader {
             flags: 0,
             ordered_views: false,
             coherent_views: false,
+            triangle_positions_6_10: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -622,6 +625,13 @@ impl Shader {
         let h = self.annotate(block, h, 16, 0);
         self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The acceleration structure in a directly indexed descriptor heap slot.
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V) -> V {
+        let h = self.heap_handle(block, index, false, false, (16, 0));
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         h
     }
 
@@ -1121,9 +1131,16 @@ impl Shader {
             }
         }
         if let Some(n) = self.wave_size {
-            props.push(i32c(&mut self, 11));
-            let n = Some(i32c(&mut self, n));
-            props.push(self.m.md_node(vec![n]));
+            if self.triangle_positions_6_10 {
+                props.push(i32c(&mut self, 23));
+                let n = Some(i32c(&mut self, n));
+                let zero = Some(i32c(&mut self, 0));
+                props.push(self.m.md_node(vec![n, zero, zero]));
+            } else {
+                props.push(i32c(&mut self, 11));
+                let n = Some(i32c(&mut self, n));
+                props.push(self.m.md_node(vec![n]));
+            }
         }
         let props =
             (!props.is_empty()).then(|| self.m.md_node(props.into_iter().map(Some).collect()));
@@ -1138,7 +1155,9 @@ impl Shader {
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
+        let minor = if self.triangle_positions_6_10 { 10 } else { 6 };
+        let minor_md = i32c(&mut self, minor);
+        let version = self.m.md_node(vec![Some(one), Some(minor_md)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
@@ -1150,7 +1169,7 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        let sm = self.m.md_node(vec![Some(name), Some(six), Some(minor_md)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
@@ -1162,10 +1181,10 @@ impl Shader {
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        dxil.extend((kind << 16 | 0x60 | minor).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend((0x100 | minor).to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
@@ -1226,6 +1245,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            group_shared_bytes: self.triangle_positions_6_10.then(|| self.m.group_shared_bytes()),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

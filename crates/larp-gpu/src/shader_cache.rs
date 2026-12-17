@@ -69,6 +69,8 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        let _ = crate::host::host();
+        assert!(larp_shader::emit::sites::host_rt_initialized());
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -102,6 +104,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::classifier_uint()),
             u8::from(larp_shader::emit::rdna4_fast_fp()),
             u8::from(larp_shader::emit::ray_guard()),
+            u8::from(larp_shader::emit::sites::host_ray_queries()),
+            u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
         ]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());

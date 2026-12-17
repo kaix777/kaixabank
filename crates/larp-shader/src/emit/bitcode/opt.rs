@@ -1007,6 +1007,45 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                if self.funcs[f as usize].name != "dx.op.binary.i32" {
+                    return None;
+                }
+                let [op_v, a, b] = args.as_slice() else {
+                    return None;
+                };
+                let (op_v, a, b) = (*op_v, *a, *b);
+                let Some((32, op_code @ 37..=40)) = self.int_k(op_v) else {
+                    return None;
+                };
+                if a == b {
+                    return Some(a);
+                }
+                let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    let res = match op_code {
+                        37 => signed(32, x).max(signed(32, y)) as u32 as u64,
+                        38 => signed(32, x).min(signed(32, y)) as u32 as u64,
+                        39 => (x as u32).max(y as u32) as u64,
+                        _ => (x as u32).min(y as u32) as u64,
+                    };
+                    return Some(self.k(ty, 32, res));
+                }
+                if op_code == 40 {
+                    let (var, k) = match (ka, kb) {
+                        (None, Some(k)) => (a, k as u32),
+                        (Some(k), None) => (b, k as u32),
+                        _ => return None,
+                    };
+                    if k == 0 {
+                        return Some(self.i32(0));
+                    }
+                    if k == u32::MAX {
+                        return Some(var);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }

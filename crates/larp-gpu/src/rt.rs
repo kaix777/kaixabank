@@ -2818,15 +2818,40 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
 const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
 const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS` (0x100), required on
+/// BLAS prebuilds and builds whenever SM 6.10 shaders query triangle object positions.
+const ALLOW_DATA_ACCESS: u32 = 0x100;
 
-/// Chooses host BVH build flags: per-frame top-level structures and dynamic non-compacted BLASes
-/// use `PREFER_FAST_BUILD` to cut RDNA 3 build cost while keeping `PREFER_FAST_TRACE` on static geometry.
-fn effective_build_flags(top: bool, flags: u32) -> u32 {
+fn effective_build_flags_with(top: bool, flags: u32, allow_data_access: bool) -> u32 {
+    let flags = if !top && allow_data_access {
+        flags | ALLOW_DATA_ACCESS
+    } else {
+        flags
+    };
     if top || (flags & ALLOW_UPDATE != 0 && flags & ALLOW_COMPACTION == 0) {
         (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
     } else {
         flags
     }
+}
+
+/// Chooses host BVH build flags: per-frame top-level structures and dynamic non-compacted BLASes
+/// use `PREFER_FAST_BUILD` to cut RDNA 3 build cost while keeping `PREFER_FAST_TRACE` on static geometry,
+/// and sets `ALLOW_DATA_ACCESS` on BLASes when SM 6.10 triangle-position reads are active.
+fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    let allow_data_access = !top && crate::shader_replace::triangle_positions();
+    let selected = effective_build_flags_with(top, flags, allow_data_access);
+    if !top && allow_data_access {
+        static FIRST_DATA_ACCESS: std::sync::Once = std::sync::Once::new();
+        FIRST_DATA_ACCESS.call_once(|| {
+            tracing::info!(
+                original = flags,
+                selected,
+                "ray tracing: BLAS ALLOW_DATA_ACCESS enabled for SM 6.10 triangle corner reads"
+            );
+        });
+    }
+    selected
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -3443,7 +3468,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
-                let range = if triangles == 0 {
+                let range = if triangles == 0 || !crate::shader_replace::positions_read() {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -5454,6 +5479,19 @@ mod tests {
         assert_eq!(
             super::effective_build_flags(false, fast_trace | allow_update | allow_compact),
             fast_trace | allow_update | allow_compact
+        );
+        // SM 6.10 on: every BLAS gets ALLOW_DATA_ACCESS, TLAS never does.
+        assert_eq!(
+            super::effective_build_flags_with(false, fast_trace, true),
+            fast_trace | super::ALLOW_DATA_ACCESS
+        );
+        assert_eq!(
+            super::effective_build_flags_with(false, fast_trace | allow_update, true),
+            allow_update | fast_build | super::ALLOW_DATA_ACCESS
+        );
+        assert_eq!(
+            super::effective_build_flags_with(true, fast_trace, true),
+            fast_build
         );
     }
 

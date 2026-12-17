@@ -1514,6 +1514,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
+            larp_shader::emit::sites::set_host_rt(false, false, false);
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
         }
@@ -1681,6 +1682,27 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(max_wave);
         }
+        // Shader model 6.10 (0x6A): ray queries give a triangle hit's corners directly from the BLAS.
+        // `LARP_SM_6_10=0` keeps the layer's position copies.
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL(0x6A),
+        };
+        let corners = device
+            .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+            .is_ok()
+            && model.HighestShaderModel.0 >= 0x6A
+            && !std::env::var("LARP_SM_6_10").is_ok_and(|v| v.trim() == "0");
+        crate::shader_replace::set_triangle_positions(corners);
+        let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let queries = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut rt).cast(), size_of_val(&rt) as u32)
+            .is_ok()
+            && rt.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        larp_shader::emit::sites::set_host_rt(
+            queries,
+            crate::shader_replace::triangle_positions(),
+            !on_wine() && actual_vendor == 0x8086,
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
