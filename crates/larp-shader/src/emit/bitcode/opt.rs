@@ -40,7 +40,13 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+mod amd_branches;
+pub(crate) use amd_branches::AmdBranches;
+
 use std::hash::{Hash, Hasher};
+
+const UNIFORM_INDEX: u8 = 1;
+const NON_UNIFORM_INDEX: u8 = 2;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -328,8 +334,25 @@ enum UsageCall {
 struct Tree {
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
+    /// Per block: immediate dominator (`0` for entry, `usize::MAX` if unreachable).
+    idom: Vec<usize>,
+    /// Per block: depth in dominator tree (`0` for entry).
+    depth: Vec<usize>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+}
+
+impl Tree {
+    fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            if self.depth[a] >= self.depth[b] {
+                a = self.idom[a];
+            } else {
+                b = self.idom[b];
+            }
+        }
+        a
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -456,7 +479,16 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[allow(dead_code)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with_branches(passes, AmdBranches::Off);
+    }
+
+    /// Runs [`Self::optimise`] with optional shader-specific AMD branch workarounds.
+    pub(crate) fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        if branches == AmdBranches::Skinning {
+            self.fold_ped_search();
+        }
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -493,6 +525,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if branches == AmdBranches::Classifier && self.branch_on_plain_conditions() {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             let effects = effects.as_deref().expect("effects computed");
@@ -667,13 +702,45 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0usize; n];
         for &b in &order[1..] {
-            children[idom[b]].push(b);
+            let p = idom[b];
+            children[p].push(b);
+            depth[b] = depth[p] + 1;
         }
         Tree {
             order,
             children,
+            idom,
+            depth,
             preds,
+        }
+    }
+
+    fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            let p = idom[b];
+            if p == b || p == usize::MAX {
+                return false;
+            }
+            b = p;
+        }
+    }
+
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(xi) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
+            return None;
+        };
+        if self.int_k(y) == Some((1, 1)) {
+            Some(x)
+        } else if self.int_k(x) == Some((1, 1)) {
+            Some(y)
+        } else {
+            None
         }
     }
 
@@ -1053,12 +1120,44 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
+    /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
+    /// Keeps uniform and non-uniform heap indices apart in [`Self::merge`] so `amdxc64`
+    /// never crashes (null read at 0x8) when `getDimensions` shares a merged index with loads.
+    fn heap_index_kinds(&self) -> Vec<u8> {
+        let mut kinds = vec![0u8; self.insts.len()];
+        for inst in &self.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                continue;
+            }
+            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                continue;
+            };
+            kinds[index as usize] |= match self.int_k(flag) {
+                Some((_, 0)) => UNIFORM_INDEX,
+                _ => NON_UNIFORM_INDEX,
+            };
+        }
+        kinds
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
+        let mut index_kinds = self.heap_index_kinds();
+        let kinds_apart = |kinds: &[u8], i: u32, first: V| {
+            let V::Inst(f) = first else { return false };
+            let (a, b) = (kinds[i as usize], kinds[f as usize]);
+            a != 0 && b != 0 && a != b
+        };
+        let mut alt_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -1091,6 +1190,12 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -1110,15 +1215,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for key in alt_known_undo.drain(alt_mark..) {
+                        alt_known.remove(&key);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1132,6 +1240,7 @@ impl Module {
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let alt_mark = alt_known_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1151,9 +1260,11 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
+                alt_joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1171,9 +1282,25 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(first);
                             changed = true;
+                        }
+                        Some(&first) => {
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[p as usize]);
+                            match alt_joins.get(&slot) {
+                                Some(&r) => {
+                                    repl[p as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                }
+                                None => {
+                                    alt_joins.insert(slot, p);
+                                }
+                            }
                         }
                         None => {
                             joins.insert(key, V::Inst(p));
@@ -1218,10 +1345,24 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
+                        }
+                        Lookup::Hit(first) => {
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[i as usize]);
+                            if let Some(&r) = alt_known.get(&slot) {
+                                repl[i as usize] = Some(V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_known.insert(slot, i);
+                            alt_known_undo.push(slot);
                         }
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
@@ -1233,12 +1374,26 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
                 {
-                    repl[i as usize] = Some(first);
-                    changed = true;
-                    continue;
+                    if !kinds_apart(&index_kinds, i, first) {
+                        if let V::Inst(f) = first {
+                            index_kinds[f as usize] |= index_kinds[i as usize];
+                        }
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    let V::Inst(f) = first else { unreachable!() };
+                    let slot = (f, index_kinds[i as usize]);
+                    if let Some(&r) = alt_read.get(&slot) {
+                        repl[i as usize] = Some(V::Inst(r));
+                        changed = true;
+                        continue;
+                    }
+                    alt_read.insert(slot, i);
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    alt_read.clear();
                 }
                 kept.push(i);
             }
@@ -1248,7 +1403,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

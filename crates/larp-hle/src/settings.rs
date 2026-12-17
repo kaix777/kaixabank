@@ -857,6 +857,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    crate::rtultra::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

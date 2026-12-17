@@ -321,6 +321,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV heap handle is globally coherent (`LARP_COHERENT_VIEWS=1`).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -410,6 +412,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -757,6 +760,12 @@ impl Shader {
         } else {
             props.0
         };
+        // bit 14: globally coherent UAV across RDNA WGP CUs
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -808,6 +817,7 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        self.m.set_fast_fp(super::rdna4_fast_fp());
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -815,7 +825,11 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            let branches = super::bitcode::opt::AmdBranches::for_shader(
+                super::lower::host_is_amd(),
+                super::by_hash::current_hash(),
+            );
+            self.m.optimise_with_branches(passes, branches);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

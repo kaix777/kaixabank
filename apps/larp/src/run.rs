@@ -157,6 +157,23 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     // The title's 16-bit range allocator: its slot ensure under the allocator's lock (issue #395).
     crate::hooks::range_allocator(&hash, image.base());
+    // Phase 1 stability guards: parallel-for job pool scaling, record48/32 slab expansion,
+    // full-pool trap-to-empty return, vehicle free-list cycle/OOB + lock guards,
+    // task-graph join wake, child null-vtable guard, 16-bit record-set overflow guard,
+    // and always-on RT Q3 NaN / SR_DESTROY double-free guards (all retail-build byte-verified).
+    crate::jobpool::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::joinwake::install(&hash, image.base(), None);
+        larp_hle::crashguard::install(&hash, image.base());
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        larp_hle::recguard::install(image.base(), size, known);
+        larp_hle::rtultra::install(&hash, image.base());
+    }
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

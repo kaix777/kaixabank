@@ -73,6 +73,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod ramtrim;
 mod perf_flags;
 pub(crate) mod copyheaps;
 pub mod dxgi;

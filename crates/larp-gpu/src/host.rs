@@ -166,6 +166,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Detected AMD GPU generation (`None` for non-AMD or unknown PCI ID).
+    amd_gen: Option<crate::amdgen::AmdGen>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -456,6 +458,7 @@ fn sweep() {
         return;
     }
     crate::drivercache::start();
+    crate::ramtrim::poke();
     crate::heaps::trim_idle_card_spare();
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
@@ -1605,7 +1608,9 @@ fn create() -> windows::core::Result<Host> {
         let is_amd = actual_vendor == ADAPTER_VENDOR_AMD;
         larp_shader::emit::set_host_amd(is_amd);
         larp_shader::emit::set_host_nvidia(is_nv);
+        larp_shader::emit::set_host_nvidia_windows(is_nv && !on_wine());
         let generation = ids.filter(|_| is_amd).and_then(|(_, dev)| crate::amdgen::generation(dev));
+        larp_shader::emit::set_host_rdna4(generation == Some(crate::amdgen::AmdGen::Rdna4));
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device
@@ -1720,6 +1725,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            amd_gen: generation,
         })
     }
 }
@@ -6598,7 +6604,7 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 {
+        if opt && runs.len() > 1 && Self::copy_enhanced_barrier_enabled() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -8627,6 +8633,13 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// The graphics queue runs nothing sent to it from here on before the copy queue's writes
+    /// so far have finished: called before sparse tile mappings of the pieces' buffers
+    /// (`crate::sparse::send`, under the submission lock).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -9080,6 +9093,9 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        // Placed alias-pool textures created since the last submission are initialized
+        // from UNDEFINED with DISCARD ahead of first use (`LARP_ALIAS_INIT`).
+        self.pool_init_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -13822,76 +13838,10 @@ impl Host {
             }
         }
     }
-
-    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
-        self.adapter
-            .as_ref()
-            // SAFETY: live DXGI adapter queried for its static vendor/device IDs.
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map(|d| (d.VendorId, d.DeviceId))
-    }
-
-    pub(crate) fn is_amd(&self) -> bool {
-        self.adapter_ids().is_some_and(|(vendor, _)| vendor == ADAPTER_VENDOR_AMD)
-    }
-
-    #[track_caller]
-    pub(crate) fn owned_title_buffer(
-        &self,
-        size: u64,
-        placement: Option<(&ID3D12Heap, u64)>,
-    ) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
-        let desc = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: a plain buffer, with a live heap for a placed allocation.
-        let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
-            } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device
-                    .CreateCommittedResource3(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_BARRIER_LAYOUT_UNDEFINED,
-                        None,
-                        None,
-                        None,
-                        &mut buffer,
-                    )
-                    .map(|()| {
-                        if let Some(buffer) = &buffer {
-                            crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                            crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
-                            note_buffer("unordered access", buffer, size);
-                        }
-                    })
-            }
-        };
-        match made {
-            Ok(()) => buffer,
-            Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
-                None
-            }
-        }
-    }
 }
+
+#[path = "host/extras.rs"]
+mod extras;
 
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with

@@ -99,7 +99,7 @@
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, rules_for, set_host_nvidia_windows};
 pub mod sites;
 mod container;
 mod counted;
@@ -113,6 +113,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod tile_balance;
 pub mod validator;
 mod wave;
 
@@ -126,9 +127,11 @@ pub use f16native::{
 };
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_max_wave,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    amd_widen, bvh_fences_enabled, coherent_views_enabled, heap_first_lane,
+    heap_nonuniform_programs, host_float_bits, host_is_rdna4, host_max_wave, host_uses_wave32,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
+pub use lower::rayquery::ray_guard;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -136,6 +139,20 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+
+/// Mandatory RDNA 4 (`RX 9000`: `0x7550`/`0x7590`) workaround: strict IEEE float math on
+/// RDNA 4 hangs the device on the first world frame in `Gather_Classified_0` (`c7feccae4e01e454`)
+/// and leaves dark sky-edge squares. Strictly OFF on RDNA 2/3 and NVIDIA by default
+/// (`LARP_AMD_FAST_FP=0|1` overrides).
+pub fn rdna4_fast_fp() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_FAST_FP").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| lower::host_is_amd() && lower::host_is_rdna4())
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -467,7 +484,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut prog = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -478,7 +495,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    tile_balance::apply(c.raw, &mut prog);
+    Ok(prog)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -490,12 +509,13 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
-const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+const DEFAULT_NO_LIVE_QUADS: [u64; 6] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2,
 ];
 
 static LEARNED_NO_LIVE_QUADS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();

@@ -56,4 +56,7 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // #3531: NVIDIA Xid 109 / Out-Of-Range Address faults when lanes outside EXEC read LDS.
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // plane-shot 131-dword LDS compute shader
 ]

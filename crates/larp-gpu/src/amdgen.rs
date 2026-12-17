@@ -38,6 +38,8 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
         // Navi 10 (0x731f: RX 5700 XT), Navi 14 (0x7340s: RX 5500), Navi 12 (0x7360).
         0x7310..=0x737f => Some(AmdGen::Rdna1),
+        // RX 7600M XT (0x73f0) is Navi 33 (RDNA 3), despite falling inside the 0x73a0..=0x73ff range.
+        0x73f0 => Some(AmdGen::Rdna3),
         // Navi 21 (0x73bf: RX 6800, 6800 XT, 6900 XT; 0x73a5: RX 6950 XT), Navi 22 (0x73df:
         // RX 6700 XT, 6750 XT), Navi 23 (0x73ff, 0x73ef: RX 6600, 6600 XT, 6650 XT), Navi 24
         // (0x743f: RX 6400, 6500 XT).
@@ -87,6 +89,7 @@ mod tests {
         assert_eq!(generation(0x744c), Some(AmdGen::Rdna3)); // RX 7900 XTX
         assert_eq!(generation(0x747e), Some(AmdGen::Rdna3)); // RX 7800 XT
         assert_eq!(generation(0x7480), Some(AmdGen::Rdna3)); // RX 7600
+        assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3)); // RX 7600M XT (Navi 33)
         assert_eq!(generation(0x73bf), Some(AmdGen::Rdna2)); // RX 6800 XT, 6900 XT
         assert_eq!(generation(0x73a5), Some(AmdGen::Rdna2)); // RX 6950 XT
         assert_eq!(generation(0x73df), Some(AmdGen::Rdna2)); // RX 6700 XT, 6750 XT

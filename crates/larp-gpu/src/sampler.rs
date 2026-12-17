@@ -52,7 +52,12 @@ impl Fields {
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
-            MipLODBias: self.bias,
+            MipLODBias: if self.bias.is_nan() {
+                0.0
+            } else {
+                self.bias
+                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+            },
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -71,6 +76,28 @@ impl Fields {
     }
 }
 
+/// `LARP_SECOND_BIAS` (on unless set to `0`/`off`): applies the console's secondary
+/// LOD bias (`words[12]`) so textures rendered under upscalers keep console sharpness.
+fn second_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SECOND_BIAS").map_or(true, |v| {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+/// Combines console `LOD_BIAS` (`words[11]`) and `LOD_BIAS_SEC` (`words[12]`, signed 2.4 fixed).
+fn level_bias(first: f32, second: f32) -> f32 {
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    if second_bias() {
+        (number(first) + number(second).clamp(-2.0, 31.0 / 16.0)).clamp(-16.0, 15.99)
+    } else {
+        number(first).clamp(-16.0, 15.99)
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,7 +112,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

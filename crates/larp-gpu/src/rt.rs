@@ -162,8 +162,10 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
-    /// The empty top level (built and run before anything could bind it).
+    /// The empty top level (built and run before anything could bind it): a 1-triangle
+    /// far-away scene so AMD cards never hang tracing an empty TLAS, plus its bottom level.
     empty: ID3D12Resource,
+    _empty_bottom: Option<ID3D12Resource>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here.
     counts: ID3D12Resource,
@@ -314,12 +316,16 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let (empty, empty_bottom) = match far_scene(host, &device) {
+        Some((top, bottom)) => (top, Some(bottom)),
+        None => (make_empty(host, &device)?, None),
+    };
     Some(Ready {
         device,
         decode,
         positions,
         empty,
+        _empty_bottom: empty_bottom,
         counts,
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
@@ -576,6 +582,109 @@ const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Vertices of the triangle [`far_scene`] holds: a metre wide and a thousand kilometres under
+/// the map, past the end of every ray of the title.
+const FAR_TRIANGLE: [f32; 9] = [0.0, 0.0, -1.0e6, 1.0, 0.0, -1.0e6, 0.0, 1.0, -1.0e6];
+
+/// An instance description (`D3D12_RAYTRACING_INSTANCE_DESC`) of the bottom level at `bottom`,
+/// seen by every ray (mask 0xFF), as 16 dwords.
+fn plain_instance(bottom: u64) -> [u32; 16] {
+    let one = 1.0f32.to_bits();
+    [one, 0, 0, 0, 0, one, 0, 0, 0, 0, one, 0, 0xFF00_0000, 0, bottom as u32, (bottom >> 32) as u32]
+}
+
+/// Records the build of `inputs` into a new acceleration structure whose scratch `list` keeps.
+fn build_own(
+    device: &ID3D12Device5,
+    list: &HostList,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<ID3D12Resource> {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: plain inputs; any geometry pointer is live for this call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+    let structure = buffer(
+        info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        "ray tracing structure",
+    )?;
+    let scratch =
+        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    // SAFETY: an open list of ours and live buffers.
+    unsafe {
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+            Inputs: *inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        l4.BuildRaytracingAccelerationStructure(&desc, None);
+    }
+    list.keep(&scratch);
+    Some(structure)
+}
+
+/// Top level over one bottom level of one triangle no ray reaches ([`FAR_TRIANGLE`]): prevents
+/// AMD GPU hangs when tracing against an empty TLAS while keeping 100% of RT dispatches intact.
+fn far_scene(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    const INSTANCE_AT: usize = 64;
+    let list = host.new_list().ok()?;
+    let (upload, data) = list.upload(host, 128)?;
+    // SAFETY: a live buffer.
+    let upload_gpu = unsafe { upload.GetGPUVirtualAddress() };
+    // SAFETY: the mapping holds 128 bytes; the triangle takes the first 36.
+    unsafe { std::ptr::copy_nonoverlapping(FAR_TRIANGLE.as_ptr().cast::<u8>(), data, size_of_val(&FAR_TRIANGLE)) };
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexCount: 3,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: upload_gpu, StrideInBytes: 12 },
+                ..Default::default()
+            },
+        },
+    };
+    let bottom = build_own(
+        device,
+        &list,
+        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            NumDescs: 1,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+            ..Default::default()
+        },
+    )?;
+    crate::host::name(&bottom, || "host ray tracing: the far triangle".into());
+    // SAFETY: a live buffer; an open list of ours; the instance's 64 bytes are the mapping's last.
+    unsafe {
+        let instance = plain_instance(bottom.GetGPUVirtualAddress());
+        std::ptr::copy_nonoverlapping(instance.as_ptr().cast::<u8>(), data.add(INSTANCE_AT), size_of_val(&instance));
+        let built = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+        list.list.ResourceBarrier(&[built]);
+    }
+    let top = build_own(
+        device,
+        &list,
+        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            NumDescs: 1,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: upload_gpu + INSTANCE_AT as u64,
+            },
+            ..Default::default()
+        },
+    )?;
+    crate::host::name(&top, || "host ray tracing: the top level no ray hits".into());
+    crate::barriers::rt_sync(&list);
+    list.close();
+    host.execute(&[&list]);
+    Some((top, bottom))
+}
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {

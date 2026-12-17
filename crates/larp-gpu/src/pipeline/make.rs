@@ -688,6 +688,11 @@ fn feeder() {
     });
 }
 
+/// Whether any pipeline worker is currently compiling or loading a host PSO.
+pub(crate) fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed) != 0 || HERE_NOW.load(Ordering::Relaxed) != 0
+}
+
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
 
@@ -1710,9 +1715,12 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static SKIP_ON_THIS_AMD: OnceLock<bool> = OnceLock::new();
+    // RDNA 3 (RX 7000) renders the breakable car glass prepass cleanly; keep the skip
+    // only on non-RDNA3 AMD GPUs (RDNA 2 / RDNA 4) unless overridden.
+    let skip = *SKIP_ON_THIS_AMD
+        .get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd() && !h.is_rdna3()));
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";

@@ -910,7 +910,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
-mod make;
+pub(crate) mod make;
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations

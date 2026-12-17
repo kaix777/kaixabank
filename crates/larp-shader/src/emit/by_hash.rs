@@ -56,6 +56,32 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// Shared memory required by replacement code on every host, keyed by (length, FNV-1a).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
+/// Whether the shadow/raster classifiers use `R32_UINT` for packed tile flags
+/// (`LARP_CLASSIFIER_UINT=0|1`). Default ON on AMD only (breaks tiled shadows on RTX 5060).
+pub fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref().map(str::trim) {
+        Some("1") | Some("on") | Some("true") => Some(true),
+        Some("0") | Some("off") | Some("false") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(super::lower::host_is_amd)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -324,6 +350,13 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Mirror makeup decoration blur (#3259): dynamic SRV scalar loads use bounded slot views.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Non-POT sun shadow atlas mip generation (`CS_MinMaxGenerateMipMaps`): offsets point samples
+/// by 1/512 texel so NVIDIA rounds to the same texel as the console.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +376,10 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -362,8 +399,11 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD only.
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -380,6 +420,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -414,6 +456,32 @@ pub(super) fn current_lowering() -> Lowering {
 /// Keyed by hash so that no other program reaches the code: CS_ClusterLightsWorldSpace
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
+/// Tiled shadow compute programs using `Rule::LanePairs` on native Windows NVIDIA by default
+/// (eliminates 16x16 shadow stair-stepping on RTX 40/50).
+const TILED_SHADOW_PAIRS: &[u64] = include!("by_hash/tiled_shadow_pairs.rs");
+
+static HOST_NVIDIA_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by the GPU layer when a native Windows NVIDIA device is initialized.
+pub fn set_host_nvidia_windows(on: bool) {
+    HOST_NVIDIA_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn tiled_shadow_pairs_active() -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| {
+        std::env::var("LARP_TILED_SHADOWS")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    });
+    match mode.as_str() {
+        "stripped" | "0" | "off" => false,
+        "pairs" | "1" | "on" => true,
+        "" | "default" => HOST_NVIDIA_WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+        _ => HOST_NVIDIA_WINDOWS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
@@ -422,6 +490,9 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
+    if tiled_shadow_pairs_active() && TILED_SHADOW_PAIRS.contains(&h) {
+        return false;
+    }
     STRIPPED_GONE.contains(&h)
 }
 
@@ -437,6 +508,9 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if tiled_shadow_pairs_active() && TILED_SHADOW_PAIRS.contains(&h) {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -473,6 +547,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    if let Some(p) = &program
+        && let Some(bytes) = lds_rule(p.code.len(), code_key(&p.code))
+    {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -503,7 +584,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            bounded_scalar_reads,
+            rounded_points,
+            uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -518,6 +609,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if bounded_scalar_reads {
+            f.u64(11);
+        }
+        if rounded_points {
+            f.u64(12);
+        }
         if let Some((user_data, dword)) = uint_buffer {
             f.u64(8);
             f.u64(u64::from(user_data));

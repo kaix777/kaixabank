@@ -29,8 +29,12 @@ macro_rules! assert_layout {
 }
 
 mod host;
+pub mod crashguard;
+pub mod joinwake;
 pub mod modules;
 pub mod mouselook;
+pub mod recguard;
+pub mod rtultra;
 pub mod vehicle;
 mod registry;
 pub mod rainrange;

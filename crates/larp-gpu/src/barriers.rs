@@ -220,6 +220,21 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Barrier that initializes every subresource of `texture` placed in the alias pool heap from
+/// `UNDEFINED` into its creation host layout `layout`, with `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`
+/// (`crate::poolheap::init_on`).
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    const DISCARD: u32 = 0x1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -1068,6 +1083,9 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`), ordering its compute writes
+    /// before distant interior-mapped building window draws read them.
+    WindowCull,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1083,7 +1101,31 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `CS_DistanceWindowEmissivesCulling` hash: culls lit windows of distant buildings.
+pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
+/// Whether `CS_DistanceWindowEmissivesCulling`'s writes are ordered before later work
+/// (`LARP_WINDOW_CULL_ORDER`, default on). Fixes night building window flicker/tint cycling.
+pub(crate) fn window_cull_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_WINDOW_CULL_ORDER").ok().as_deref().map(str::trim).is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        });
+        tracing::info!(on, "window cull: compute writes ordered before later work (LARP_WINDOW_CULL_ORDER)");
+        on
+    })
+}
+
 impl Wait {
+    /// Wait of the layer's own after a dispatch of `hash`, if any.
+    pub(crate) fn after_dispatch(hash: &str) -> Option<Self> {
+        (hash == WINDOW_CULL && window_cull_order()).then_some(Wait::WindowCull)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -1099,6 +1141,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowCull => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1114,6 +1160,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowCull => "after the window cull",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1125,6 +1172,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowCull => stats::SITE_WINDOW_CULL,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1629,7 +1677,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_CULL: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).

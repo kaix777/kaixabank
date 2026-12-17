@@ -32,6 +32,31 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// The most steps a query without a candidate body walks before it is aborted. A real
+/// walk takes one step per candidate it stops at, and with opaque triangles that is a
+/// handful; the number only has to be far past any of those and short of forever.
+const WALK_STEPS: u32 = 65_536;
+
+/// The farthest an origin's or direction's coordinate may be from 0 for its ray to be traced
+/// (with the walks bounded); the game's world and its normalised directions are far inside it.
+const RAY_REACH: f32 = 1e10;
+
+/// A direction with no coordinate past this from 0 goes nowhere, and is not traced (with the
+/// walks bounded).
+const RAY_STILL: f32 = 1e-20;
+
+/// Whether inline ray queries are guarded (opaque walks bounded to [`WALK_STEPS`], infinite
+/// or zero-direction rays not traced): `LARP_RAY_GUARD=0` disables.
+pub fn ray_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RAY_GUARD").map_or(true, |v| {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -134,11 +159,27 @@ impl<'a> Lower<'a> {
         emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
+        // Guard against runaway driver walks past `WALK_STEPS` via `rayQuery_Abort`.
+        let one = self.s.m.i32(1);
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        if ray_guard() {
+            let (again, stop) = (self.s.m.new_block(), self.s.m.new_block());
+            let steps = self.s.m.phi(walk, i32t);
+            let next = self.s.m.bin(walk, Bin::Add, steps, one);
+            self.s.m.terminate(walk, Term::CondBr(more, again, done));
+            let limit = self.s.m.i32(WALK_STEPS);
+            let under = self.s.m.cmp(again, pred::IULT, next, limit);
+            self.s.m.terminate(again, Term::CondBr(under, walk, stop));
+            let void = self.s.t.void;
+            self.s.op(stop, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+            self.s.m.terminate(stop, Term::Br(done));
+            let zero = self.s.m.i32(0);
+            self.s.m.set_phi(steps, vec![(zero, trace), (next, again)]);
+        } else {
+            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        }
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
-        let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         // (CommittedRayT)
         let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
@@ -196,8 +237,15 @@ impl<'a> Lower<'a> {
 
     /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
     /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    /// When [`ray_guard`] is on, also requires finite origin/direction within [`RAY_REACH`]
+    /// and a non-zero direction past [`RAY_STILL`].
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
-        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
+        let (mut valid, clamped_tmin) =
+            emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction);
+        if ray_guard() {
+            valid = emit_ray_guard(&mut self.s, self.cur, valid, origin, direction);
+        }
+        (valid, clamped_tmin)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -615,6 +663,41 @@ fn emit_ray_valid(
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
     (valid, clamped_tmin)
+}
+
+/// `valid` and, in block `c`, the origin and the direction within [`RAY_REACH`] of 0 (so
+/// finite and numbers) and the direction going somewhere (a coordinate past [`RAY_STILL`] from
+/// 0), read off the bits.
+fn emit_ray_guard(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    mut valid: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> V {
+    let i32t = s.t.i32;
+    let magnitude = s.m.i32(0x7fff_ffff);
+    let (reach, still) = (s.m.i32(RAY_REACH.to_bits()), s.m.i32(RAY_STILL.to_bits()));
+    for &v in origin.iter().chain(&direction) {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, magnitude);
+        let ok = s.m.cmp(c, pred::IULT, bits, reach);
+        valid = s.m.bin(c, Bin::And, valid, ok);
+    }
+    let mut goes = None;
+    for &v in &direction {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, magnitude);
+        let moves = s.m.cmp(c, pred::IUGT, bits, still);
+        goes = Some(match goes {
+            None => moves,
+            Some(g) => s.m.bin(c, Bin::Or, g, moves),
+        });
+    }
+    match goes {
+        Some(goes) => s.m.bin(c, Bin::And, valid, goes),
+        None => valid,
+    }
 }
 
 #[cfg(test)]

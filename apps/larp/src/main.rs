@@ -9,12 +9,17 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod jobpool;
 mod mips;
 mod pieces;
+mod poolfix;
+mod poolfull;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod vehfree;
+mod vehlock;
 
 use std::path::PathBuf;
 

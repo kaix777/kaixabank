@@ -96,6 +96,12 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane()),
+            u8::from(larp_shader::emit::host_is_rdna4()),
+            u8::from(larp_shader::emit::amd_widen()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
+            u8::from(larp_shader::emit::classifier_uint()),
+            u8::from(larp_shader::emit::rdna4_fast_fp()),
+            u8::from(larp_shader::emit::ray_guard()),
         ]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());

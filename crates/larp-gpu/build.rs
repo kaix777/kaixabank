@@ -14,4 +14,9 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+    cc::Build::new()
+        .file("d3d12ma/seh_guard.cpp")
+        .flag_if_supported("/TC")
+        .warnings(false)
+        .compile("larp_seh_guard");
 }
