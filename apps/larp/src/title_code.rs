@@ -26,9 +26,15 @@ fn env_on(var: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn env_opt_in(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// Puts the patches in. Called before any thread of the title runs.
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
-    if blake3_hex == BUILD && env_on("LARP_HAIR_TILE_SHADOWS") {
+    if blake3_hex == BUILD && env_opt_in("LARP_HAIR_TILE_SHADOWS") {
         install_strand_bounds(base);
     }
     if !env_on("LARP_TITLE_CODE") || blake3_hex != BUILD {

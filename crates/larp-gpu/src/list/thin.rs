@@ -47,7 +47,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
@@ -559,6 +559,7 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    owner: AtomicU64,
 }
 
 // Only allocated for LARP_THIN_TRACE_MS. Times span the recording's entire
@@ -675,6 +676,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            owner: AtomicU64::new(0),
         }
     }
 
@@ -718,6 +720,7 @@ impl Recording {
                 self.run_guarded();
                 continue;
             }
+            boost_owner(self, true);
             let inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -759,6 +762,22 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
+        let slot = worker.then(|| SHARD.get()).filter(|&s| s < MOST_THREADS);
+        let mode = priority_mode();
+        let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
+        let active_epoch = slot.map(|s| {
+            let ep = WORKER_SLOTS[s].begin_recording();
+            (s, ep)
+        });
+        let _owner_guard = active_epoch.map(|(s, ep)| {
+            let token = pack_owner(s, ep);
+            self.owner.store(token, SeqCst);
+            OwnerGuard {
+                owner: &self.owner,
+                worker: &WORKER_SLOTS[s],
+                token,
+            }
+        });
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let tracing = trace_us() != 0;
@@ -857,6 +876,23 @@ impl Recording {
             if wake_done {
                 self.moved.notify_all();
             }
+            if mode.peak_priority() > 0
+                && let Some((s, ep)) = active_epoch
+            {
+                let wslot = &WORKER_SLOTS[s];
+                let required = self.required.load(Acquire);
+                let waiting = self.waiters.load(Acquire) != 0;
+                if wslot.is_boosted() {
+                    if demand_prio && should_demote(required, waiting) {
+                        wslot.ensure_normal();
+                    } else {
+                        let limit = boost_limit(waiting);
+                        wslot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
+                    }
+                } else if mode == PriorityMode::AboveNormal || waiting || (required && SUBMITTING.load(Acquire) != 0) {
+                    wslot.boost_if_epoch(ep, true, waiting);
+                }
+            }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(std::time::Instant::now);
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
@@ -927,12 +963,329 @@ fn threads() -> usize {
     }
 }
 
+/// Translator priority policy (`LARP_THIN_PRIORITY`):
+/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
+///   background list translation never preempts title job/recording threads on busy
+///   6C/8C CPUs, with instant priority inheritance to `ABOVE_NORMAL` (+1)
+///   only while translating a `required` recording for a blocked submission (or a
+///   recording a waiter is actively blocked on).
+/// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
+/// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with throttling disabled.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityMode {
+    Normal,
+    NormalUnthrottled,
+    Demand,
+    AboveNormal,
+}
+
+impl PriorityMode {
+    fn parse(asked: Option<&str>) -> Self {
+        match asked.map(str::trim) {
+            Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
+            Some(
+                "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
+                | "ALWAYS",
+            ) => Self::AboveNormal,
+            Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
+            _ => Self::Demand,
+        }
+    }
+
+    fn disable_throttling(self) -> bool {
+        self != Self::Normal
+    }
+
+    fn peak_priority(self) -> i32 {
+        match self {
+            Self::Normal | Self::NormalUnthrottled => 0,
+            Self::Demand | Self::AboveNormal => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::NormalUnthrottled => "normal-unthrottled",
+            Self::Demand => "demand_above_normal",
+            Self::AboveNormal => "above_normal",
+        }
+    }
+}
+
+fn priority_mode() -> PriorityMode {
+    static MODE: OnceLock<PriorityMode> = OnceLock::new();
+    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) fn pack_owner(slot: usize, epoch: u64) -> u64 {
+    if slot >= 255 {
+        return 0;
+    }
+    ((slot as u64) + 1) | (epoch << 8)
+}
+
+#[inline]
+pub(crate) fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
+    let tag = (packed & 0xff) as usize;
+    if tag == 0 {
+        return None;
+    }
+    Some((tag - 1, packed >> 8))
+}
+
+#[cfg(windows)]
+fn duplicate_current_thread_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: pseudo-handles refer to the current process/thread. The slot
+    // owns the duplicate until the worker registration drops.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(
+            proc,
+            GetCurrentThread(),
+            proc,
+            &raw mut handle,
+            THREAD_SET_INFORMATION,
+            0,
+            0,
+        )
+    };
+    if ok != 0 {
+        return handle as usize;
+    }
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(proc, GetCurrentThread(), proc, &raw mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 { handle as usize } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn duplicate_current_thread_handle() -> usize {
+    0
+}
+
+#[cfg(windows)]
+fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let target: HANDLE = if handle != 0 {
+        handle as HANDLE
+    } else if is_self {
+        // SAFETY: pseudo-handle used synchronously on the calling thread.
+        unsafe { GetCurrentThread() }
+    } else {
+        return false;
+    };
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
+    unsafe { SetThreadPriority(target, level) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+    false
+}
+
+pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
+
+impl Drop for WorkerRegistration<'_> {
+    fn drop(&mut self) {
+        let handle = std::mem::take(&mut held(&self.0.ctrl).handle);
+        #[cfg(windows)]
+        if handle != 0 {
+            // SAFETY: this is the unique duplicate removed from the slot.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+        }
+    }
+}
+
+struct WorkerCtrl {
+    handle: usize,
+    boosted: bool,
+}
+
+/// Per-worker priority-inheritance slot.
+///
+/// `epoch` is even while the worker is between recordings and odd while it is
+/// translating one. External callers (`submitted()`, `Recording::wait()`) can
+/// safely raise a preempted worker mid-chunk by matching its active odd `epoch`,
+/// using Dekker `SeqCst` ordering so a finishing worker cannot miss the boost.
+#[repr(align(64))]
+pub(crate) struct WorkerSlot {
+    epoch: AtomicU64,
+    boosted: AtomicBool,
+    ctrl: Mutex<WorkerCtrl>,
+}
+
+impl WorkerSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            boosted: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+        }
+    }
+
+    pub(crate) fn register_current_thread(&self) -> WorkerRegistration<'_> {
+        let mut ctrl = held(&self.ctrl);
+        debug_assert_eq!(ctrl.handle, 0);
+        ctrl.handle = duplicate_current_thread_handle();
+        WorkerRegistration(self)
+    }
+
+    #[inline]
+    pub(crate) fn is_boosted(&self) -> bool {
+        self.boosted.load(SeqCst)
+    }
+
+    pub(crate) fn begin_recording(&self) -> u64 {
+        self.epoch.fetch_add(1, SeqCst) + 1
+    }
+
+    pub(crate) fn end_recording(&self) {
+        self.epoch.fetch_add(1, SeqCst);
+    }
+
+    fn boost_if_epoch(&self, ep: u64, is_self: bool, blocked: bool) -> bool {
+        self.boost_if_epoch_with(ep, is_self, |handle, own, above| {
+            let limit = boost_limit(blocked);
+            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
+        })
+    }
+
+    pub(crate) fn boost_if_epoch_with(
+        &self,
+        ep: u64,
+        is_self: bool,
+        set_prio: impl FnOnce(usize, bool, bool) -> bool,
+    ) -> bool {
+        if ep & 1 == 0 || self.epoch.load(Acquire) != ep || self.boosted.load(Acquire) {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if ctrl.boosted || self.epoch.load(SeqCst) != ep {
+            return false;
+        }
+        // Publish `boosted` before re-checking `epoch` (Dekker ordering): if
+        // the worker finishes `ep` after this point, its subsequent `ensure_normal`
+        // observes the boost and attempts to restore NORMAL once this lock drops.
+        self.boosted.store(true, SeqCst);
+        if self.epoch.load(SeqCst) != ep {
+            self.boosted.store(false, Release);
+            return false;
+        }
+        if set_prio(ctrl.handle, is_self, true) {
+            ctrl.boosted = true;
+            true
+        } else {
+            self.boosted.store(false, Release);
+            false
+        }
+    }
+
+    fn ensure_normal(&self) -> bool {
+        self.ensure_normal_with(|handle, own, above| {
+            if !set_thread_priority_os(handle, own, above) {
+                return false;
+            }
+            BOOSTED_WORKERS.fetch_sub(1, AcqRel);
+            true
+        })
+    }
+
+    fn demote_excess(&self, count: &AtomicUsize, limit: usize, set_prio: impl FnMut(usize, bool, bool) -> bool) {
+        if claim_excess(count, limit) && !self.ensure_normal_with(set_prio) {
+            count.fetch_add(1, AcqRel);
+        }
+    }
+
+    pub(crate) fn ensure_normal_with(&self, mut set_prio: impl FnMut(usize, bool, bool) -> bool) -> bool {
+        if !self.is_boosted() {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if !ctrl.boosted {
+            self.boosted.store(false, Release);
+            return false;
+        }
+        let restored = set_prio(ctrl.handle, true, false) || (ctrl.handle != 0 && set_prio(0, true, false));
+        if !restored {
+            drop(ctrl);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("could not restore worker priority"));
+            return false;
+        }
+        ctrl.boosted = false;
+        self.boosted.store(false, Release);
+        true
+    }
+}
+
+static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; MOST_THREADS];
+
+struct OwnerGuard<'a> {
+    owner: &'a AtomicU64,
+    worker: &'a WorkerSlot,
+    token: u64,
+}
+
+impl Drop for OwnerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.owner.compare_exchange(self.token, 0, Release, Relaxed);
+        self.worker.end_recording();
+    }
+}
+
+static BOOSTED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
+    count.fetch_update(AcqRel, Acquire, |n| (n > limit).then(|| n - 1)).is_ok()
+}
+
+fn boost_limit(blocked: bool) -> usize {
+    if blocked {
+        threads()
+    } else {
+        threads().saturating_sub(1).max(1)
+    }
+}
+
+fn reserve_boost(count: &AtomicUsize, limit: usize, apply: impl FnOnce() -> bool) -> bool {
+    if count.fetch_update(AcqRel, Acquire, |n| (n < limit).then_some(n + 1)).is_err() {
+        return false;
+    }
+    if apply() {
+        return true;
+    }
+    count.fetch_sub(1, AcqRel);
+    false
+}
+
+fn should_demote(required: bool, waiting: bool) -> bool {
+    !required && !waiting
+}
+
+fn boost_owner(rec: &Recording, blocked: bool) {
+    if priority_mode().peak_priority() == 0 {
+        return;
+    }
+    let packed = rec.owner.load(Acquire);
+    if let Some((slot, ep)) = unpack_owner(packed) {
+        WORKER_SLOTS[slot].boost_if_epoch(ep, false, blocked);
+    }
+}
+
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let mode = priority_mode();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -940,19 +1293,18 @@ fn start() {
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
-            SHARD.set(i.min(MOST_THREADS - 1));
+            let slot = i.min(MOST_THREADS - 1);
+            SHARD.set(slot);
+            let _reg = WORKER_SLOTS[slot].register_current_thread();
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if boost_prio {
+            if mode.disable_throttling() {
                 crate::host::disable_thread_power_throttling();
-                // SAFETY: plain call on our own translator thread.
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                }
+            }
+            if mode == PriorityMode::AboveNormal {
+                let _ = WORKER_SLOTS[slot].boost_if_epoch_with(1, true, |h, own, above| set_thread_priority_os(h, own, above));
+                let _ = set_thread_priority_os(0, true, true);
             }
             loop {
                 let mut recording = {
@@ -967,6 +1319,9 @@ fn start() {
                 while let Some(next) = recording.run_slice(true) {
                     recording = next;
                 }
+                if mode == PriorityMode::Demand {
+                    WORKER_SLOTS[slot].ensure_normal();
+                }
             }
         };
         // A draw can make the pipeline it needs on this thread (make_here).
@@ -978,7 +1333,7 @@ fn start() {
     tracing::info!(
         threads = n,
         largest_first = largest_first(),
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        priority = mode.label(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1085,6 +1440,7 @@ fn promote_pending(
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
+    let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
@@ -1153,8 +1509,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 continue;
             }
             // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
+            // threads; boost owners on demand and wait briefly on the first one.
+            if demand_boost {
+                for rec in &pending {
+                    boost_owner(rec, false);
+                }
+            }
             let target = &pending[0];
+            boost_owner(target, true);
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
@@ -2622,5 +2984,38 @@ mod upload_tests {
         assert_eq!(resolve_defer_lists(Some("1"), true), DeferMode::On);
         assert_eq!(resolve_defer_lists(Some("auto"), true), DeferMode::Auto);
         assert_eq!(resolve_defer_lists(Some("0"), false), DeferMode::Off);
+    }
+
+    #[test]
+    fn priority_mode_parsing_and_throttling() {
+        use crate::list::thin::PriorityMode;
+        assert!(!PriorityMode::Normal.disable_throttling());
+        assert!(PriorityMode::NormalUnthrottled.disable_throttling());
+        assert!(PriorityMode::Demand.disable_throttling());
+        assert!(PriorityMode::AboveNormal.disable_throttling());
+
+        assert_eq!(PriorityMode::parse(None), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse(Some("demand")), PriorityMode::Demand);
+        assert_eq!(PriorityMode::parse(Some("0")), PriorityMode::Normal);
+        assert_eq!(PriorityMode::parse(Some("off")), PriorityMode::Normal);
+        assert_eq!(PriorityMode::parse(Some("normal-unthrottled")), PriorityMode::NormalUnthrottled);
+        assert_eq!(PriorityMode::parse(Some("1")), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse(Some("above")), PriorityMode::AboveNormal);
+    }
+
+    #[test]
+    fn dekker_boost_and_restore_respect_epoch() {
+        use crate::list::thin::WorkerSlot;
+        let slot = WorkerSlot::new();
+        // Even epoch (idle): boost must be rejected.
+        assert!(!slot.boost_if_epoch_with(0, false, |_, _, _| true));
+        // Odd epoch (active): boost succeeds, then restore succeeds.
+        let ep = slot.begin_recording();
+        assert_eq!(ep, 1);
+        assert!(slot.boost_if_epoch_with(ep, false, |_, _, above| above));
+        assert!(slot.is_boosted());
+        assert!(slot.ensure_normal_with(|_, _, above| !above));
+        assert!(!slot.is_boosted());
+        slot.end_recording();
     }
 }
