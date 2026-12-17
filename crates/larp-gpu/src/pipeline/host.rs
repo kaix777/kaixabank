@@ -273,6 +273,48 @@ impl GraphicsState {
         format!("{:?} {}", self.targets, self.depth_format.0)
     }
 
+    /// Whether draws with this state give the same picture in any order
+    /// among themselves: depth tested (`nearest`/comparison) with depth writes,
+    /// or `EQUAL` depth test with depth writes disabled, no blending or logic ops,
+    /// and plain stencil ops (keep, zero, or replace).
+    pub(crate) fn order_free(&self) -> bool {
+        let d = &self.depth;
+        let plain = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            [f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0]
+                .iter()
+                .all(|op| matches!(op, 1..=3))
+        };
+        d.DepthEnable.as_bool()
+            && ((d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && matches!(d.DepthFunc.0, 2 | 4 | 5 | 7))
+                || (d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO && d.DepthFunc.0 == 3))
+            && !self.blend.AlphaToCoverageEnable.as_bool()
+            && !self
+                .blend
+                .RenderTarget
+                .iter()
+                .any(|t| t.BlendEnable.as_bool() || t.LogicOpEnable.as_bool())
+            && (!d.StencilEnable.as_bool() || (plain(&d.FrontFace) && plain(&d.BackFace)))
+    }
+
+    /// Packed diagnostics summary of the bits read by [`GraphicsState::order_free`].
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn order_state(&self) -> u32 {
+        let d = &self.depth;
+        let plain = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            [f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0]
+                .iter()
+                .all(|op| matches!(op, 1..=3))
+        };
+        u32::from(d.DepthEnable.as_bool())
+            | u32::from(d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL) << 1
+            | u32::from(self.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool())) << 2
+            | u32::from(self.blend.AlphaToCoverageEnable.as_bool()) << 3
+            | u32::from(self.blend.RenderTarget.iter().any(|t| t.LogicOpEnable.as_bool())) << 4
+            | u32::from(d.StencilEnable.as_bool()) << 5
+            | u32::from(!(plain(&d.FrontFace) && plain(&d.BackFace))) << 6
+            | (d.DepthFunc.0 as u32 & 15) << 8
+    }
+
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
         D3D12_DEPTH_STENCIL_DESC1 {
@@ -516,6 +558,10 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Order-free opaque mesh draws safe for pipeline-grouped sorting.
+    pub(crate) order_free: bool,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) order_state: u32,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -797,6 +843,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                order_free: false,
+                order_state: 0,
                 pso,
                 root,
                 stages: bound,
@@ -859,6 +907,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                order_free: g.order_free(),
+                order_state: g.order_state(),
                 pso,
                 root,
                 stages: bound,
@@ -988,6 +1038,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            order_free: false,
+            order_state: 0,
             pso,
             root,
             stages: bound,
@@ -1291,5 +1343,48 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_free_accepts_opaque_depth_and_rejects_blended_or_unordered() {
+        let mut g = GraphicsState::default();
+        assert!(g.order_free());
+
+        // Equal test without depth writes is also order-free.
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        assert!(g.order_free());
+
+        // Less/LessEqual with depth writes disabled is NOT order-free.
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        assert!(!g.order_free());
+
+        // Blending, logic ops, alpha-to-coverage, disabled depth, and non-plain stencil ops disqualify.
+        g = GraphicsState::default();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert!(!g.order_free());
+
+        g = GraphicsState::default();
+        g.blend.RenderTarget[0].LogicOpEnable = true.into();
+        assert!(!g.order_free());
+
+        g = GraphicsState::default();
+        g.blend.AlphaToCoverageEnable = true.into();
+        assert!(!g.order_free());
+
+        g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.order_free());
+
+        g = GraphicsState::default();
+        g.depth.StencilEnable = true.into();
+        assert!(g.order_free());
+        g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_INCR_SAT;
+        assert!(!g.order_free());
     }
 }

@@ -311,11 +311,22 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let (empty, empty_bottom) = match far_scene(host, &device) {
         Some((top, bottom)) => (top, Some(bottom)),
         None => (make_empty(host, &device)?, None),
@@ -328,7 +339,7 @@ fn make_ready() -> Option<Ready> {
         _empty_bottom: empty_bottom,
         counts,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -378,6 +389,25 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+/// Allocates `Ready::counts` (`u252`) in `DEFAULT` VRAM for non-diagnostics builds
+/// so `InterlockedAdd` atomics in RT V-buffer passes avoid PCIe L0 serialization.
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 
@@ -1013,6 +1043,14 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Monotonic generation stamped on insertion/compaction so retired landings never stomp rebuilds.
+    generation: u64,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Structure {
@@ -1056,6 +1094,15 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    retired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RetiredPost(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RetiredPost {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -1483,6 +1530,8 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// True while a background `compact_prebuilt_rt` copy reads this lease as source.
+    compacting: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1521,7 +1570,14 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease {
+            slab: id,
+            at,
+            len,
+            resource,
+            gpu,
+            compacting: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 }
 
@@ -2373,11 +2429,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let auto_compact = own_compaction();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = rehydrate_flags(job.flags, job.top, auto_compact);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2540,6 +2597,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                generation: next_generation(),
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2823,13 +2881,14 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 const ALLOW_DATA_ACCESS: u32 = 0x100;
 
 fn effective_build_flags_with(top: bool, flags: u32, allow_data_access: bool) -> u32 {
-    let flags = if !top && allow_data_access {
-        flags | ALLOW_DATA_ACCESS
-    } else {
-        flags
-    };
-    if top || (flags & ALLOW_UPDATE != 0 && flags & ALLOW_COMPACTION == 0) {
+    if top {
+        return (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD;
+    }
+    let flags = if allow_data_access { flags | ALLOW_DATA_ACCESS } else { flags };
+    if flags & ALLOW_UPDATE != 0 && flags & ALLOW_COMPACTION == 0 {
         (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else if flags & (ALLOW_UPDATE | 0x20) == 0 {
+        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
     } else {
         flags
     }
@@ -3164,10 +3223,210 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+fn own_compaction_for(raw: Option<&str>, vendor_id: u32) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => vendor_id == NVIDIA_VENDOR_ID,
+    }
+}
+
+/// Whether to compact static prebuilt bottom-level acceleration structures after build.
+/// Enabled by default on NVIDIA (`0x10de`), disabled by default on AMD (`LARP_RT_OWN_COMPACTION` overrides).
+pub(crate) fn own_compaction() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_OWN_COMPACTION").ok();
+        let vendor_id = crate::host::adapter_vendor_id();
+        let on = own_compaction_for(raw.as_deref(), vendor_id);
+        tracing::info!(
+            on,
+            vendor_id = format_args!("{vendor_id:#06x}"),
+            "host ray tracing: static BLAS compaction (LARP_RT_OWN_COMPACTION)"
+        );
+        on
+    })
+}
+
+fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
+    let flags = flags & !0x20;
+    if enabled && !top && flags & ALLOW_UPDATE == 0 {
+        flags | ALLOW_COMPACTION
+    } else {
+        flags
+    }
+}
+
+fn worthwhile_compaction(size: u64, len: u64) -> bool {
+    size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len.saturating_sub(len.div_ceil(10)))
+}
+
+fn disjoint_copy(source: u64, source_size: u64, dest: u64, dest_size: u64) -> bool {
+    source_size != 0
+        && dest_size != 0
+        && source
+            .checked_add(source_size)
+            .zip(dest.checked_add(dest_size))
+            .is_some_and(|(src_end, dst_end)| src_end <= dest || dst_end <= source)
+}
+
+fn compact_most() -> usize {
+    if crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.target()) {
+        256
+    } else {
+        64
+    }
+}
+
+struct Compaction {
+    name: u64,
+    generation: u64,
+    old: Arc<Lease>,
+    new: Arc<Lease>,
+    size: u64,
+    landed: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Compaction {
+    fn drop(&mut self) {
+        if !*self.landed.get_mut() {
+            self.old.compacting.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct Landed(Vec<Arc<Compaction>>);
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        let mut replaced: Vec<Option<Arc<Lease>>> = Vec::with_capacity(self.0.len());
+        {
+            let mut guard = map();
+            let Some(m) = guard.as_mut() else { return };
+            for c in &self.0 {
+                let Some(s) = m.get_mut(&c.name) else { continue };
+                if s.generation != c.generation || !s.compactable {
+                    continue;
+                }
+                s.resource = c.new.resource.clone();
+                s.gpu = c.new.gpu;
+                s.size = c.size;
+                s.compactable = false;
+                s.compacted = None;
+                s.updated = None;
+                s.generation = next_generation();
+                replaced.push(std::mem::replace(&mut s.lease, Some(c.new.clone())));
+                c.landed.store(true, Ordering::Release);
+            }
+            if !replaced.is_empty() {
+                BOTTOMS.fetch_add(1, Ordering::Release);
+            }
+        }
+        for old in replaced.into_iter().flatten() {
+            old.compacting.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn compact_prebuilt_rt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let most = compact_most();
+    let mut found: Vec<(u64, u64, u64)> = Vec::new();
+    {
+        let guard = map_read();
+        let Some(m) = guard.as_ref() else { return };
+        let start = NEXT.load(Ordering::Relaxed);
+        let mut next = start;
+        for (&name, s) in m.range(start..).chain(m.range(..start)).take(most.max(1024)) {
+            next = name.wrapping_add(1);
+            let Some(lease) = s.lease.as_ref() else { continue };
+            if s.top || s.updatable || !s.compactable || lease.compacting.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some((post, _)) = &s.compacted else { continue };
+            if !post.retired.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(size) = s.compacted_size() else { continue };
+            if worthwhile_compaction(size, lease.len) {
+                found.push((name, s.generation, size));
+                if found.len() >= most {
+                    break;
+                }
+            }
+        }
+        NEXT.store(next, Ordering::Relaxed);
+    }
+    if found.is_empty() {
+        return;
+    }
+    let mut taken = Vec::with_capacity(found.len());
+    for (name, generation, size) in found {
+        let Some(new) = Lease::take(size) else { break };
+        taken.push((name, generation, size, Arc::new(new)));
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let mut copies = Vec::with_capacity(taken.len());
+    {
+        let guard = map_read();
+        let Some(m) = guard.as_ref() else { return };
+        for (name, generation, size, new) in taken {
+            let Some(s) = m.get(&name) else { continue };
+            if s.generation != generation || s.top || s.updatable || !s.compactable {
+                continue;
+            }
+            let Some(old) = s.lease.as_ref() else { continue };
+            if s.compacted_size() != Some(size) || size > new.len {
+                continue;
+            }
+            if !disjoint_copy(old.gpu, old.len, new.gpu, new.len) {
+                continue;
+            }
+            if old.compacting.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                copies.push(Arc::new(Compaction {
+                    name,
+                    generation,
+                    old: old.clone(),
+                    new,
+                    size,
+                    landed: std::sync::atomic::AtomicBool::new(false),
+                }));
+            }
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    let before = scoped_uav_barriers(copies.iter().flat_map(|c| [&c.old.resource, &c.new.resource]));
+    let after = scoped_uav_barriers(copies.iter().map(|c| &c.new.resource));
+    l.note_rt_write();
+    // SAFETY: open list with disjoint `DEFAULT` RT leases kept alive through retirement.
+    unsafe {
+        l4.ResourceBarrier(&before);
+        for c in &copies {
+            l4.CopyRaytracingAccelerationStructure(
+                c.new.gpu,
+                c.old.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        l4.ResourceBarrier(&after);
+    }
+    l.hold(Box::new(copies.clone()));
+    l.defer_host(move || crate::host::retire(Landed(copies.clone())));
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    if own_compaction() && !rehydrate && jobs.iter().any(|j| j.top) {
+        compact_prebuilt_rt(l, &l4);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3388,7 +3647,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| {
+                    s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.as_ref().is_some_and(|l| !l.compacting.load(Ordering::Acquire))
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3514,6 +3777,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    generation: next_generation(),
                 },
             );
             descs.push((
@@ -3659,6 +3923,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
+    if let Some(p) = &post {
+        let retired = p.retired.clone();
+        l.defer_host(move || crate::host::retire(RetiredPost(retired.clone())));
+    }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3679,7 +3947,11 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(Arc::new(PostBuild {
+        resource,
+        data,
+        retired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -5474,8 +5746,10 @@ mod tests {
             super::effective_build_flags(false, fast_trace | allow_update),
             allow_update | fast_build
         );
-        // Static / compacted BLAS keeps PREFER_FAST_TRACE.
+        // Static / compacted BLAS keeps/gains PREFER_FAST_TRACE.
         assert_eq!(super::effective_build_flags(false, fast_trace), fast_trace);
+        assert_eq!(super::effective_build_flags(false, 0), fast_trace);
+        assert_eq!(super::effective_build_flags(false, fast_build), fast_trace);
         assert_eq!(
             super::effective_build_flags(false, fast_trace | allow_update | allow_compact),
             fast_trace | allow_update | allow_compact
@@ -5550,5 +5824,35 @@ mod tests {
         assert!(scoped_uav_barriers(std::iter::empty::<&ID3D12Resource>()).is_empty());
         assert_eq!(build_barriers(&[], None, true).len(), 1);
         assert_eq!(uav_barrier().Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    }
+
+    #[test]
+    fn ready_counts_uses_vram_default_and_own_compaction_is_nvidia_only_by_default() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, CountsHeap, NVIDIA_VENDOR_ID, counts_heap_for,
+            disjoint_copy, own_compaction_for, rehydrate_flags, worthwhile_compaction,
+        };
+
+        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
+
+        // LARP_RT_OWN_COMPACTION defaults ON for NVIDIA (0x10de) and OFF for AMD (0x1002) / unknown.
+        assert!(own_compaction_for(None, NVIDIA_VENDOR_ID));
+        assert!(!own_compaction_for(None, 0x1002));
+        assert!(!own_compaction_for(None, 0));
+        assert!(!own_compaction_for(Some("0"), NVIDIA_VENDOR_ID));
+        assert!(own_compaction_for(Some("1"), 0x1002));
+
+        // Only static non-updatable BLASes receive ALLOW_COMPACTION when enabled.
+        assert_eq!(rehydrate_flags(0x20, false, true), ALLOW_COMPACTION);
+        assert_eq!(rehydrate_flags(0x20 | ALLOW_UPDATE, false, true), ALLOW_UPDATE);
+        assert_eq!(rehydrate_flags(0x20, true, true), 0);
+        assert_eq!(rehydrate_flags(0, false, false), 0);
+
+        assert!(worthwhile_compaction(1024, 4096));
+        assert!(!worthwhile_compaction(3900, 4096));
+        assert!(!worthwhile_compaction(0, 4096));
+        assert!(disjoint_copy(0x1000, 0x1000, 0x2000, 0x1000));
+        assert!(!disjoint_copy(0x1000, 0x1001, 0x2000, 0x1000));
     }
 }

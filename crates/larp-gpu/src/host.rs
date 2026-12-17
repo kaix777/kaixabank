@@ -1920,6 +1920,8 @@ pub(crate) struct HostList {
     rt_reads: std::sync::atomic::AtomicBool,
     /// Whether `deferred().copies` contains any `Step::GpuWrite` targeting a carded shadow copy.
     has_carded_writes: std::sync::atomic::AtomicBool,
+    /// Whether this list is currently holding deferred draws for `LARP_DRAW_SORT`.
+    sorting: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -6167,6 +6169,7 @@ impl Host {
                 rt_writes: std::sync::atomic::AtomicBool::new(false),
                 rt_reads: std::sync::atomic::AtomicBool::new(false),
                 has_carded_writes: std::sync::atomic::AtomicBool::new(false),
+                sorting: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -10094,6 +10097,7 @@ impl HostList {
         self.rt_writes.store(false, Ordering::Relaxed);
         self.rt_reads.store(false, Ordering::Relaxed);
         self.has_carded_writes.store(false, Ordering::Relaxed);
+        self.sorting.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -10535,6 +10539,14 @@ impl HostList {
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
+    pub(crate) fn is_sorting(&self) -> bool {
+        self.sorting.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn sorting(&self, held: bool) {
+        self.sorting.store(held, Ordering::Relaxed);
+    }
+
     pub(crate) fn untouched(&self) -> bool {
         {
             let deferred = self.deferred();

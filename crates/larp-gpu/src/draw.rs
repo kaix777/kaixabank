@@ -25,6 +25,91 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+/// A mesh draw kept for [`LARP_DRAW_SORT`] (`State::keep` / `State::sort_flush`).
+struct Deferred {
+    pipeline: usize,
+    graphics: Vec<Root>,
+    tables: Vec<(u64, Described)>,
+    stencil: Option<u32>,
+    quad: Option<u64>,
+    what: Kept,
+}
+
+/// Payload for a deferred mesh draw: either a single indirect record or a
+/// 3D `DispatchMesh(x, y, z)` call (preserving all three dimensions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    Record { stride: u32, arguments: u64 },
+    Groups(u32, u32, u32),
+}
+
+const SORT_MOST: usize = 4096;
+
+/// Whether order-free mesh draws are sorted by pipeline (`LARP_DRAW_SORT=0` disables, `=2` logs counts).
+pub(crate) fn draw_sort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DRAW_SORT").is_ok_and(|v| v.trim() == "0");
+        if on {
+            tracing::info!("draws: order-free mesh draws are recorded pipeline by pipeline (LARP_DRAW_SORT=0 turns it off)");
+        }
+        on
+    })
+}
+
+fn sort_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DRAW_SORT").is_ok_and(|v| v.trim() == "2"))
+}
+
+fn sort_count(draws: u64, changes: [u64; 2]) {
+    if !sort_counts() {
+        return;
+    }
+    static N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    N[0].fetch_add(draws, Ordering::Relaxed);
+    N[1].fetch_add(1, Ordering::Relaxed);
+    N[2].fetch_add(changes[0], Ordering::Relaxed);
+    N[3].fetch_add(changes[1], Ordering::Relaxed);
+    let Ok(mut since) = SINCE.try_lock() else { return };
+    let secs = since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+    if secs >= 5.0 {
+        let per = |i: usize| N[i].swap(0, Ordering::Relaxed) as f64 / secs;
+        tracing::info!(
+            "draw sort: {:.0} draws/s kept in {:.0} runs; pipeline changes {:.0} original, {:.0} sorted",
+            per(0),
+            per(1),
+            per(2),
+            per(3),
+        );
+        *since = Some(std::time::Instant::now());
+    }
+}
+
+/// Returns whether a mesh draw can be safely reordered without changing output.
+fn is_order_free_mesh(order_free: bool, mesh: bool, any_stores: bool, queries_open: bool) -> bool {
+    !queries_open && order_free && mesh && !any_stores
+}
+
+/// Computes the pipeline-grouped replay order for `keys` = `(pipeline, quad_active, stencil)`
+/// preserving first-seen pipeline order, then `stencil`, then original draw index.
+fn sort_deferred_order(keys: &[(usize, bool, Option<u32>)]) -> (Vec<usize>, [u64; 2]) {
+    let mut first: crate::host::FastMap<(usize, bool), u32> = Default::default();
+    let mut order: Vec<(u32, Option<u32>, usize)> = Vec::with_capacity(keys.len());
+    let mut changes = [0u64; 2];
+    let mut last = 0usize;
+    for (i, &(pipeline, quad_active, stencil)) in keys.iter().enumerate() {
+        let rank = *first.entry((pipeline, quad_active)).or_insert(i as u32);
+        order.push((rank, stencil, i));
+        changes[0] += u64::from(pipeline != last);
+        last = pipeline;
+    }
+    order.sort_unstable();
+    changes[1] = first.len() as u64;
+    (order.into_iter().map(|(_, _, i)| i).collect(), changes)
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -455,6 +540,12 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Draws held for pipeline-grouped sorting (`LARP_DRAW_SORT`).
+    deferred: Vec<Deferred>,
+    /// Recycled root-argument vectors from flushed `Deferred` entries.
+    deferred_roots: Vec<Vec<Root>>,
+    /// Latest stencil reference set while draws are deferred.
+    stencil_kept: Option<u32>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2124,6 +2215,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            deferred,
+            deferred_roots: _,
+            stencil_kept,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2190,6 +2284,8 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *stencil_kept = None;
+        deferred.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2599,6 +2695,10 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if !self.deferred.is_empty() {
+            self.stencil_kept = Some(reference);
+            return;
+        }
         if !list.has_pass_state_left() && self.stencil == Some(reference) {
             return;
         }
@@ -4814,8 +4914,18 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `(x, y, z)` thread groups on the host.
+    /// Runs a mesh dispatch of `(x, y, z)` thread groups, deferring order-free
+    /// draws when `LARP_DRAW_SORT` is enabled.
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        if draw_sort() && self.sortable(list) {
+            self.keep(list, Kept::Groups(x, y, z));
+            return;
+        }
+        self.sort_flush(list);
+        self.dispatch_mesh_now(list, x, y, z);
+    }
+
+    fn dispatch_mesh_now(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         if self.masked_out() {
             return;
         }
@@ -6436,6 +6546,116 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        const MESH: u32 = 10;
+        if draw_sort() && kind == MESH && max == 1 && count.is_none() && self.sortable(list) {
+            self.keep(list, Kept::Record { stride, arguments });
+            return true;
+        }
+        self.sort_flush(list);
+        self.execute_indirect_now(list, (kind, stride, max), arguments, count)
+    }
+
+    fn sortable(&self, list: &HostList) -> bool {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let any_stores = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores || t.stores_images
+        });
+        is_order_free_mesh(p.order_free, p.mesh, any_stores, list.queries().open())
+    }
+
+    fn keep(&mut self, list: &HostList, what: Kept) {
+        let mut graphics = self.deferred_roots.pop().unwrap_or_default();
+        graphics.clone_from(&self.graphics);
+        let tables = self.table_slots[0].iter().map(|t| (t.table, t.described)).collect();
+        if self.deferred.is_empty() {
+            list.sorting(true);
+        }
+        let stencil = self.stencil_kept.or(self.stencil);
+        self.deferred.push(Deferred {
+            pipeline: self.pipeline,
+            graphics,
+            tables,
+            stencil,
+            quad: self.quad_mask,
+            what,
+        });
+        if self.deferred.len() >= SORT_MOST {
+            self.sort_flush(list);
+        }
+    }
+
+    /// Replays draws deferred for `LARP_DRAW_SORT` grouped by pipeline in first-seen
+    /// order, restoring each draw's root arguments, descriptor tables, quad mask,
+    /// and stencil ref, and finally restoring the title's live state.
+    pub(crate) fn sort_flush(&mut self, list: &HostList) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        list.sorting(false);
+        let mut kept = std::mem::take(&mut self.deferred);
+        let keys: Vec<(usize, bool, Option<u32>)> = kept
+            .iter()
+            .map(|d| (d.pipeline, d.quad.is_some_and(|m| m != u64::MAX), d.stencil))
+            .collect();
+        let (order, changes) = sort_deferred_order(&keys);
+        let title = (self.pipeline, std::mem::take(&mut self.graphics));
+        let title_tables: Vec<(u64, Described)> = self.table_slots[0].iter().map(|t| (t.table, t.described)).collect();
+        let title_stencil = self.stencil_kept.take();
+        let title_quad = (self.quad_mask, self.quad_classed);
+        for i in order {
+            let d = &mut kept[i];
+            self.pipeline = d.pipeline;
+            (self.quad_mask, self.quad_classed) = (d.quad, None);
+            std::mem::swap(&mut self.graphics, &mut d.graphics);
+            self.tables_as(&d.tables);
+            if let Some(reference) = d.stencil {
+                self.set_stencil_ref(list, reference);
+            }
+            match d.what {
+                Kept::Record { stride, arguments } => {
+                    self.execute_indirect_now(list, (10, stride, 1), arguments, None);
+                }
+                Kept::Groups(x, y, z) => self.dispatch_mesh_now(list, x, y, z),
+            }
+            std::mem::swap(&mut self.graphics, &mut d.graphics);
+        }
+        (self.pipeline, self.graphics) = title;
+        (self.quad_mask, self.quad_classed) = title_quad;
+        self.tables_as(&title_tables);
+        if let Some(reference) = title_stencil {
+            self.set_stencil_ref(list, reference);
+        }
+        sort_count(kept.len() as u64, changes);
+        for d in kept.drain(..) {
+            if self.deferred_roots.len() < 64 {
+                self.deferred_roots.push(d.graphics);
+            }
+        }
+        self.deferred = kept;
+    }
+
+    fn tables_as(&mut self, tables: &[(u64, Described)]) {
+        let slots = &mut self.table_slots[0];
+        if slots.len() < tables.len() {
+            slots.resize_with(tables.len(), SlotTable::default);
+        }
+        for (at, &(table, described)) in slots.iter_mut().zip(tables) {
+            if at.table != table || at.described != described {
+                (at.table, at.described, at.built.made) = (table, described, false);
+            }
+        }
+    }
+
+    fn execute_indirect_now(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -7455,5 +7675,38 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn draw_sort_preserves_3d_mesh_groups_and_skips_blend_uav_and_queries() {
+        use super::{Kept, is_order_free_mesh, sort_deferred_order};
+
+        // Only order-free opaque mesh pipelines without shader stores and without open queries may be deferred.
+        assert!(is_order_free_mesh(true, true, false, false));
+        assert!(!is_order_free_mesh(false, true, false, false)); // e.g. blended or non-depth-ordering PSO
+        assert!(!is_order_free_mesh(true, true, true, false)); // shader writes UAV/buffer stores
+        assert!(!is_order_free_mesh(true, false, false, false)); // non-mesh pipeline
+        assert!(!is_order_free_mesh(true, true, false, true)); // open occlusion query
+
+        // Gate 4: 3D DispatchMesh(x, y, z) payloads keep all 3 dimensions intact after pipeline-grouped sorting.
+        let draws = [
+            (10usize, false, Some(1u32), Kept::Groups(4, 3, 2)),
+            (20usize, false, Some(2u32), Kept::Groups(8, 5, 7)),
+            (10usize, false, Some(1u32), Kept::Groups(2, 9, 6)),
+            (20usize, true, Some(2u32), Kept::Record { stride: 12, arguments: 0x2000 }),
+        ];
+        let keys: Vec<_> = draws.iter().map(|&(p, q, s, _)| (p, q, s)).collect();
+        let (order, changes) = sort_deferred_order(&keys);
+        let replayed: Vec<_> = order.into_iter().map(|i| (draws[i].0, draws[i].3)).collect();
+        assert_eq!(
+            replayed,
+            vec![
+                (10usize, Kept::Groups(4, 3, 2)),
+                (10usize, Kept::Groups(2, 9, 6)),
+                (20usize, Kept::Groups(8, 5, 7)),
+                (20usize, Kept::Record { stride: 12, arguments: 0x2000 }),
+            ]
+        );
+        assert_eq!(changes, [4, 3]);
     }
 }
