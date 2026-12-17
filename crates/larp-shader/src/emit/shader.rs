@@ -231,6 +231,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// LowPrecisionPresent and UseNativeLowPrecision: the program has native 16-bit
+    /// types (`SFI0` Native16BitOps), declared from the module's types at the finish.
+    pub const NATIVE_16BIT: u64 = 1 << 5 | 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -830,10 +833,15 @@ impl Shader {
         self.m.set_fast_fp(super::rdna4_fast_fp());
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // `LARP_UNIFORM_LOADS`: before the clean-up; compute programs only.
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        if compute && super::uniform_loads() && self.m.first_lane_loads() > 0 {
+            self.flags |= flags::WAVE_OPS;
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = super::bitcode::opt::passes_for(super::shader_opt(), compute);
         if passes != 0 {
             let branches = super::bitcode::opt::AmdBranches::for_shader(
                 super::lower::host_is_amd(),
@@ -1089,6 +1097,10 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
+        // Native 16-bit types (`super::native_half`), as the module's types have them.
+        if self.m.native16() {
+            self.flags |= flags::NATIVE_16BIT;
+        }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
@@ -1225,6 +1237,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

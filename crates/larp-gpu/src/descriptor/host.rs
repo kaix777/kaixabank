@@ -1165,6 +1165,18 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// The shift in bytes currently recorded for host slot `slot` in this
+    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
+    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
+    /// `SHIFT_STRUCTURE` for acceleration-structure views).
+    #[inline]
+    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
+        self.shifts
+            .as_ref()
+            .and_then(|s| s.2.held.get(slot as usize))
+            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)

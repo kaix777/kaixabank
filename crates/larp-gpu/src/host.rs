@@ -1612,6 +1612,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia_windows(is_nv && !on_wine());
         let generation = ids.filter(|_| is_amd).and_then(|(_, dev)| crate::amdgen::generation(dev));
         larp_shader::emit::set_host_rdna4(generation == Some(crate::amdgen::AmdGen::Rdna4));
+        larp_shader::emit::set_host_packed_shifts(generation != Some(crate::amdgen::AmdGen::Rdna4));
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device

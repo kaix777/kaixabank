@@ -243,6 +243,81 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`native_half`] as given, whatever the switch says.
+    pub(super) static TEST_NATIVE_HALF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_NATIVE_HALF`: the console's 16-bit float results are narrowed by the card's own
+/// conversion (`fptrunc` to a native `half`, SM 6.2 16-bit types) instead of on the bits.
+/// On by default on Windows, off under Wine; `0` / `1` say otherwise.
+pub fn native_half() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_HALF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_NATIVE_HALF"))
+}
+
+/// `LARP_UNIFORM_LOADS`: in a compute program, each 32-bit element a buffer or texture read
+/// gives at a wave-uniform place goes through `WaveReadLaneFirst` at once
+/// ([`bitcode::Module::first_lane_loads`]). On by default on Windows, off under Wine;
+/// `0` / `1` say otherwise.
+pub fn uniform_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_UNIFORM_LOADS"))
+}
+
+/// `LARP_NATIVE_BFE`: a bit-field extract with a width and offset only known at run time
+/// (`s_bfe_u32` / `s_bfe_i32`) uses the card's own one-op `Ubfe` / `Ibfe` where the width is
+/// under 32. Exact. On by default on every host; `0` disables it.
+pub fn native_bfe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_NATIVE_BFE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => true,
+    })
+}
+
+/// The host's lists hold the alignment of every view they name ([`packed_shifts`]): set by
+/// `larp-gpu` when it makes its device, before any translation.
+static HOST_PACKED_SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the host's default for [`packed_shifts`].
+pub fn set_host_packed_shifts(on: bool) {
+    HOST_PACKED_SHIFTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`packed_shifts`] as given, whatever the host and the switch.
+    pub(super) static TEST_PACKED_SHIFTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the bytes a raw view begins early by come from the bits the layer packs into a
+/// table's word, in place of the host's table of shifts. Disabled by default on RDNA 4
+/// (`0x7550`/`0x7590`), enabled on RDNA 3 and other hosts unless `LARP_PACKED_SHIFT` overrides.
+pub fn packed_shifts() -> bool {
+    #[cfg(test)]
+    if let Some(packed) = TEST_PACKED_SHIFTS.get() {
+        return packed;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_PACKED_SHIFT").ok().as_deref().map(str::trim) {
+            Some("1" | "on") => Some(true),
+            Some("0" | "off") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(|| {
+        HOST_PACKED_SHIFTS.load(std::sync::atomic::Ordering::Relaxed) && !lower::host_is_rdna4()
+    })
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -261,20 +336,30 @@ pub fn join_edges() -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    asked.unwrap_or_else(default_shader_opt)
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+/// The passes run where `LARP_SHADER_OPT` names none.
+fn default_shader_opt() -> u32 {
+    bitcode::opt::ALL
+        | if lower::host_is_amd() {
+            bitcode::opt::TAILS | bitcode::opt::VALUES
+        } else {
+            0
+        }
+}
+
+/// `LARP_SHADER_OPT`'s value; `None` when it is unset or unreadable.
+fn parse_shader_opt(value: Option<&str>) -> Option<u32> {
     let parsed = value
         .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
+        .and_then(|v| match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map(|n| n & (bitcode::opt::ALL | bitcode::opt::LAST))
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

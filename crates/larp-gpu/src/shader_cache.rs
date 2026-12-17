@@ -106,6 +106,10 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::ray_guard()),
             u8::from(larp_shader::emit::sites::host_ray_queries()),
             u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
+            u8::from(larp_shader::emit::native_half()),
+            u8::from(larp_shader::emit::uniform_loads()),
+            u8::from(larp_shader::emit::native_bfe()),
+            u8::from(larp_shader::emit::packed_shifts()),
         ]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());

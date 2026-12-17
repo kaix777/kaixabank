@@ -135,4 +135,16 @@ mod tests {
         assert_eq!(driver_version(v(32, 0, 23033, 1002)), "32.0.23033.1002");
         assert_eq!(driver_version(v(32, 0, 21045, 29003)), "32.0.21045.29003");
     }
+
+    #[test]
+    fn packed_shifts_disabled_for_rdna4_enabled_for_rdna3() {
+        // RX 9070 XT (0x7550) and RX 9060 XT (0x7590) are RDNA 4 -> packed shifts OFF.
+        assert_eq!(generation(0x7550), Some(AmdGen::Rdna4));
+        assert_eq!(generation(0x7590), Some(AmdGen::Rdna4));
+        // RX 7900 XTX (0x744c) is RDNA 3 -> packed shifts ON.
+        assert_eq!(generation(0x744c), Some(AmdGen::Rdna3));
+        assert!(generation(0x7550) == Some(AmdGen::Rdna4));
+        assert!(generation(0x7590) == Some(AmdGen::Rdna4));
+        assert!(generation(0x744c) != Some(AmdGen::Rdna4));
+    }
 }

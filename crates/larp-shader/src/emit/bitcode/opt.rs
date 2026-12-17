@@ -42,6 +42,8 @@
 
 mod amd_branches;
 pub(crate) use amd_branches::AmdBranches;
+mod tails;
+mod values;
 
 use std::hash::{Hash, Hasher};
 
@@ -72,10 +74,28 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// On an AMD host by default: a join in a loop that a branch's region is entered by from the
+/// side is copied into each block that jumps to it (`tails.rs`), after every other pass. Not
+/// in [`ALL`]: [`REUSE`] could join what it copied again.
+pub const TAILS: u32 = 4096;
+/// On an AMD host by default: what a compute program works out again in many branches is
+/// worked out once, between its operands and its readers (`values.rs`), where that is much of
+/// the program. Not in [`ALL`]: only in compute programs ([`passes_for`]).
+pub const VALUES: u32 = 16384;
+/// The passes outside [`ALL`] that `LARP_SHADER_OPT` can ask for.
+pub const LAST: u32 = TAILS | VALUES;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+/// The passes to run over a program's module, of those asked for: [`VALUES`] only over a compute
+/// program (in a pixel program a derivative reads its operand in the lanes beside it, which need
+/// not run the block a value went down to).
+pub fn passes_for(asked: u32, compute: bool) -> u32 {
+    let passes = asked & (MODULE | LAST);
+    if compute { passes } else { passes & !VALUES }
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -331,15 +351,15 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: immediate dominator (`0` for entry, `usize::MAX` if unreachable).
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
     /// Per block: depth in dominator tree (`0` for entry).
     depth: Vec<usize>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
 }
 
 impl Tree {
@@ -420,7 +440,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -489,7 +509,7 @@ impl Module {
         if branches == AmdBranches::Skinning {
             self.fold_ped_search();
         }
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | VALUES) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
@@ -529,12 +549,21 @@ impl Module {
         if branches == AmdBranches::Classifier && self.branch_on_plain_conditions() {
             dead_clean = false;
         }
+        if passes & VALUES != 0 && self.blocks.len() > 1 {
+            let effects = effects.as_deref().expect("effects computed");
+            if self.place_shared_values(passes, effects, values::MIN_MERGED) {
+                dead_clean = false;
+            }
+        }
         if passes & DEAD != 0 {
             let effects = effects.as_deref().expect("effects computed");
             if !dead_clean {
                 self.drop_dead_insts(effects);
             }
             self.dedup_barriers(effects);
+            if passes & TAILS != 0 {
+                self.copy_tails();
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
@@ -633,7 +662,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -717,7 +746,7 @@ impl Module {
         }
     }
 
-    fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
         loop {
             if b == a {
                 return true;
@@ -1050,8 +1079,42 @@ impl Module {
         }
     }
 
+    /// Whether a `dx.op.*` name and arguments represent a pure value-only math
+    /// intrinsic safe to execute speculatively (never accesses descriptors,
+    /// resources, inputs, memory, or neighbor quad lanes, and never traps on
+    /// any bit pattern).
+    pub(super) fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        let const_opcode = || match args.first() {
+            Some(&V::Const(c)) => match self.consts.get(c as usize) {
+                Some((_, Const::Int(op))) => Some(*op),
+                _ => None,
+            },
+            _ => None,
+        };
+        match base {
+            "unary" => matches!(const_opcode(), Some(6..=30)),
+            "binary" => matches!(const_opcode(), Some(35..=40)),
+            "unaryBits"
+            | "tertiary"
+            | "quaternary"
+            | "isSpecialFloat"
+            | "legacyF16ToF32"
+            | "legacyF32ToF16"
+            | "bitcastI16toF16"
+            | "bitcastF16toI16"
+            | "makeDouble"
+            | "splitDouble"
+            | "dot2AddHalf"
+            | "dot2"
+            | "dot3"
+            | "dot4" => true,
+            _ => false,
+        }
+    }
+
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -1915,7 +1978,7 @@ impl Module {
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    pub(super) fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();

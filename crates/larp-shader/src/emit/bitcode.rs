@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+mod uniform;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -90,6 +91,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// `half`: native 16-bit floats (`crate::emit::native_half`).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -170,6 +173,10 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// f32 to `half`, rounded to nearest even.
+    FpTrunc = 7,
+    /// `half` to f32, exact.
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -355,6 +362,23 @@ impl Module {
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
+    }
+    /// `half` (native 16-bit floats; the module then declares them, [`Module::native16`]).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    /// Whether an instruction of the module's blocks gives a 16-bit value: it is then
+    /// written with DXIL's layout for native 16-bit types, and its program declares them
+    /// (`UseNativeLowPrecision`). By what is left in the blocks, not by the types made: a
+    /// clean-up that removed the last 16-bit instruction (a half read back as the f32 it
+    /// came from) leaves the type behind, and the validator compares the flags with the
+    /// code.
+    pub(crate) fn native16(&self) -> bool {
+        let is16 = |i: &u32| {
+            let ty = self.insts[*i as usize].ty;
+            matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16))
+        };
+        self.blocks.iter().any(|b| b.phis.iter().chain(&b.body).any(is16))
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -1150,6 +1174,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1179,11 +1204,14 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // DXIL's two layouts: 16-bit types are 16-bit aligned where the program declares
+        // native 16-bit types (as DXC writes them with -enable-16bit-types).
+        let layout: &[u8] = if self.native16() {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
