@@ -616,11 +616,56 @@ pub fn shader_opt() -> u32 {
     asked.unwrap_or_else(default_shader_opt)
 }
 
+fn parse_bool_override(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_SHADER_REMAT` (exact, default ON on native Windows AMD; `0`/`off` disables):
+/// rematerialises cheap uniform/fixed-read expressions close to far reads.
+pub fn shader_remat() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_override(std::env::var("LARP_SHADER_REMAT").ok().as_deref()))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+/// `LARP_SHADER_NEST` (exact, default ON on native Windows AMD; `0`/`off` disables):
+/// nests large fan-in joins along the dominator tree to curb VGPR carry state.
+pub fn shader_nest() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_override(std::env::var("LARP_SHADER_NEST").ok().as_deref()))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+/// `LARP_SHADER_WAVE32` (opt-in `=1`/`on`, default OFF): sets `WaveSize(32)` on
+/// wave-independent compute/mesh shaders with no wave intrinsics for A/B testing on RDNA 3.
+pub fn shader_wave32_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_bool_override(std::env::var("LARP_SHADER_WAVE32").ok().as_deref()).unwrap_or(false)
+    })
+}
+
 /// The passes run where `LARP_SHADER_OPT` names none.
 fn default_shader_opt() -> u32 {
     bitcode::opt::ALL
         | if lower::host_is_amd() {
             bitcode::opt::TAILS | bitcode::opt::VALUES
+        } else {
+            0
+        }
+        | if shader_remat() {
+            bitcode::opt::REMAT
+        } else {
+            0
+        }
+        | if shader_nest() {
+            bitcode::opt::NEST
         } else {
             0
         }
@@ -1820,5 +1865,17 @@ mod no_live_quads_tests {
         assert_eq!(parse_no_live_quads(Some("all")), NoLiveQuads::All);
         assert_eq!(parse_no_live_quads(Some("1")), NoLiveQuads::All);
         assert_eq!(parse_no_live_quads(None), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn shader_pass_overrides_parse_on_off_and_default() {
+        use super::parse_bool_override;
+        assert_eq!(parse_bool_override(None), None);
+        assert_eq!(parse_bool_override(Some(" 1 ")), Some(true));
+        assert_eq!(parse_bool_override(Some("ON")), Some(true));
+        assert_eq!(parse_bool_override(Some("0")), Some(false));
+        assert_eq!(parse_bool_override(Some("False")), Some(false));
+        assert_eq!(parse_bool_override(Some("bogus")), None);
+        assert!(!super::shader_wave32_opt());
     }
 }

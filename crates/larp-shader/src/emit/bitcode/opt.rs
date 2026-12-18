@@ -50,6 +50,8 @@ mod flm_bounds;
 pub(crate) mod guarded;
 mod mesh_fold_v2;
 mod narrow_selects;
+mod nest;
+mod remat;
 mod tails;
 mod values;
 
@@ -148,10 +150,16 @@ pub const WAVESPLIT: u32 = 1024;
 pub const DESCHOIST: u32 = 2048;
 /// D2-5: effect-aware memory-barrier coalescing.
 pub const MEMFENCE: u32 = 8192;
+/// On Windows AMD by default (`LARP_SHADER_REMAT`, exact): pure/fixed-read expressions
+/// recomputed close to far reads to curb VGPR pressure across wide CFG joins (`remat.rs`).
+pub const REMAT: u32 = 1 << 15;
+/// On Windows AMD by default (`LARP_SHADER_NEST`, exact): deep fan-in joins nested along
+/// the dominator tree so AMD's compiler avoids carry-state registers (`nest.rs`).
+pub const NEST: u32 = 1 << 16;
 /// All D2 exact lifting passes (`LARP_SHADER_D2`, default ON).
 pub const D2: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
 /// The passes outside [`ALL`] that `LARP_SHADER_OPT` can ask for.
-pub const LAST: u32 = TAILS | VALUES;
+pub const LAST: u32 = TAILS | VALUES | REMAT | NEST;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -648,7 +656,7 @@ impl Module {
         if branches == AmdBranches::Skinning {
             self.fold_ped_search();
         }
-        let need_effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | VALUES | D2) != 0)
+        let need_effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | VALUES | D2 | REMAT) != 0)
             || crate::emit::load_vectorize_align_enabled();
         let mut effects = need_effects.then(|| self.effects());
         let mut dead_clean = false;
@@ -783,16 +791,25 @@ impl Module {
                 dead_clean = false;
             }
         }
+        if passes & REMAT != 0 {
+            let effects_now = self.effects();
+            if self.rematerialise(&effects_now) {
+                dead_clean = false;
+            }
+        }
+        if passes & NEST != 0 {
+            self.nest_joins();
+        }
         if passes & DEAD != 0 {
-            let effects_ref = effects.as_deref().expect("effects computed");
+            let effects_now = self.effects();
             if !dead_clean {
-                self.drop_dead_insts(effects_ref);
+                self.drop_dead_insts(&effects_now);
             }
             if passes & FOLD != 0 && self.coalesce_ray_queries() {
-                self.drop_dead_insts(effects_ref);
+                self.drop_dead_insts(&effects_now);
             }
             self.dedup_discards();
-            self.dedup_barriers(effects_ref);
+            self.dedup_barriers(&effects_now);
             if passes & TAILS != 0 {
                 self.copy_tails();
             }

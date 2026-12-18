@@ -1016,6 +1016,15 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if super::shader_wave32_opt()
+                && self.wave_size.is_none()
+                && (self.flags & flags::WAVE_OPS) == 0
+                && (compute || self.mesh.is_some())
+                && self.geometry.is_none()
+                && self.threads.is_some_and(|t| t.iter().product::<u32>() % 32 == 0)
+            {
+                self.wave_size = Some(32);
+            }
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
