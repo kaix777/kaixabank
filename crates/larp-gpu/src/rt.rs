@@ -697,6 +697,7 @@ fn far_scene(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option
         let instance = plain_instance(bottom.GetGPUVirtualAddress());
         std::ptr::copy_nonoverlapping(instance.as_ptr().cast::<u8>(), data.add(INSTANCE_AT), size_of_val(&instance));
         let built = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+        list.note_gpu_work();
         list.list.ResourceBarrier(&[built]);
     }
     let top = build_own(
@@ -2634,6 +2635,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(pool_uav_barrier);
         // SAFETY: an open list; both structures (and the positions pool) live while the list holds them.
         unsafe {
+            l.note_gpu_work();
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
@@ -2648,6 +2650,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.note_gpu_work();
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -3506,6 +3509,7 @@ fn compact_prebuilt_rt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     l.note_rt_write();
     // SAFETY: open list with disjoint `DEFAULT` RT leases kept alive through retirement.
     unsafe {
+        l.note_gpu_work();
         l4.ResourceBarrier(&before);
         for c in &copies {
             l4.CopyRaytracingAccelerationStructure(
@@ -3572,6 +3576,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                    l.note_gpu_work();
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
@@ -3590,6 +3595,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                    l.note_gpu_work();
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
@@ -3681,6 +3687,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.note_gpu_work();
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3696,6 +3703,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             })
             .collect();
         // SAFETY: an open list, live buffers in unordered access.
+        l.note_gpu_work();
         unsafe { l.list.ResourceBarrier(&barriers) };
         for w in &written {
             l.keep(w);
@@ -3961,6 +3969,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         if !instances_prepared.arrays.is_empty() {
             // SAFETY: an open list; scoped to the instance dispatch's shared writes.
+            l.note_gpu_work();
             unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
         }
         if passes {
@@ -3984,7 +3993,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             if !instances_prepared.arrays.is_empty() {
                 // SAFETY: an open list; scoped to the instance dispatch's shared writes.
-                unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+                l.note_gpu_work();
+            unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
             }
             scratch_pool.give(written, tables, build_resources, descs, build_memory, writes, tops, rt_ranges);
             return passes;
@@ -4002,6 +4012,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     if !before.is_empty() {
         // SAFETY: an open list; the post-build buffer starts in common.
+        l.note_gpu_work();
         unsafe { l4.ResourceBarrier(&before) };
     }
     l.used_pipeline("[layer: host ray-tracing builds]");
@@ -4147,6 +4158,7 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
+            l.note_gpu_work();
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             copied_any = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
@@ -4471,6 +4483,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootShaderResourceView(2, ib);
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.note_gpu_work();
                 l.list.Dispatch(groups, 1, 1);
             }
             first += triangles;

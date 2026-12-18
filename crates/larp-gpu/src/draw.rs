@@ -4123,6 +4123,7 @@ impl State {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
+                list.note_gpu_work();
                 unsafe {
                     let mut base = 0;
                     while base < x {
@@ -4135,7 +4136,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                list.note_gpu_work();
+                unsafe { list.list.Dispatch(x, y, z) };
+            }
         }
         order_after(list, p);
         #[cfg(feature = "diagnostics")]
@@ -4954,6 +4958,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
                     // SAFETY: an open list with everything set.
+                    list.note_gpu_work();
                     unsafe { l6.DispatchMesh(x, y, z) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
@@ -6335,6 +6340,7 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             // SAFETY: an open list with everything set.
+            list.note_gpu_work();
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -6506,6 +6512,7 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             // SAFETY: an open list with everything set.
+            list.note_gpu_work();
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -6842,6 +6849,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        list.note_gpu_work();
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {

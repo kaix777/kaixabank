@@ -1236,6 +1236,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.note_gpu_work();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1272,6 +1273,7 @@ const RT_SYNC_GLOBAL: Global = Global {
 /// Compute shading, and Copy stages (avoiding `SYNC_ALL` graphics stalls while
 /// preserving scratch/AS serialization and TDR safety on AMD RDNA 3).
 pub(crate) fn rt_sync(list: &HostList) {
+    list.note_gpu_work();
     record(&list.list7, &[RT_SYNC_GLOBAL], &[]);
 }
 
@@ -1298,6 +1300,7 @@ pub(crate) fn rt_global_barrier(
         sync: [sync_before, sync_after],
         access: [access_before, access_after],
     };
+    list.note_gpu_work();
     record(&list.list7, &[g], &[]);
 }
 
@@ -1422,6 +1425,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.note_gpu_work();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1462,6 +1466,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.note_gpu_work();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

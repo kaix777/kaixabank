@@ -19,6 +19,10 @@ fn coalesce_sends_for(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn skip_empty_lists_for(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -26,6 +30,21 @@ pub(super) fn on() -> bool {
         tracing::info!(
             on,
             "graphics prelude sends coalesced into submission (LARP_COALESCE_SENDS)"
+        );
+        on
+    })
+}
+
+/// Whether empty GPU command lists (no draws, dispatches, copies, clears,
+/// queries, or barriers) are omitted from `ExecuteCommandLists`
+/// (`LARP_SKIP_EMPTY_LISTS`, default ON; `0`/`off`/`false`/`no` disables).
+pub(super) fn skip_empty_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = skip_empty_lists_for(std::env::var("LARP_SKIP_EMPTY_LISTS").ok().as_deref());
+        tracing::info!(
+            on,
+            "empty GPU command lists skipped at submission (LARP_SKIP_EMPTY_LISTS)"
         );
         on
     })
@@ -287,7 +306,7 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::{coalesce_sends_for, prepend_batch};
+    use super::{coalesce_sends_for, prepend_batch, skip_empty_lists_for};
 
     #[test]
     fn coalesce_sends_defaults_on_and_honors_disable() {
@@ -298,6 +317,17 @@ mod tests {
         assert!(!coalesce_sends_for(Some("off")));
         assert!(!coalesce_sends_for(Some("false")));
         assert!(!coalesce_sends_for(Some("no")));
+    }
+
+    #[test]
+    fn skip_empty_lists_defaults_on_and_honors_disable() {
+        assert!(skip_empty_lists_for(None));
+        assert!(skip_empty_lists_for(Some("1")));
+        assert!(skip_empty_lists_for(Some("on")));
+        assert!(!skip_empty_lists_for(Some("0")));
+        assert!(!skip_empty_lists_for(Some("off")));
+        assert!(!skip_empty_lists_for(Some("false")));
+        assert!(!skip_empty_lists_for(Some("no")));
     }
 
     #[test]

@@ -1856,6 +1856,9 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// True once any GPU command (draw, dispatch, copy, clear, query, or barrier)
+    /// has been recorded on `self.list` since its last `clear()`.
+    gpu_work: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6154,6 +6157,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(false),
+                gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -9189,7 +9193,7 @@ impl Host {
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
-            if list.released() {
+            if list.released() || (!own && coalesce::skip_empty_lists() && !list.has_gpu_work()) {
                 crate::allocators::skipped();
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -9924,14 +9928,16 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
-        crate::cardzones::close(self);
-        #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+        if self.has_gpu_work() || !coalesce::skip_empty_lists() {
+            crate::cardzones::close(self);
+            #[cfg(feature = "diagnostics")]
+            if let Some((heap, back)) = self.stamps() {
+                let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+                // SAFETY: an open list, our heap and read-back buffer.
+                unsafe {
+                    self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                    self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                }
             }
         }
         // SAFETY: our list.
@@ -10031,6 +10037,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.gpu_work.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10205,6 +10212,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.note_gpu_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -10224,6 +10232,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.note_gpu_work();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -10270,6 +10279,7 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.note_gpu_work();
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -10313,6 +10323,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.note_gpu_work();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -10511,9 +10522,22 @@ impl HostList {
         }
     }
 
+    /// Marks that a GPU command or barrier has been recorded on `self.list`.
+    #[inline(always)]
+    pub(crate) fn note_gpu_work(&self) {
+        self.gpu_work.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any GPU command or barrier has been recorded on `self.list` since `clear()`.
+    #[inline(always)]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed)
+    }
+
     /// Marks this list as building/copying host RT acceleration structures or pool data.
     pub(crate) fn note_rt_write(&self) {
         self.rt_writes.store(true, Ordering::Relaxed);
+        self.note_gpu_work();
     }
 
     /// Marks this list as tracing/reading host RT acceleration structures or pool data.
@@ -10963,6 +10987,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.note_gpu_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -10992,6 +11017,7 @@ impl HostList {
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
+        self.note_gpu_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,

@@ -571,6 +571,7 @@ mod tests {
         let out = host.read_back_buffer(crate::hostmem::Pool::ReadBack, ALIGN).expect("readback buffer");
         let list = host.new_list().expect("copy list");
         // SAFETY: an open list; the source and destination ranges are live.
+        list.note_gpu_work();
         unsafe { list.list.CopyBufferRegion(&out, 0, &slice.buffer, slice.base_offset, ALIGN) };
         list.close();
         host.execute(&[&list]);
