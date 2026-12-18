@@ -1237,6 +1237,83 @@ pub(crate) fn rt_sync(list: &HostList) {
     record(&list.list7, &[RT_SYNC_GLOBAL], &[]);
 }
 
+/// `LARP_BARRIERS_SORTED_RT` (default on; `0`/`off` disables): uses sorted interval
+/// binary search and merging for RT scratch/dest overlap checks.
+pub(crate) fn barriers_sorted_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BARRIERS_SORTED_RT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Scoped RT global barrier with explicit sync/access masks.
+#[allow(dead_code)]
+pub(crate) fn rt_global_barrier(
+    list: &HostList,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    let g = Global {
+        sync: [sync_before, sync_after],
+        access: [access_before, access_after],
+    };
+    record(&list.list7, &[g], &[]);
+}
+
+/// True if any half-open range `[s, e)` in `a` overlaps any range in `b`.
+pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|&(s1, e1)| b.iter().any(|&(s2, e2)| s1 < e2 && s2 < e1))
+}
+
+/// True if any half-open range `[s, e)` in `incoming` overlaps any range in
+/// `sorted` (which must be sorted ascending by start and coalesced).
+pub(crate) fn ranges_overlap_sorted(sorted: &[(u64, u64)], incoming: &[(u64, u64)]) -> bool {
+    if sorted.is_empty() || incoming.is_empty() {
+        return false;
+    }
+    let min_s = sorted[0].0;
+    let max_e = sorted[sorted.len() - 1].1;
+    for &(s, e) in incoming {
+        if e <= s || e <= min_s || s >= max_e {
+            continue;
+        }
+        let idx = sorted.partition_point(|&(es, _)| es < e);
+        if idx > 0 && sorted[idx - 1].1 > s {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inserts `incoming` into `dst` and keeps `dst` sorted ascending and coalesced
+/// (merging overlapping or touching half-open intervals `[s1, e1)` and `[s2, e2)`).
+pub(crate) fn merge_sorted_ranges(dst: &mut Vec<(u64, u64)>, incoming: &[(u64, u64)]) {
+    if incoming.is_empty() {
+        return;
+    }
+    dst.extend(incoming.iter().copied().filter(|&(s, e)| s < e));
+    if dst.len() <= 1 {
+        return;
+    }
+    dst.sort_unstable_by_key(|&(s, _)| s);
+    let mut write = 0usize;
+    for read in 1..dst.len() {
+        let (s, e) = dst[read];
+        if s <= dst[write].1 {
+            if e > dst[write].1 {
+                dst[write].1 = e;
+            }
+        } else {
+            write += 1;
+            dst[write] = (s, e);
+        }
+    }
+    dst.truncate(write + 1);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -2077,5 +2154,19 @@ mod global_dedup_tests {
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    #[test]
+    fn sorted_rt_ranges_merge_and_overlap_match_linear_scan() {
+        use super::{merge_sorted_ranges, ranges_overlap, ranges_overlap_sorted};
+        let mut sorted = Vec::new();
+        merge_sorted_ranges(&mut sorted, &[(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x2800)]);
+        assert_eq!(sorted, vec![(0x1000, 0x2800), (0x3000, 0x4000)]);
+        assert!(!ranges_overlap_sorted(&sorted, &[(0x2800, 0x3000), (0x4000, 0x5000)]));
+        assert!(ranges_overlap_sorted(&sorted, &[(0x2700, 0x2900)]));
+        assert_eq!(
+            ranges_overlap_sorted(&sorted, &[(0x2800, 0x3000), (0x3500, 0x3600)]),
+            ranges_overlap(&sorted, &[(0x2800, 0x3000), (0x3500, 0x3600)])
+        );
     }
 }

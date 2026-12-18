@@ -96,6 +96,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
@@ -149,6 +150,33 @@ thread_local! {
     static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static PROMOTE_CBVS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily disables binding promotion on the current thread (used by tests).
+pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    let prev = PROMOTE_CBVS_DISABLED.replace(true);
+    let out = f();
+    PROMOTE_CBVS_DISABLED.set(prev);
+    out
+}
+
+/// `LARP_PROMOTE_BINDINGS` (default off; `1`/`on`/`true` enables): enables the unified
+/// root-signature binding promotion planner (`emit::abi`). Kept opt-in by default so
+/// shader-replacement interfaces and RDNA 3 root signatures stay unchanged.
+pub fn promote_bindings_enabled() -> bool {
+    if PROMOTE_CBVS_DISABLED.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 /// `LARP_W14_MESH_WORKGROUP_FOLD` (default on): folds 64/96/128-lane pure mesh shaders
