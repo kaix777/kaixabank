@@ -3552,8 +3552,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut rt_ranges = scratch_lists.rt_ranges;
     let scratch_pool = scratch::Lists::default();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(pooled) = scratch::take_transient_uav(decoded, true, |cap, state| {
+            buffer(cap, state, "ray tracing decoded inputs")
+        })
     {
+        let out = pooled.resource().clone();
+        l.hold(Box::new(pooled));
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
@@ -3621,10 +3625,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(pooled) = scratch::take_transient_uav(u64::from(job.count) * 64, true, |cap, state| {
+            buffer(cap, state, "ray tracing instances")
+        }) else {
             continue;
         };
+        let out = pooled.resource().clone();
+        l.hold(Box::new(pooled));
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
@@ -3967,7 +3974,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(pooled) = scratch::take_transient_uav(scratch_len, false, |cap, state| {
+            buffer(cap, state, "ray tracing scratch")
+        }) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3980,7 +3989,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             scratch_pool.give(written, tables, build_resources, descs, build_memory, writes, tops, rt_ranges);
             return passes;
         };
-        Some(scratch)
+        let res = pooled.resource().clone();
+        l.hold(Box::new(pooled));
+        Some(res)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
