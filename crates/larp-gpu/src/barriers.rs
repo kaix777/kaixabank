@@ -244,15 +244,29 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
-/// `LARP_KEEP_SRV_LAYOUT=1` (opt-in, default OFF): preserves `LAYOUT_SHADER_RESOURCE`
-/// instead of widening to `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE
-/// compression intact on RDNA 3.
+fn parse_keep_srv_layout(raw: Option<&str>, amd_windows: bool) -> bool {
+    match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
+        _ => amd_windows,
+    }
+}
+
+/// `LARP_KEEP_SRV_LAYOUT` (default ON on native Windows AMD; `0`/`off` disables):
+/// preserves `LAYOUT_SHADER_RESOURCE` instead of widening to
+/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE compression intact on RDNA 3.
 pub(crate) fn keep_srv_layout() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_KEEP_SRV_LAYOUT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        let on = parse_keep_srv_layout(
+            std::env::var("LARP_KEEP_SRV_LAYOUT").ok().as_deref(),
+            crate::host::is_amd_adapter() && !crate::host::on_wine(),
+        );
+        tracing::info!(
+            on,
+            "barriers: preserve LAYOUT_SHADER_RESOURCE for DCC/HTILE (LARP_KEEP_SRV_LAYOUT)"
+        );
+        on
     })
 }
 
@@ -2223,5 +2237,15 @@ mod global_dedup_tests {
             true,
         );
         assert_eq!(kept, (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING));
+    }
+
+    #[test]
+    fn parse_keep_srv_layout_defaults_on_for_windows_amd_and_honors_override() {
+        use super::parse_keep_srv_layout;
+        assert!(parse_keep_srv_layout(None, true));
+        assert!(!parse_keep_srv_layout(None, false));
+        assert!(parse_keep_srv_layout(Some("1"), false));
+        assert!(!parse_keep_srv_layout(Some("0"), true));
+        assert!(!parse_keep_srv_layout(Some("off"), true));
     }
 }

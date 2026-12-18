@@ -24,10 +24,19 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
+fn should_start_on_host(is_amd: bool, explicit_env: bool) -> bool {
+    explicit_env || !is_amd
+}
+
 /// Called from periodic host maintenance. Scans and trims on its own worker.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        let explicit_env = std::env::var_os("LARP_DRIVER_CACHE_TRIM").is_some()
+            || std::env::var_os("KAIXABANK_DRIVER_CACHE_TRIM").is_some();
+        if !should_start_on_host(crate::host::is_amd_adapter(), explicit_env) {
+            return;
+        }
         let Some((every, trim)) = switch() else {
             return;
         };
@@ -447,5 +456,12 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn skips_nvidia_cache_trim_on_amd_unless_explicit() {
+        assert!(!super::should_start_on_host(true, false));
+        assert!(super::should_start_on_host(true, true));
+        assert!(super::should_start_on_host(false, false));
     }
 }
