@@ -37,6 +37,8 @@ mod perm;
 
 #[path = "lower/tail.rs"]
 mod tail;
+#[path = "lower/dot.rs"]
+mod dot;
 #[path = "meshcounts.rs"]
 mod meshcounts;
 #[cfg(test)]
@@ -12047,6 +12049,10 @@ impl<'a> Lower<'a> {
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
+                int(self, r)
+            }
+            "v_dot4_i32_i8" | "v_dot4c_i32_i8" => {
+                let r = self.dot4_i8(inst)?;
                 int(self, r)
             }
             _ => {

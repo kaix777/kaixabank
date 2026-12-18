@@ -705,18 +705,14 @@ pub unsafe fn applying(block: *mut u8) {
 /// Ray tracing mode (0 off, 1 reduced, 2 full): the F10 / options.ini / env option.
 static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to a floor when unset (`written.is_none()`). Ray-traced sun shadows default to Medium (1) at
-/// least when unset, while allowing explicit `low` (`0`) when configured.
-fn floor_with_mode(mode: u8, key: &str, written: Option<f64>, title: f64) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`).
+/// Ray-traced switches obey `mode` (`0` disables all `rt_*`, `1` disables `rt_*_shadows`);
+/// otherwise the title's console value (including `rt_directional_shadows = low`) is preserved.
+fn floor_with_mode(mode: u8, key: &str, written: Option<f64>, _title: f64) -> Option<f64> {
     match mode {
         0 if key.starts_with("rt_") => return Some(0.0),
         1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
         _ => {}
-    }
-    if key == "rt_directional_shadows" && written.is_none() && title < RT_SUN_SHADOWS_MIN {
-        return Some(RT_SUN_SHADOWS_MIN);
     }
     written
 }
@@ -730,8 +726,8 @@ mod floor_tests {
     use super::floor_with_mode;
 
     #[test]
-    fn rt_sun_shadows_default_floor_allows_explicit_low() {
-        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 0.0), Some(1.0));
+    fn rt_sun_shadows_default_preserves_console_low() {
+        assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 0.0), None);
         assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 1.0), None);
         assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 2.0), None);
         assert_eq!(floor_with_mode(2, "rt_directional_shadows", Some(0.0), 3.0), Some(0.0));

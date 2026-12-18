@@ -896,9 +896,14 @@ pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
 }
 
+fn live_quads_host() -> bool {
+    lower::host_is_amd() && !on_wine()
+}
+
 pub fn learned_takes(container: &[u8]) -> bool {
     *no_live_quads() == NoLiveQuads::ByHost
         && lower::host_is_amd()
+        && !live_quads_host()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
             learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
@@ -940,24 +945,18 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 }
 
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host_amd_win: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd_win,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host_amd_win: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS
-                    .iter()
-                    .map(|h| format!("{h:016x}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }),
+            NoLiveQuads::ByHost => host_amd_win.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => Some(
@@ -977,7 +976,7 @@ fn no_live_quads() -> &'static NoLiveQuads {
 }
 
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(live_quads_host())
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -991,7 +990,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
+    let takes = no_live_quads().takes(live_quads_host(), h)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1799,4 +1798,27 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    use super::{NoLiveQuads, parse_no_live_quads};
+
+    #[test]
+    fn by_host_takes_all_pixel_programs_on_windows_amd_only() {
+        let any_hash = 0x1234_5678_9abc_def0;
+        assert!(NoLiveQuads::ByHost.takes(true, any_hash));
+        assert_eq!(NoLiveQuads::ByHost.key(true).as_deref(), Some("all"));
+        assert!(!NoLiveQuads::ByHost.takes(false, any_hash));
+        assert_eq!(NoLiveQuads::ByHost.key(false), None);
+    }
+
+    #[test]
+    fn parse_no_live_quads_handles_off_and_all() {
+        assert_eq!(parse_no_live_quads(Some("0")), NoLiveQuads::None);
+        assert_eq!(parse_no_live_quads(Some("off")), NoLiveQuads::None);
+        assert_eq!(parse_no_live_quads(Some("all")), NoLiveQuads::All);
+        assert_eq!(parse_no_live_quads(Some("1")), NoLiveQuads::All);
+        assert_eq!(parse_no_live_quads(None), NoLiveQuads::ByHost);
+    }
 }

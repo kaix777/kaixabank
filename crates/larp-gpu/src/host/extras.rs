@@ -8,8 +8,8 @@ use super::{ADAPTER_VENDOR_AMD, Host, MADE, Pool, fail, is_amd_adapter, keep_sma
 
 impl Host {
     /// `LARP_SWEEP_SETTLE`: settle all flights before sweeping when running behind
-    /// flights (on by default to prevent freeing in-flight resources/descriptors;
-    /// `0`/`off`/`false`/`no` disables).
+    /// flights (off by default now that heap/descriptor retirement defers in-flight drops;
+    /// `1`/`on`/`true`/`yes` enables).
     pub(super) fn sweep_settle() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| parse_sweep_settle(std::env::var("LARP_SWEEP_SETTLE").ok().as_deref()))
@@ -168,10 +168,10 @@ impl Host {
 }
 
 fn parse_sweep_settle(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_none_or(|v| {
-        !["0", "off", "false", "no"]
+    raw.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"]
             .iter()
-            .any(|off| v.eq_ignore_ascii_case(off))
+            .any(|on| v.eq_ignore_ascii_case(on))
     })
 }
 
@@ -180,14 +180,16 @@ mod tests {
     use super::parse_sweep_settle;
 
     #[test]
-    fn parse_sweep_settle_defaults_on_and_honors_disable_values() {
-        assert!(parse_sweep_settle(None));
+    fn parse_sweep_settle_defaults_off_and_honors_enable_values() {
+        assert!(!parse_sweep_settle(None));
+        assert!(!parse_sweep_settle(Some("")));
         assert!(parse_sweep_settle(Some("1")));
         assert!(parse_sweep_settle(Some("on")));
-        assert!(parse_sweep_settle(Some("true")));
+        assert!(parse_sweep_settle(Some("TRUE")));
+        assert!(parse_sweep_settle(Some(" Yes ")));
         assert!(!parse_sweep_settle(Some("0")));
         assert!(!parse_sweep_settle(Some("off")));
-        assert!(!parse_sweep_settle(Some("FALSE")));
-        assert!(!parse_sweep_settle(Some(" No ")));
+        assert!(!parse_sweep_settle(Some("false")));
+        assert!(!parse_sweep_settle(Some("no")));
     }
 }

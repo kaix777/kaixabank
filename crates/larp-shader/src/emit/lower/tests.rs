@@ -507,6 +507,24 @@ mod int_image_load_tests {
         let dxil = emit_image_load_cs(&body);
         assert!(!dxil.is_empty());
     }
+
+    #[test]
+    fn dot4_i8_lowers_vop2_and_vop3p_without_error() {
+        // v_mov_b32 v1, s1; v_dot4c_i32_i8 v0, s0, v1; v_dot4_i32_i8 v0, v0, v1, v0
+        // (s0, s1 are in user data and v0 is initialized by emit_image_load_cs before body runs)
+        let vop3p_dot4: [u32; 2] = [
+            (0x33 << 26) | (0x16 << 16),
+            ((256 + 0) << 18) | ((256 + 1) << 9) | (256 + 0),
+        ];
+        let body = [
+            vop1(0x001, 1, 1),
+            vop2(0x0d, 0, 1, 0),
+            vop3p_dot4[0],
+            vop3p_dot4[1],
+        ];
+        let dxil = emit_image_load_cs(&body);
+        assert!(!dxil.is_empty());
+    }
 }
 
 #[cfg(test)]
