@@ -7,15 +7,12 @@ use windows::core::Interface;
 use super::{ADAPTER_VENDOR_AMD, Host, MADE, Pool, fail, is_amd_adapter, keep_small, note_buffer, on_wine, retire};
 
 impl Host {
-    /// `LARP_SWEEP_SETTLE=1`: settle all flights every 5 s before sweeping when
-    /// running behind flights (off by default to avoid periodic frame-pacing stalls).
+    /// `LARP_SWEEP_SETTLE`: settle all flights before sweeping when running behind
+    /// flights (on by default to prevent freeing in-flight resources/descriptors;
+    /// `0`/`off`/`false`/`no` disables).
     pub(super) fn sweep_settle() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LARP_SWEEP_SETTLE")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
-        })
+        *ON.get_or_init(|| parse_sweep_settle(std::env::var("LARP_SWEEP_SETTLE").ok().as_deref()))
     }
 
     /// Whether to coalesce multi-run copy-queue work into a single list using
@@ -167,5 +164,30 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+fn parse_sweep_settle(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| {
+        !["0", "off", "false", "no"]
+            .iter()
+            .any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sweep_settle;
+
+    #[test]
+    fn parse_sweep_settle_defaults_on_and_honors_disable_values() {
+        assert!(parse_sweep_settle(None));
+        assert!(parse_sweep_settle(Some("1")));
+        assert!(parse_sweep_settle(Some("on")));
+        assert!(parse_sweep_settle(Some("true")));
+        assert!(!parse_sweep_settle(Some("0")));
+        assert!(!parse_sweep_settle(Some("off")));
+        assert!(!parse_sweep_settle(Some("FALSE")));
+        assert!(!parse_sweep_settle(Some(" No ")));
     }
 }
