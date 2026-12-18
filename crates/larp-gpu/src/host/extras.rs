@@ -35,7 +35,11 @@ impl Host {
         })
     }
 
-    pub(super) fn pool_init_send(&self, number: u64) {
+    pub(super) fn pool_init_send(
+        &self,
+        number: u64,
+        coalesce: Option<&mut super::coalesce::PreludeSends>,
+    ) {
         let textures = crate::poolheap::take_to_init();
         if textures.is_empty() {
             return;
@@ -48,18 +52,24 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the alias pool's initialisations"));
         };
-        crate::cardzones::layer(&list, true, "layer: alias pool initialisations");
+        let ahead = coalesce.is_none();
+        crate::cardzones::layer(&list, ahead, "layer: alias pool initialisations");
         // SAFETY: the list's last submission finished; live textures (retired below until
         // this submission finishes).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &barriers);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                if let Some(batch) = coalesce {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                    batch.push(list.cast()?);
+                } else {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })?;
+                }
                 Ok(())
             })()
         };
@@ -67,7 +77,9 @@ impl Host {
             fail(format_args!("the alias pool's initialisations could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if ahead {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         static TOTAL: AtomicU64 = AtomicU64::new(0);
         let total = TOTAL.fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
         tracing::debug!(

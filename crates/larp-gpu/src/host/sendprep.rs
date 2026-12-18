@@ -1,7 +1,7 @@
-//! Group-wise submission pipelining (`LARP_SEND_SPLIT`, on by default;
-//! `0`/`off`/`false`/`no` disables): splits a large title submission's command
-//! lists at safe closed prefix boundaries so each group goes to the host GPU
-//! queue under one `host.submitted` lock hold.
+//! Group-wise submission pipelining (`LARP_SEND_SPLIT`, opt-in / off by
+//! default; `1`/`on`/`true`/`yes` enables): splits a large title submission's
+//! command lists at safe closed prefix boundaries so each group goes to the
+//! host GPU queue under one `host.submitted` lock hold.
 //!
 //! A cut between `lists[..j]` and `lists[j..]` is taken only when the suffix
 //! cannot invalidate or depend on the prefix's preparation:
@@ -251,7 +251,7 @@ fn reaches_min_weight(lists: &[crate::list::Detached], order: &[usize]) -> bool 
 }
 
 fn send_split_for(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn on() -> bool {
@@ -322,12 +322,15 @@ mod tests {
     use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds, send_split_for};
 
     #[test]
-    fn send_split_defaults_on_and_honors_disable() {
-        assert!(send_split_for(None));
-        assert!(send_split_for(Some("1")));
+    fn send_split_defaults_off_and_honors_enable() {
+        assert!(!send_split_for(None));
         assert!(!send_split_for(Some("0")));
         assert!(!send_split_for(Some("off")));
         assert!(!send_split_for(Some("false")));
+        assert!(send_split_for(Some("1")));
+        assert!(send_split_for(Some("on")));
+        assert!(send_split_for(Some("true")));
+        assert!(send_split_for(Some("yes")));
     }
 
     #[test]
