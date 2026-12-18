@@ -1098,7 +1098,7 @@ impl SlotTable {
 /// with a view of the entry's record made in it, a single slot with the
 /// null view made for a view staging refused, the place of a constant
 /// view's constants or of a view's bytes ([`bytes_word`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Own {
     None = 0,
@@ -1220,6 +1220,15 @@ fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
 fn table_word_slot(word: u32) -> u32 {
     debug_assert_eq!(word & larp_shader::emit::BYTES_IN_HEAP, 0);
     word & PACKED_SLOT_MASK
+}
+
+#[inline]
+fn kept_table_word(own: Own, word: u32) -> Option<(Own, u32)> {
+    match own {
+        Own::None => None,
+        Own::Place => Some((Own::Place, word)),
+        own => Some((own, table_word_slot(word))),
+    }
 }
 
 #[inline]
@@ -5580,10 +5589,7 @@ impl State {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
-                let kept = match Own::of(*e) {
-                    Own::None => None,
-                    own => Some((own, table_word_slot(*word))),
-                };
+                let kept = kept_table_word(Own::of(*e), *word);
                 let entry =
                     self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
@@ -7603,8 +7609,8 @@ mod heap_picks_tests {
 #[cfg(test)]
 mod table_word_tests {
     use super::{
-        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word,
-        strip_table_word_shift, strip_table_words_shifts, table_word_slot,
+        Own, PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, kept_table_word,
+        pack_shift_into_word, strip_table_word_shift, strip_table_words_shifts, table_word_slot,
     };
 
     #[test]
@@ -7675,6 +7681,19 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn kept_table_word_preserves_own_place_and_strips_slot_shifts() {
+        assert_eq!(kept_table_word(Own::None, 0x1234), None);
+        let heap_word = larp_shader::emit::CONSTANTS_IN_HEAP | 0x0020_1c00;
+        let high_heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        assert_eq!(kept_table_word(Own::Place, heap_word), Some((Own::Place, heap_word)));
+        assert_eq!(kept_table_word(Own::Place, high_heap_word), Some((Own::Place, high_heap_word)));
+
+        let packed = pack_shift_into_word(0x000A_BCDE, 8);
+        assert_eq!(kept_table_word(Own::View, packed), Some((Own::View, 0x000A_BCDE)));
+        assert_eq!(kept_table_word(Own::Refused, packed), Some((Own::Refused, 0x000A_BCDE)));
     }
 
     #[test]
