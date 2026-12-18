@@ -16,6 +16,33 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Adapter classification mirrored from runtime (`larp-gpu`) for offline translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterProfile {
+    pub is_amd: bool,
+    pub is_nvidia: bool,
+    pub is_intel: bool,
+    pub is_rdna4: bool,
+    pub is_rdna2: bool,
+}
+
+pub fn classify_adapter(vendor: u32, device_id: u32) -> AdapterProfile {
+    let is_amd = vendor == 0x1002;
+    let is_nvidia = vendor == 0x10DE;
+    let is_intel = vendor == 0x8086;
+    let is_rdna4 = is_amd && matches!(device_id, 0x7500..=0x75ff);
+    let is_rdna2 = is_amd
+        && device_id != 0x73f0
+        && matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f);
+    AdapterProfile {
+        is_amd,
+        is_nvidia,
+        is_intel,
+        is_rdna4,
+        is_rdna2,
+    }
+}
+
 /// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
 /// can crash the test process).
 #[cfg(test)]
@@ -122,6 +149,83 @@ impl Host {
                 ));
             }
             Ok(Host { device })
+        }
+    }
+
+    /// Configures `larp_shader::emit` host flags from this D3D12 device so offline
+    /// `translate --pipelines` produces the exact DXIL and cache keys used at runtime.
+    pub fn configure_translator(&self) {
+        // SAFETY: plain D3D12/DXGI feature queries on a live device.
+        unsafe {
+            let ids = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .ok()
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid()).ok())
+                .and_then(|a| a.GetDesc1().ok())
+                .map(|d| (d.VendorId, d.DeviceId));
+            let (vendor, dev) = ids.unwrap_or((0, 0));
+            let profile = classify_adapter(vendor, dev);
+            let wine = super::on_wine();
+            super::set_host_amd(profile.is_amd);
+            super::set_host_nvidia(profile.is_nvidia);
+            super::by_hash::set_host_nvidia_windows(profile.is_nvidia && !wine);
+            super::set_host_rdna4(profile.is_rdna4);
+            super::set_host_packed_shifts(!profile.is_rdna4);
+
+            let mut options = [0i32; 4];
+            let byte_offset_views = self
+                .device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE(65),
+                    options.as_mut_ptr().cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+                && options[1] != 0;
+            let known_rdna3_or_4 = profile.is_amd && (profile.is_rdna4 || matches!(dev, 0x73f0 | 0x7440..=0x749f));
+            let rdna2 = profile.is_amd && (profile.is_rdna2 || (!known_rdna3_or_4 && !byte_offset_views));
+            super::set_host_rdna2(rdna2);
+
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            if self
+                .device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut o1).cast(),
+                    size_of_val(&o1) as u32,
+                )
+                .is_ok()
+            {
+                let env_wave = std::env::var("LARP_HOST_MAX_WAVE")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&w| matches!(w, 32 | 64) && w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax);
+                super::set_host_max_wave(env_wave.unwrap_or(o1.WaveLaneCountMax));
+            }
+
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: D3D_SHADER_MODEL(0x6A),
+            };
+            let sm610 = self
+                .device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+                && model.HighestShaderModel.0 >= 0x6A
+                && !std::env::var("LARP_SM_6_10").is_ok_and(|v| v.trim() == "0");
+            let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let queries = self
+                .device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    (&raw mut rt).cast(),
+                    size_of_val(&rt) as u32,
+                )
+                .is_ok()
+                && rt.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+            super::sites::set_host_rt(queries, sm610, !wine && profile.is_intel);
         }
     }
 
@@ -595,5 +699,28 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_adapter;
+
+    #[test]
+    fn classify_adapter_distinguishes_amd_generations_and_vendors() {
+        let rdna3 = classify_adapter(0x1002, 0x747e);
+        assert!(rdna3.is_amd && !rdna3.is_rdna4 && !rdna3.is_rdna2 && !rdna3.is_nvidia);
+
+        let rdna4 = classify_adapter(0x1002, 0x7550);
+        assert!(rdna4.is_amd && rdna4.is_rdna4 && !rdna4.is_rdna2);
+
+        let rdna2 = classify_adapter(0x1002, 0x73df);
+        assert!(rdna2.is_amd && rdna2.is_rdna2 && !rdna2.is_rdna4);
+
+        let navi33_mobile = classify_adapter(0x1002, 0x73f0);
+        assert!(navi33_mobile.is_amd && !navi33_mobile.is_rdna2);
+
+        let nv = classify_adapter(0x10de, 0x2684);
+        assert!(nv.is_nvidia && !nv.is_amd && !nv.is_intel);
     }
 }

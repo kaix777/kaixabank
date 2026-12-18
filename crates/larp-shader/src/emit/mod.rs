@@ -473,7 +473,7 @@ pub fn loop_report() -> bool {
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`): the default of the
 /// translator switches measured on Windows only.
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         #[cfg(windows)]
@@ -1022,6 +1022,12 @@ fn no_live_quads() -> &'static NoLiveQuads {
 
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
+}
+
+/// Whether `translate` must compile the pixel program in `container` directly with killed
+/// lanes leaving at the kill (`LARP_NO_LIVE_QUADS`), matching [`translate_built`].
+pub fn no_live_quads_takes(container: &Container) -> bool {
+    no_live_quads().takes(live_quads_host(), by_hash::hash(container))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their

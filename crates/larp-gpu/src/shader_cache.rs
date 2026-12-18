@@ -151,7 +151,15 @@ fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        let opt = larp_shader::emit::shader_opt();
+        tracing::info!(
+            remat = larp_shader::emit::shader_remat(),
+            nest = larp_shader::emit::shader_nest(),
+            wave32 = larp_shader::emit::shader_wave32_opt(),
+            shader_opt = %format_args!("{opt:#x}"),
+            "shader translation: active bitcode optimization passes"
+        );
+        hash.update(&opt.to_le_bytes());
         *hash.finalize().as_bytes()
     })
 }
