@@ -62,6 +62,24 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+const LOW_END: u64 = 10 << 30;
+pub(crate) const TINY_CARD: u64 = 7 << 30;
+
+pub(crate) fn low_end(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < LOW_END
+}
+
+pub(crate) fn idle_pool_ttl() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+pub(crate) fn dedicated() -> u64 {
+    static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = DEDICATED.get() {
+        return bytes;
+    }
+    crate::host::host_if_initialized().map_or(0, |h| *DEDICATED.get_or_init(|| h.adapter_memory()))
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]

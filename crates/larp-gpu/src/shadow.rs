@@ -143,6 +143,10 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     #[allow(dead_code)]
     slab: Option<crate::ownedslab::Placed>,
+    /// Its standing PC slab (`crate::copyslab`).
+    copy_slab: Option<crate::copyslab::Slab>,
+    /// Its slice in a 4 MiB `GPU_UPLOAD` direct slab (`crate::directslab`).
+    direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
     /// CPU-mapped ReBAR card buffer pointer for buffer objects/taken buffers (`LARP_BUFOBJ_MAPPED`), 0 if copy-fed.
     written_in: usize,
     /// Bytes counted against [`UPLOAD_MAPPED`] for `written_in`.
@@ -1509,6 +1513,9 @@ fn upload_mapped_reserve(bytes: u64) -> bool {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(slab) = self.copy_slab.take() {
+            crate::copyslab::give_back(slab);
+        }
         if self.written_counted != 0 {
             UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
         }
@@ -1524,18 +1531,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -1735,8 +1742,12 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.copy_capacity() } else { self.len };
         (self.start + width).saturating_sub(address)
+    }
+
+    fn copy_capacity(&self) -> u64 {
+        self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |s| s.0)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -1929,9 +1940,18 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            copy_slab: None,
+            direct_slab: None,
             written_in: 0,
             written_counted: 0,
         }
+    }
+
+    fn direct_copy(start: u64, len: u64, slice: crate::directslab::DirectAlloc) -> Shadow {
+        let mut shadow = Self::new(slice.buffer, std::ptr::null_mut(), slice.gpu, start, len);
+        debug_assert_eq!(shadow.offset_in(start), Some(slice.base_offset));
+        shadow.direct_slab = Some((slice.alloc_len, slice.lease));
+        shadow
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -1976,8 +1996,11 @@ impl Shadow {
             None
         };
         let mut slab = None;
-        let buffer = if let Some((buffer, ..)) = &mapped {
-            buffer.clone()
+        let mut shadow = if let Some((buffer, ..)) = &mapped {
+            crate::host::name(buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Self::new(buffer.clone(), std::ptr::null_mut(), gpu, start, len)
         } else {
             let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
                 let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
@@ -1994,16 +2017,24 @@ impl Shadow {
                 slab = Some(placed);
                 Some(buffer)
             });
-            match pooled {
-                Some(buffer) => buffer,
-                None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
-                    .or_else(|| host()?.owned_title_buffer(size, None))?,
+            let readback_present = taken && crate::copyback::readbacks::of(start as usize, len as usize).is_some();
+            if pooled.is_none() && taken
+                && let Some(slice) = crate::directslab::alloc(crate::directslab::PoolKind::Taken, len, readback_present)
+            {
+                Self::direct_copy(start, len, slice)
+            } else {
+                let buffer = match pooled {
+                    Some(buffer) => buffer,
+                    None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                        .or_else(|| host()?.owned_title_buffer(size, None))?,
+                };
+                crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Self::new(buffer, std::ptr::null_mut(), gpu, start, len)
             }
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let capacity = shadow.copy_capacity();
         shadow.slab = slab;
         if let Some((_, data, counted)) = mapped {
             shadow.written_in = data as usize;
@@ -2014,13 +2045,13 @@ impl Shadow {
         shadow.owned = true;
         shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(capacity, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(capacity, Ordering::Relaxed);
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -2190,15 +2221,25 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let mapped = upload_mapped_for(size);
-        let buffer = match &mapped {
-            Some((buffer, ..)) => buffer.clone(),
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
-                .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+        let mut shadow = if let Some((buffer, ..)) = &mapped {
+            crate::host::name(buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Self::new(buffer.clone(), std::ptr::null_mut(), gpu, start, len)
+        } else {
+            let readback = len <= crate::directslab::MAX_SLICE
+                && crate::copyback::readbacks::of(start as usize, len as usize).is_some();
+            if let Some(slice) = crate::directslab::alloc(crate::directslab::PoolKind::Uploaded, len, readback) {
+                Self::direct_copy(start, len, slice)
+            } else {
+                let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                    .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Self::new(buffer, std::ptr::null_mut(), gpu, start, len)
+            }
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         if let Some((_, data, counted)) = mapped {
             shadow.written_in = data as usize;
             shadow.written_counted = counted;
@@ -2207,7 +2248,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(shadow.copy_capacity(), Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -4554,6 +4595,18 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        let _turn = if !matches!(plan, Plan::Fed(..)) {
+            let obj_ptr = match &plan {
+                Plan::Uploaded(o) => Arc::as_ptr(o) as usize,
+                _ => 0,
+            };
+            match crate::copyslab::turn(key.0, seen.end, obj_ptr, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => continue 'ask,
+            }
+        } else {
+            None
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4703,6 +4756,11 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    if size < CARD_LEAST
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, slab));
+    }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
@@ -4734,6 +4792,18 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     shadow.card = card;
     Some(shadow)
+}
+
+fn slab_copy(start: u64, len: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live placed buffer from our standing slab heap.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    SMALL[0].fetch_add(1, Ordering::Relaxed);
+    shadow.copy_slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the

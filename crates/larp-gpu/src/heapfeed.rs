@@ -265,7 +265,30 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// `LARP_FEED_SPIN` (default on; `0`/`off`/`false`/`no` disables): spins briefly
+/// on [`FEED`] before parking so concurrent job/recording threads avoid kernel
+/// futex wake overhead during sub-microsecond range announcements.
+fn feed_spin_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+const FEED_SPINS: u32 = 96;
+
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    static SPIN: OnceLock<bool> = OnceLock::new();
+    if *SPIN.get_or_init(|| feed_spin_enabled(std::env::var("LARP_FEED_SPIN").ok().as_deref())) {
+        for round in 0..FEED_SPINS {
+            match FEED.try_lock() {
+                Ok(feed) => return feed,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    for _ in 0..(1u32 << round.min(5)) {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1702,5 +1725,20 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feed_spin_enabled;
+
+    #[test]
+    fn feed_spin_defaults_on_and_honors_disable() {
+        assert!(feed_spin_enabled(None));
+        assert!(feed_spin_enabled(Some("1")));
+        assert!(feed_spin_enabled(Some("true")));
+        assert!(!feed_spin_enabled(Some("0")));
+        assert!(!feed_spin_enabled(Some("off")));
+        assert!(!feed_spin_enabled(Some("false")));
     }
 }
