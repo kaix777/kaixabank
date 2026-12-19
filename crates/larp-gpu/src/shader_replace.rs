@@ -157,6 +157,46 @@ type Loaded = VariantMap<File>;
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Loaded, String>> = OnceLock::new();
 
+/// Whether the host device supports SM 6.10 inline triangle-position queries.
+static TRIANGLE_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+/// Whether any loaded replacement reads the layer's triangle-positions pool.
+static POSITIONS_READ: OnceLock<bool> = OnceLock::new();
+
+/// Records whether the host device supports SM 6.10 triangle-position queries.
+pub(crate) fn set_triangle_positions(supported: bool) {
+    let set = *TRIANGLE_POSITIONS.get_or_init(|| supported);
+    tracing::info!(
+        supported = set,
+        "host device: shader model 6.10 (triangle corners from the structure)"
+    );
+}
+
+/// Whether the host device runs shader model 6.10 triangle-corner queries on
+/// BLAS acceleration structures (`set_triangle_positions`).
+pub(crate) fn triangle_positions() -> bool {
+    TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
+}
+
+/// Whether translated shaders or active replacements read the triangle positions pool.
+pub(crate) fn positions_read() -> bool {
+    if !triangle_positions() {
+        return true;
+    }
+    *POSITIONS_READ.get_or_init(|| {
+        let read = FOLDER
+            .get()
+            .and_then(|f| f.as_ref().ok())
+            .is_none_or(|loaded| {
+                select_variant(loaded, larp_shader::emit::view_heap_limit())
+                    .values()
+                    .any(|f| f.views.iter().any(|v| v.positions))
+            });
+        tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
+        read
+    })
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -684,12 +724,35 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Replacement HLSL shaders receive stripped `t252` words and still read `t253`
+/// (`SLOT_SHIFTS`), which the host always keeps populated; declare it when the
+/// replacement binds it even if `PACKED_SHIFT` omitted `t253` from the translation.
+fn ensure_replacement_shifts(host: &mut HostShader, bindings: &[Binding]) {
+    if !host.root_srvs.contains(&SLOT_SHIFTS)
+        && bindings.iter().any(|b| {
+            b.kind == 4
+                && !b.structure
+                && b.space == ROOT_CBV_SPACE
+                && b.lower <= u32::from(SLOT_SHIFTS)
+                && u32::from(SLOT_SHIFTS) <= b.upper
+        })
+    {
+        host.root_srvs.push(SLOT_SHIFTS);
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if stage == "vertex"
+        && crate::pipeline::host::is_zero_gs_rect_vs(hash)
+        && !crate::pipeline::host::zero_gs_rects_enabled()
+    {
+        return None;
+    }
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -702,6 +765,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    ensure_replacement_shifts(&mut with, &file.bindings);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -941,5 +1005,50 @@ mod tests {
             portable: HashMap::new(),
         };
         assert_eq!(select_variant(&without_portable, 999_999).get(&key), Some(&2_097_151));
+    }
+
+    #[test]
+    fn ensure_replacement_shifts_declares_t253_when_bound() {
+        let mut host = HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let t253 = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_SHIFTS),
+            upper: u32::from(SLOT_SHIFTS),
+            structure: false,
+        };
+        assert!(!declared(&host, &t253, u32::from(SLOT_SHIFTS)));
+        ensure_replacement_shifts(&mut host, &[t253.clone()]);
+        assert!(host.root_srvs.contains(&SLOT_SHIFTS));
+        assert!(declared(&host, &t253, u32::from(SLOT_SHIFTS)));
+
+        let mut untouched = HostShader {
+            root_srvs: vec![SLOT_TABLES],
+            ..host.clone()
+        };
+        let other = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_TABLES),
+            upper: u32::from(SLOT_TABLES),
+            structure: false,
+        };
+        ensure_replacement_shifts(&mut untouched, &[other]);
+        assert!(!untouched.root_srvs.contains(&SLOT_SHIFTS));
     }
 }

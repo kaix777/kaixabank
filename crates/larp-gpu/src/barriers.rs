@@ -220,6 +220,21 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Barrier that initializes every subresource of `texture` placed in the alias pool heap from
+/// `UNDEFINED` into its creation host layout `layout`, with `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`
+/// (`crate::poolheap::init_on`).
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    const DISCARD: u32 = 0x1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -229,11 +244,47 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+fn parse_keep_srv_layout(raw: Option<&str>, amd_windows: bool) -> bool {
+    match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
+        _ => amd_windows,
+    }
+}
+
+/// `LARP_KEEP_SRV_LAYOUT` (default ON on native Windows AMD; `0`/`off` disables):
+/// preserves `LAYOUT_SHADER_RESOURCE` instead of widening to
+/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE compression intact on RDNA 3.
+pub(crate) fn keep_srv_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_keep_srv_layout(
+            std::env::var("LARP_KEEP_SRV_LAYOUT").ok().as_deref(),
+            crate::host::is_amd_adapter() && !crate::host::on_wine(),
+        );
+        tracing::info!(
+            on,
+            "barriers: preserve LAYOUT_SHADER_RESOURCE for DCC/HTILE (LARP_KEEP_SRV_LAYOUT)"
+        );
+        on
+    })
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+fn side_with(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    keep_srv: bool,
+) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -246,7 +297,9 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ
+            if !(layout == LAYOUT_SHADER_RESOURCE && keep_srv) =>
+        {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
@@ -1068,6 +1121,9 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`), ordering its compute writes
+    /// before distant interior-mapped building window draws read them.
+    WindowCull,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1083,7 +1139,31 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `CS_DistanceWindowEmissivesCulling` hash: culls lit windows of distant buildings.
+pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
+/// Whether `CS_DistanceWindowEmissivesCulling`'s writes are ordered before later work
+/// (`LARP_WINDOW_CULL_ORDER`, default on). Fixes night building window flicker/tint cycling.
+pub(crate) fn window_cull_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_WINDOW_CULL_ORDER").ok().as_deref().map(str::trim).is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        });
+        tracing::info!(on, "window cull: compute writes ordered before later work (LARP_WINDOW_CULL_ORDER)");
+        on
+    })
+}
+
 impl Wait {
+    /// Wait of the layer's own after a dispatch of `hash`, if any.
+    pub(crate) fn after_dispatch(hash: &str) -> Option<Self> {
+        (hash == WINDOW_CULL && window_cull_order()).then_some(Wait::WindowCull)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -1099,6 +1179,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowCull => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1114,6 +1198,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowCull => "after the window cull",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1125,6 +1210,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowCull => stats::SITE_WINDOW_CULL,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1150,6 +1236,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.note_gpu_work();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1186,7 +1273,86 @@ const RT_SYNC_GLOBAL: Global = Global {
 /// Compute shading, and Copy stages (avoiding `SYNC_ALL` graphics stalls while
 /// preserving scratch/AS serialization and TDR safety on AMD RDNA 3).
 pub(crate) fn rt_sync(list: &HostList) {
+    list.note_gpu_work();
     record(&list.list7, &[RT_SYNC_GLOBAL], &[]);
+}
+
+/// `LARP_BARRIERS_SORTED_RT` (default on; `0`/`off` disables): uses sorted interval
+/// binary search and merging for RT scratch/dest overlap checks.
+pub(crate) fn barriers_sorted_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BARRIERS_SORTED_RT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Scoped RT global barrier with explicit sync/access masks.
+#[allow(dead_code)]
+pub(crate) fn rt_global_barrier(
+    list: &HostList,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    let g = Global {
+        sync: [sync_before, sync_after],
+        access: [access_before, access_after],
+    };
+    list.note_gpu_work();
+    record(&list.list7, &[g], &[]);
+}
+
+/// True if any half-open range `[s, e)` in `a` overlaps any range in `b`.
+pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|&(s1, e1)| b.iter().any(|&(s2, e2)| s1 < e2 && s2 < e1))
+}
+
+/// True if any half-open range `[s, e)` in `incoming` overlaps any range in
+/// `sorted` (which must be sorted ascending by start and coalesced).
+pub(crate) fn ranges_overlap_sorted(sorted: &[(u64, u64)], incoming: &[(u64, u64)]) -> bool {
+    if sorted.is_empty() || incoming.is_empty() {
+        return false;
+    }
+    let min_s = sorted[0].0;
+    let max_e = sorted[sorted.len() - 1].1;
+    for &(s, e) in incoming {
+        if e <= s || e <= min_s || s >= max_e {
+            continue;
+        }
+        let idx = sorted.partition_point(|&(es, _)| es < e);
+        if idx > 0 && sorted[idx - 1].1 > s {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inserts `incoming` into `dst` and keeps `dst` sorted ascending and coalesced
+/// (merging overlapping or touching half-open intervals `[s1, e1)` and `[s2, e2)`).
+pub(crate) fn merge_sorted_ranges(dst: &mut Vec<(u64, u64)>, incoming: &[(u64, u64)]) {
+    if incoming.is_empty() {
+        return;
+    }
+    dst.extend(incoming.iter().copied().filter(|&(s, e)| s < e));
+    if dst.len() <= 1 {
+        return;
+    }
+    dst.sort_unstable_by_key(|&(s, _)| s);
+    let mut write = 0usize;
+    for read in 1..dst.len() {
+        let (s, e) = dst[read];
+        if s <= dst[write].1 {
+            if e > dst[write].1 {
+                dst[write].1 = e;
+            }
+        } else {
+            write += 1;
+            dst[write] = (s, e);
+        }
+    }
+    dst.truncate(write + 1);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1259,6 +1425,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.note_gpu_work();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1299,6 +1466,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.note_gpu_work();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -1629,7 +1797,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_CULL: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2028,5 +2197,60 @@ mod global_dedup_tests {
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    #[test]
+    fn sorted_rt_ranges_merge_and_overlap_match_linear_scan() {
+        use super::{merge_sorted_ranges, ranges_overlap, ranges_overlap_sorted};
+        let mut sorted = Vec::new();
+        merge_sorted_ranges(&mut sorted, &[(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x2800)]);
+        assert_eq!(sorted, vec![(0x1000, 0x2800), (0x3000, 0x4000)]);
+        assert!(!ranges_overlap_sorted(&sorted, &[(0x2800, 0x3000), (0x4000, 0x5000)]));
+        assert!(ranges_overlap_sorted(&sorted, &[(0x2700, 0x2900)]));
+        assert_eq!(
+            ranges_overlap_sorted(&sorted, &[(0x2800, 0x3000), (0x3500, 0x3600)]),
+            ranges_overlap(&sorted, &[(0x2800, 0x3000), (0x3500, 0x3600)])
+        );
+    }
+
+    #[test]
+    fn side_with_preserves_srv_layout_only_when_keep_srv_enabled() {
+        use super::{
+            ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE,
+            SYNC_COPY, SYNC_PIXEL_SHADING, side_with,
+        };
+        let widened = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_PIXEL_SHADING,
+            false,
+            false,
+        );
+        assert_eq!(
+            widened,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_PIXEL_SHADING | SYNC_COPY,
+            )
+        );
+        let kept = side_with(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_PIXEL_SHADING,
+            false,
+            true,
+        );
+        assert_eq!(kept, (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING));
+    }
+
+    #[test]
+    fn parse_keep_srv_layout_defaults_on_for_windows_amd_and_honors_override() {
+        use super::parse_keep_srv_layout;
+        assert!(parse_keep_srv_layout(None, true));
+        assert!(!parse_keep_srv_layout(None, false));
+        assert!(parse_keep_srv_layout(Some("1"), false));
+        assert!(!parse_keep_srv_layout(Some("0"), true));
+        assert!(!parse_keep_srv_layout(Some("off"), true));
     }
 }

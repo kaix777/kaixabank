@@ -69,6 +69,8 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        let _ = crate::host::host();
+        assert!(larp_shader::emit::sites::host_rt_initialized());
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -96,6 +98,33 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane()),
+            u8::from(larp_shader::emit::host_is_rdna4()),
+            u8::from(larp_shader::emit::amd_widen()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
+            u8::from(larp_shader::emit::classifier_uint()),
+            u8::from(larp_shader::emit::rdna4_fast_fp()),
+            u8::from(larp_shader::emit::ray_guard()),
+            u8::from(larp_shader::emit::sites::host_ray_queries()),
+            u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
+            u8::from(larp_shader::emit::native_half()),
+            u8::from(larp_shader::emit::uniform_loads()),
+            u8::from(larp_shader::emit::native_bfe()),
+            u8::from(larp_shader::emit::packed_shifts()),
+            u8::from(larp_shader::emit::shader_d2()),
+            u8::from(larp_shader::emit::bounded_loops_enabled()),
+            u8::from(larp_shader::emit::flm3_enabled()),
+            u8::from(larp_shader::emit::flm_fmad_enabled()),
+            u8::from(larp_shader::emit::legacy_mul_zero_sign_enabled()),
+            u8::from(larp_shader::emit::w14_finite_legacy_mul_enabled()),
+            u8::from(larp_shader::emit::e3_fmad_contract_enabled()),
+            u8::from(larp_shader::emit::load_vectorize_align_enabled()),
+            u8::from(larp_shader::emit::e3_load_vec_wide_enabled()),
+            u8::from(larp_shader::emit::e3_uniform_viewid_enabled()),
+            u8::from(larp_shader::emit::w32_pressure_hoist_enabled()),
+            u8::from(larp_shader::emit::w14_mesh_workgroup_fold_enabled()),
+            u8::from(larp_shader::emit::w14_mesh_workgroup_fold_v2_enabled()),
+            u8::from(larp_shader::emit::mesh_fold_dyn()),
+            larp_shader::emit::mesh_exact() as u8,
         ]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
@@ -122,7 +151,15 @@ fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        let opt = larp_shader::emit::shader_opt();
+        tracing::info!(
+            remat = larp_shader::emit::shader_remat(),
+            nest = larp_shader::emit::shader_nest(),
+            wave32 = larp_shader::emit::shader_wave32_opt(),
+            shader_opt = %format_args!("{opt:#x}"),
+            "shader translation: active bitcode optimization passes"
+        );
+        hash.update(&opt.to_le_bytes());
         *hash.finalize().as_bytes()
     })
 }

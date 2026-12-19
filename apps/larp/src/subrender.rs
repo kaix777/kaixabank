@@ -46,6 +46,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "subrender/order.rs"]
+mod order;
+
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
@@ -759,6 +762,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
+    order::install(s.run_phases, base);
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps

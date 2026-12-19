@@ -202,6 +202,27 @@ impl LoadedImage {
         &self.info
     }
 
+    fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
+        const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        let end = rva.checked_add(len)?;
+        self.info
+            .sections
+            .iter()
+            .find(|section| {
+                let section_end = section.rva.checked_add(section.virtual_size);
+                rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
+            })
+            .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    /// Whether the `len` bytes at the address `at` lie in one of the image's
+    /// code sections.
+    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
+        at.checked_sub(self.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
+    }
+
     /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
         let name = CString::new(name).ok()?;

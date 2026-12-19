@@ -54,9 +54,12 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -75,7 +78,60 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+struct Queue {
+    entries: VecDeque<Waiting>,
+    /// Length of the stamped prefix `entries[0..stamped]` whose entries all
+    /// have `stamp != 0`; every entry at `stamped..` still has `stamp == 0`.
+    stamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            stamped: 0,
+        }
+    }
+
+    fn push(&mut self, slot: u64, frame: u64) {
+        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+    }
+
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        if self.entries.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        let stamp_value = started.max(1);
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.frame.saturating_add(FRAMES) {
+                break;
+            }
+            w.stamp = stamp_value;
+            self.stamped += 1;
+        }
+        let mut ready = Vec::new();
+        let mut early = 0u64;
+        let mut waited_frames = 0u64;
+        while let Some(w) = self.entries.front() {
+            let over = self.entries.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            let was_stamped = w.stamp != 0;
+            early += u64::from(over && (!was_stamped || finished < w.stamp));
+            waited_frames += frame.saturating_sub(w.frame);
+            ready.push(w.slot);
+            self.entries.pop_front();
+            if was_stamped {
+                self.stamped -= 1;
+            }
+        }
+        (ready, early, waited_frames)
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -95,15 +151,21 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Slots currently waiting in [`QUEUE`] so descriptor mirroring preserves live host
+/// descriptors (including buffer views) until in-flight GPU work finishes.
+static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the `desc_view_pool_free` detour is installed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push.
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
@@ -117,6 +179,16 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register in WAITING before clearing the record's tag word so a concurrent
+    // HostHeap::make_from that sees tag == 0 observes waits(slot) == true.
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -127,15 +199,24 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let frame = crate::frame::current();
-    {
+    let push = PUSH.load(Relaxed);
+    let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        let frame = crate::frame::current();
+        q.push(slot, frame);
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        let out = if push != 0 {
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            q.take_ready(frame, started, finished)
+        } else {
+            (Vec::new(), 0, 0)
+        };
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        out
+    };
+    if push != 0 {
+        finish_send(push, ready, early, waited_frames);
     }
-    send();
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -144,38 +225,29 @@ pub fn defer(slot: u64) {
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
-    if push == 0 {
+    if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
+        let frame = crate::frame::current();
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        let out = q.take_ready(frame, started, finished);
+        if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
+        out
+    };
+    finish_send(push, ready, early, waited_frames);
+}
+
+fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+    if waited_frames > 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
@@ -190,15 +262,22 @@ pub(crate) fn send() {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let mut removed = 0usize;
+        for &slot in &ready {
+            if w.remove(&slot) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            WAITING_COUNT.fetch_sub(removed, Release);
+        }
+    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        #[cfg(feature = "diagnostics")]
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.remove(&slot);
-        }
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
@@ -267,7 +346,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

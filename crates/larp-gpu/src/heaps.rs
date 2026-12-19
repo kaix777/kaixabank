@@ -62,6 +62,24 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+const LOW_END: u64 = 10 << 30;
+pub(crate) const TINY_CARD: u64 = 7 << 30;
+
+pub(crate) fn low_end(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < LOW_END
+}
+
+pub(crate) fn idle_pool_ttl() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+pub(crate) fn dedicated() -> u64 {
+    static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = DEDICATED.get() {
+        return bytes;
+    }
+    crate::host::host_if_initialized().map_or(0, |h| *DEDICATED.get_or_init(|| h.adapter_memory()))
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,22 +120,80 @@ impl Heap {
     }
 }
 
-#[derive(Default)]
+/// Give memory pressure time to ease before another heap is asked for.
+const HEAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether heaps of a kind may be made. Out of memory pauses creation for
+/// [`HEAP_RETRY_DELAY`] and then lets one retry through at a time; any other
+/// failure stops it for good.
+enum HeapCreation {
+    Ready(u64),
+    Cooling(u64, std::time::Instant),
+    Retrying(u64),
+    Refused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CreationNotice {
+    OutOfMemory,
+    Refused,
+}
+
+impl HeapCreation {
+    fn begin(&mut self, now: impl FnOnce() -> std::time::Instant) -> Option<u64> {
+        match *self {
+            Self::Ready(epoch) => Some(epoch),
+            Self::Cooling(epoch, until) if now() >= until => {
+                *self = Self::Retrying(epoch);
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn failed(
+        &mut self,
+        attempt: u64,
+        error: Option<windows::core::HRESULT>,
+        now: impl FnOnce() -> std::time::Instant,
+    ) -> Option<CreationNotice> {
+        if matches!(self, Self::Refused) {
+            return None;
+        }
+        if error != Some(windows::core::HRESULT(crate::object::E_OUTOFMEMORY)) {
+            *self = Self::Refused;
+            return Some(CreationNotice::Refused);
+        }
+        let notice = match *self {
+            Self::Ready(epoch) if epoch == attempt => Some(CreationNotice::OutOfMemory),
+            Self::Retrying(epoch) if epoch == attempt => None,
+            _ => return None,
+        };
+        *self = Self::Cooling(attempt.wrapping_add(1), now() + HEAP_RETRY_DELAY);
+        notice
+    }
+
+    fn succeeded(&mut self, attempt: u64) -> bool {
+        if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
+            *self = Self::Ready(attempt);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Whether another heap of this kind may be made now.
+    creation: HeapCreation,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; 4]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -142,7 +218,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let attempt = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -166,10 +242,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
-        }
-    }
+        pool.creation.begin(std::time::Instant::now)?
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -189,14 +263,30 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+    let heap = match (made, heap) {
+        (Ok(()), Some(heap)) => heap,
+        (made, _) => {
+            let error = made.err();
+            let code = error.as_ref().map(windows::core::Error::code);
+            let notice = {
+                let mut pools = pools();
+                pools[kind as usize].creation.failed(attempt, code, std::time::Instant::now)
+            };
+            match notice {
+                Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                    kind = kind as usize,
+                    error = ?error,
+                    "no heap for placed buffers (out of memory): buffers of this kind are committed while pressure lasts"
+                ),
+                Some(CreationNotice::Refused) => tracing::warn!(
+                    kind = kind as usize,
+                    error = ?error,
+                    "no heap for placed buffers: buffers of this kind are committed from now on"
+                ),
+                None => {}
+            }
+            return None;
         }
-        return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
@@ -223,6 +313,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    let recovered = pool.creation.succeeded(attempt);
+    drop(pools);
+    if recovered {
+        tracing::info!(kind = kind as usize, "heaps for placed buffers made again");
+    }
     Some((heap, number, 0))
 }
 
@@ -273,7 +368,7 @@ fn release(kind: usize, released: Option<Heap>) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        crate::host::retire(h);
     }
 }
 

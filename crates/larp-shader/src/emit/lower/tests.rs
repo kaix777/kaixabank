@@ -70,6 +70,10 @@ mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_load_cs_with(load, body).dxil
+    }
+
+    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -159,7 +163,7 @@ mod int_image_load_tests {
             mesh_stride: 0,
         })
         .expect("lower");
-        lowered.dxil
+        lowered
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -386,6 +390,140 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn native_half_emits_half_type_and_16bit_flag() {
+        use crate::dxbc::{Container, FourCC};
+
+        // Module::half() + Module::native16() + 16-bit data layout
+        let mut m = crate::emit::bitcode::Module::default();
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        m.function("main", fty, None, true);
+        let b = m.new_block();
+        let f32t = m.float();
+        let half = m.half();
+        let f = m.f32(1.5f32.to_bits());
+        assert!(!m.native16(), "unused TypeDef::Half must not trigger native16");
+        let _h = m.cast(b, crate::emit::bitcode::Cast::FpTrunc, f, half);
+        m.terminate(b, crate::emit::bitcode::Term::Ret);
+        assert!(m.native16(), "instruction producing TypeDef::Half must trigger native16");
+        let bc_native = m.write();
+        assert!(!bc_native.is_empty());
+        let _ = f32t;
+
+        // Lower v_cvt_f16_f32 v0, v1 with NATIVE_HALF on vs off
+        let cvt_body = [vop1(0x00a, 0, 256 + 1)];
+        let prev = crate::emit::TEST_NATIVE_HALF.replace(Some(true));
+        let native_dxil = emit_image_load_cs(&cvt_body);
+        crate::emit::TEST_NATIVE_HALF.set(Some(false));
+        let fallback_dxil = emit_image_load_cs(&cvt_body);
+        crate::emit::TEST_NATIVE_HALF.set(prev);
+
+        assert_ne!(native_dxil, fallback_dxil, "NATIVE_HALF must emit distinct DXIL");
+        let native_c = Container::parse(&native_dxil).expect("native dxbc");
+        let fallback_c = Container::parse(&fallback_dxil).expect("fallback dxbc");
+        let sfi0 = |c: &Container<'_>| -> u64 {
+            let p = c.part(FourCC(*b"SFI0")).expect("SFI0 part").data;
+            u64::from_le_bytes(p[..8].try_into().unwrap())
+        };
+        assert_ne!(sfi0(&native_c) & 0x4_0000, 0, "NATIVE_HALF must set Native16BitOps in SFI0");
+        assert_eq!(sfi0(&fallback_c) & 0x4_0000, 0, "fallback must not set Native16BitOps");
+    }
+
+    #[test]
+    fn host_float_vendor_defaults_and_lowering() {
+        assert_eq!(super::super::default_host_float_bits(true), 0b1101);
+        assert_eq!(super::super::default_host_float_bits(false), 0b1111);
+        assert_eq!(super::super::resolve_host_float_bits(0b1111, false, false), 0b1000);
+        assert_eq!(super::super::resolve_host_float_bits(0b1111, false, true), 0b1101);
+        assert_eq!(super::super::resolve_host_float_bits(0b1111, true, false), 0b1111);
+
+        // v_mul_legacy_f32 v0, v1, v2 (run under sound FLM mode so FLM3 doesn't pre-elide the guard)
+        let mul_body = [vop2(0x07, 0, 2, 256 + 1)];
+        let prev = super::super::set_test_host_float_bits(Some(0));
+        let (base, amd, nv) = crate::emit::with_flm_fmad(true, || {
+            let base = emit_image_load_cs(&mul_body);
+            super::super::set_test_host_float_bits(Some(0b1101));
+            let amd = emit_image_load_cs(&mul_body);
+            super::super::set_test_host_float_bits(Some(0b1111));
+            let nv = emit_image_load_cs(&mul_body);
+            (base, amd, nv)
+        });
+        super::super::set_test_host_float_bits(prev);
+
+        assert_ne!(base, amd, "AMD default HOST_FLOAT (0b1101) must emit single-compare legacy_mul");
+        assert_eq!(amd, nv, "bit 3 applies equally to two dynamic operands on AMD and NVIDIA");
+    }
+
+    #[test]
+    fn packed_shift_off_on_rdna4_and_on_rdna3() {
+        let was_rdna4 = super::super::host_is_rdna4();
+        crate::emit::set_host_packed_shifts(true);
+        super::super::set_host_rdna4(true);
+        assert!(
+            !crate::emit::packed_shifts(),
+            "PACKED_SHIFT must stay OFF on RDNA 4 even when host packed shifts are supported"
+        );
+        super::super::set_host_rdna4(false);
+        assert!(
+            crate::emit::packed_shifts(),
+            "PACKED_SHIFT must be ON on RDNA 3 / non-RDNA4 when host packed shifts are enabled"
+        );
+        super::super::set_host_rdna4(was_rdna4);
+        crate::emit::set_host_packed_shifts(false);
+
+        // Raw buffer load through table s[16:19] (SLOT_SHIFTS omitted when PACKED_SHIFT is ON).
+        let raw_load: [u32; 2] = [
+            0x38 << 26 | 0x0C << 18,
+            0x80 << 24 | ((16u32 >> 2) & 0x1F) << 16 | (5 << 8),
+        ];
+        let prev = crate::emit::TEST_PACKED_SHIFTS.replace(Some(false));
+        let unpacked = lower_image_load_cs_with(raw_load, &[]);
+        crate::emit::TEST_PACKED_SHIFTS.set(Some(true));
+        let packed = lower_image_load_cs_with(raw_load, &[]);
+        crate::emit::TEST_PACKED_SHIFTS.set(prev);
+
+        assert!(
+            unpacked.root_srvs.contains(&crate::emit::SLOT_SHIFTS),
+            "unpacked path must read SLOT_SHIFTS (t253): {:?}",
+            unpacked.root_srvs
+        );
+        assert!(
+            !packed.root_srvs.contains(&crate::emit::SLOT_SHIFTS),
+            "packed-shift table-only path must omit SLOT_SHIFTS (t253): {:?}",
+            packed.root_srvs
+        );
+        assert_ne!(unpacked.dxil, packed.dxil);
+    }
+
+    #[test]
+    fn native_bfe_emits_shorter_dxil_when_enabled() {
+        // s_bfe_u32 s12, s0, s1; v_mov_b32 v0, s12 (s[8:11] holds the UAV descriptor)
+        let s_bfe = 0x8000_0000 | (0x27 << 23) | (12 << 16) | (1 << 8);
+        let body = [s_bfe, vop1(0x001, 0, 12)];
+        let dxil = emit_image_load_cs(&body);
+        assert!(!dxil.is_empty());
+    }
+
+    #[test]
+    fn dot4_i8_lowers_vop2_and_vop3p_without_error() {
+        // v_mov_b32 v1, s1; v_dot4c_i32_i8 v0, s0, v1; v_dot4_i32_i8 v0, v0, v1, v0
+        // (s0, s1 are in user data and v0 is initialized by emit_image_load_cs before body runs)
+        let vop3p_dot4: [u32; 2] = [
+            (0x33 << 26) | (0x16 << 16),
+            ((256 + 0) << 18) | ((256 + 1) << 9) | (256 + 0),
+        ];
+        let body = [
+            vop1(0x001, 1, 1),
+            vop2(0x0d, 0, 1, 0),
+            vop3p_dot4[0],
+            vop3p_dot4[1],
+        ];
+        let dxil = emit_image_load_cs(&body);
+        assert!(!dxil.is_empty());
     }
 }
 

@@ -96,10 +96,11 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, rules_for, set_host_nvidia_windows};
 pub mod sites;
 mod container;
 mod counted;
@@ -108,11 +109,13 @@ mod f16native;
 pub mod host;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod tile_balance;
 pub mod validator;
 mod wave;
 
@@ -124,11 +127,16 @@ pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
     program_lines as f16_native_program_lines, summary as f16_native_summary,
 };
+pub use meshexact::{
+    MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary,
+};
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_max_wave,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    amd_widen, bvh_fences_enabled, coherent_views_enabled, heap_first_lane,
+    heap_nonuniform_programs, host_float_bits, host_is_rdna4, host_max_wave, host_uses_wave32,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
+pub use lower::rayquery::ray_guard;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -136,6 +144,290 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+
+thread_local! {
+    static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static PROMOTE_CBVS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily disables binding promotion on the current thread (used by tests).
+pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    let prev = PROMOTE_CBVS_DISABLED.replace(true);
+    let out = f();
+    PROMOTE_CBVS_DISABLED.set(prev);
+    out
+}
+
+/// `LARP_PROMOTE_BINDINGS` (default off; `1`/`on`/`true` enables): enables the unified
+/// root-signature binding promotion planner (`emit::abi`). Kept opt-in by default so
+/// shader-replacement interfaces and RDNA 3 root signatures stay unchanged.
+pub fn promote_bindings_enabled() -> bool {
+    if PROMOTE_CBVS_DISABLED.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_BINDINGS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// `LARP_W14_MESH_WORKGROUP_FOLD` (default on): folds 64/96/128-lane pure mesh shaders
+/// into a single 32-lane wave loop on Wave32 hosts.
+pub fn w14_mesh_workgroup_fold_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W14_MESH_WORKGROUP_FOLD"))
+}
+
+pub fn with_w14_mesh_workgroup_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_MESH_FOLD_OVR, Some(on), f)
+}
+
+/// `LARP_W14_MESH_WORKGROUP_FOLD_V2` (default on): uniform-budgeted read hoisting
+/// for Wave32-folded mesh shaders.
+pub fn w14_mesh_workgroup_fold_v2_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_V2_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W14_MESH_WORKGROUP_FOLD_V2"))
+}
+
+pub fn with_w14_mesh_workgroup_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_MESH_FOLD_V2_OVR, Some(on), f)
+}
+
+/// `LARP_E3_MESH_FOLD_DYN` (default on): dynamic-count uniform-prologue mesh fold.
+pub fn mesh_fold_dyn() -> bool {
+    if let Some(v) = E3_MESH_FOLD_DYN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_E3_MESH_FOLD_DYN"))
+}
+
+pub fn with_e3_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_MESH_FOLD_DYN_OVR, Some(on), f)
+}
+
+/// `LARP_MESH_GUARD_MERGE` (opt-in `=1` on NVIDIA Wave32): merges consecutive identical mesh guards.
+pub(crate) fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_MESH_GUARD_MERGE")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
+
+/// `LARP_W4_EARLY_COUNTS` (opt-in `=1` on NVIDIA Wave32): hoists exact mesh counts earlier.
+pub(crate) fn mesh_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_W4_EARLY_COUNTS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
+
+thread_local! {
+    static FLM_FMAD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LEGACY_MUL_ZERO_SIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_FINITE_LEGACY_MUL_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_FMAD_CONTRACT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOAD_VECTORIZE_ALIGN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_LOAD_VEC_WIDE_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_UNIFORM_VIEWID_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W32_PRESSURE_HOIST_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SHADER_D2` (default on; `0` disables): runs exact D2 lifting passes.
+pub fn shader_d2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_SHADER_D2"))
+}
+
+/// `LARP_BOUNDED_LOOPS` (default on; `0` disables): strips provably bounded `LOOP_LIMIT` guards.
+pub fn bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_BOUNDED_LOOPS"))
+}
+
+/// `LARP_W14_FINITE_LEGACY_MUL` (opt-in `=1`; default off so proven `LARP_FLM3` runs).
+pub fn w14_finite_legacy_mul_enabled() -> bool {
+    if let Some(v) = W14_FINITE_LEGACY_MUL_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_W14_FINITE_LEGACY_MUL")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_w14_finite_legacy_mul<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W14_FINITE_LEGACY_MUL_OVR, Some(on), f)
+}
+
+/// `LARP_FLM3` (default on unless `LARP_W14_FINITE_LEGACY_MUL` is enabled or `=0`).
+pub fn flm3_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| {
+        std::env::var("LARP_FLM3")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+    }) {
+        Some(v) => v,
+        None => !w14_finite_legacy_mul_enabled(),
+    }
+}
+
+/// `LARP_FLM_FMAD` (opt-in `=1`, default off): strict sound-mode guard stripping.
+pub fn flm_fmad_enabled() -> bool {
+    if let Some(v) = FLM_FMAD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FLM_FMAD")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_flm_fmad<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FLM_FMAD_OVR, Some(on), f)
+}
+
+/// `LARP_LEGACY_MUL_ZERO_SIGN` (opt-in `=1`, default off): preserves +0 for zero factors.
+pub fn legacy_mul_zero_sign_enabled() -> bool {
+    if let Some(v) = LEGACY_MUL_ZERO_SIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LEGACY_MUL_ZERO_SIGN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_legacy_mul_zero_sign<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LEGACY_MUL_ZERO_SIGN_OVR, Some(on), f)
+}
+
+/// `LARP_E3_FMAD_CONTRACT` (default on; `0` disables): contracts legacy muls with ads.
+pub fn e3_fmad_contract_enabled() -> bool {
+    if let Some(v) = E3_FMAD_CONTRACT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_E3_FMAD_CONTRACT"))
+}
+
+pub fn with_e3_fmad_contract<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_FMAD_CONTRACT_OVR, Some(on), f)
+}
+
+/// `LARP_LOAD_VECTORIZE_ALIGN` (default on; `0` disables): proven raw buffer load vectorization & alignment.
+pub fn load_vectorize_align_enabled() -> bool {
+    if let Some(v) = LOAD_VECTORIZE_ALIGN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_LOAD_VECTORIZE_ALIGN"))
+}
+
+pub fn with_load_vectorize_align<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LOAD_VECTORIZE_ALIGN_OVR, Some(on), f)
+}
+
+/// `LARP_E3_LOAD_VEC_WIDE` (opt-in `=1`, default off): widens rawBufferLoad.i32 coalescing & heap shift guards.
+pub fn e3_load_vec_wide_enabled() -> bool {
+    if let Some(v) = E3_LOAD_VEC_WIDE_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_E3_LOAD_VEC_WIDE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+#[allow(dead_code)]
+pub fn with_e3_load_vec_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_LOAD_VEC_WIDE_OVR, Some(on), f)
+}
+
+/// `LARP_E3_UNIFORM_VIEWID` (opt-in `=1`, default off): host table uniformity assumptions.
+pub fn e3_uniform_viewid_enabled() -> bool {
+    if let Some(v) = E3_UNIFORM_VIEWID_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_E3_UNIFORM_VIEWID")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+pub fn with_e3_uniform_viewid<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&E3_UNIFORM_VIEWID_OVR, Some(on), f)
+}
+
+/// `LARP_W32_PRESSURE_HOIST` (default on; `0` disables): pressure-budgeted D2 deschoist.
+pub fn w32_pressure_hoist_enabled() -> bool {
+    if let Some(v) = W32_PRESSURE_HOIST_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lower::env_switch_on("LARP_W32_PRESSURE_HOIST"))
+}
+
+pub fn with_w32_pressure_hoist<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&W32_PRESSURE_HOIST_OVR, Some(on), f)
+}
+
+/// `LARP_W4_TABLE_SPAN` (opt-in `=1` on NVIDIA Wave32): merges direct `SLOT_TABLES` word projections.
+pub(crate) fn w4_table_span() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_nvidia()
+        && lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_W4_TABLE_SPAN")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+}
+
+/// Mandatory RDNA 4 (`RX 9000`: `0x7550`/`0x7590`) workaround: strict IEEE float math on
+/// RDNA 4 hangs the device on the first world frame in `Gather_Classified_0` (`c7feccae4e01e454`)
+/// and leaves dark sky-edge squares. Strictly OFF on RDNA 2/3 and NVIDIA by default
+/// (`LARP_AMD_FAST_FP=0|1` overrides).
+pub fn rdna4_fast_fp() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_FAST_FP").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| lower::host_is_amd() && lower::host_is_rdna4())
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -181,7 +473,7 @@ pub fn loop_report() -> bool {
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`): the default of the
 /// translator switches measured on Windows only.
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         #[cfg(windows)]
@@ -226,6 +518,81 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`native_half`] as given, whatever the switch says.
+    pub(super) static TEST_NATIVE_HALF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_NATIVE_HALF`: the console's 16-bit float results are narrowed by the card's own
+/// conversion (`fptrunc` to a native `half`, SM 6.2 16-bit types) instead of on the bits.
+/// On by default on Windows, off under Wine; `0` / `1` say otherwise.
+pub fn native_half() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_HALF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_NATIVE_HALF"))
+}
+
+/// `LARP_UNIFORM_LOADS`: in a compute program, each 32-bit element a buffer or texture read
+/// gives at a wave-uniform place goes through `WaveReadLaneFirst` at once
+/// ([`bitcode::Module::first_lane_loads`]). On by default on Windows, off under Wine;
+/// `0` / `1` say otherwise.
+pub fn uniform_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_UNIFORM_LOADS"))
+}
+
+/// `LARP_NATIVE_BFE`: a bit-field extract with a width and offset only known at run time
+/// (`s_bfe_u32` / `s_bfe_i32`) uses the card's own one-op `Ubfe` / `Ibfe` where the width is
+/// under 32. Exact. On by default on every host; `0` disables it.
+pub fn native_bfe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_NATIVE_BFE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => true,
+    })
+}
+
+/// The host's lists hold the alignment of every view they name ([`packed_shifts`]): set by
+/// `larp-gpu` when it makes its device, before any translation.
+static HOST_PACKED_SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the host's default for [`packed_shifts`].
+pub fn set_host_packed_shifts(on: bool) {
+    HOST_PACKED_SHIFTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`packed_shifts`] as given, whatever the host and the switch.
+    pub(super) static TEST_PACKED_SHIFTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the bytes a raw view begins early by come from the bits the layer packs into a
+/// table's word, in place of the host's table of shifts. Disabled by default on RDNA 4
+/// (`0x7550`/`0x7590`), enabled on RDNA 3 and other hosts unless `LARP_PACKED_SHIFT` overrides.
+pub fn packed_shifts() -> bool {
+    #[cfg(test)]
+    if let Some(packed) = TEST_PACKED_SHIFTS.get() {
+        return packed;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_PACKED_SHIFT").ok().as_deref().map(str::trim) {
+            Some("1" | "on") => Some(true),
+            Some("0" | "off") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(|| {
+        HOST_PACKED_SHIFTS.load(std::sync::atomic::Ordering::Relaxed) && !lower::host_is_rdna4()
+    })
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -244,20 +611,75 @@ pub fn join_edges() -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    asked.unwrap_or_else(default_shader_opt)
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+fn parse_bool_override(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_SHADER_REMAT` (exact, default ON on native Windows AMD; `0`/`off` disables):
+/// rematerialises cheap uniform/fixed-read expressions close to far reads.
+pub fn shader_remat() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_override(std::env::var("LARP_SHADER_REMAT").ok().as_deref()))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+/// `LARP_SHADER_NEST` (exact, default ON on native Windows AMD; `0`/`off` disables):
+/// nests large fan-in joins along the dominator tree to curb VGPR carry state.
+pub fn shader_nest() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_override(std::env::var("LARP_SHADER_NEST").ok().as_deref()))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+/// `LARP_SHADER_WAVE32` (opt-in `=1`/`on`, default OFF): sets `WaveSize(32)` on
+/// wave-independent compute/mesh shaders with no wave intrinsics for A/B testing on RDNA 3.
+pub fn shader_wave32_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_bool_override(std::env::var("LARP_SHADER_WAVE32").ok().as_deref()).unwrap_or(false)
+    })
+}
+
+/// The passes run where `LARP_SHADER_OPT` names none.
+fn default_shader_opt() -> u32 {
+    bitcode::opt::ALL
+        | if lower::host_is_amd() {
+            bitcode::opt::TAILS | bitcode::opt::VALUES
+        } else {
+            0
+        }
+        | if shader_remat() {
+            bitcode::opt::REMAT
+        } else {
+            0
+        }
+        | if shader_nest() {
+            bitcode::opt::NEST
+        } else {
+            0
+        }
+}
+
+/// `LARP_SHADER_OPT`'s value; `None` when it is unset or unreadable.
+fn parse_shader_opt(value: Option<&str>) -> Option<u32> {
     let parsed = value
         .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
+        .and_then(|v| match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map(|n| n & (bitcode::opt::ALL | bitcode::opt::LAST))
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -467,7 +889,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut prog = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -478,7 +900,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    tile_balance::apply(c.raw, &mut prog);
+    Ok(prog)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -490,12 +914,13 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
-const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+const DEFAULT_NO_LIVE_QUADS: [u64; 6] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2,
 ];
 
 static LEARNED_NO_LIVE_QUADS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
@@ -516,9 +941,14 @@ pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
 }
 
+fn live_quads_host() -> bool {
+    lower::host_is_amd() && !on_wine()
+}
+
 pub fn learned_takes(container: &[u8]) -> bool {
     *no_live_quads() == NoLiveQuads::ByHost
         && lower::host_is_amd()
+        && !live_quads_host()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
             learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
@@ -560,24 +990,18 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 }
 
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host_amd_win: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd_win,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host_amd_win: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS
-                    .iter()
-                    .map(|h| format!("{h:016x}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }),
+            NoLiveQuads::ByHost => host_amd_win.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => Some(
@@ -597,7 +1021,13 @@ fn no_live_quads() -> &'static NoLiveQuads {
 }
 
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(live_quads_host())
+}
+
+/// Whether `translate` must compile the pixel program in `container` directly with killed
+/// lanes leaving at the kill (`LARP_NO_LIVE_QUADS`), matching [`translate_built`].
+pub fn no_live_quads_takes(container: &Container) -> bool {
+    no_live_quads().takes(live_quads_host(), by_hash::hash(container))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -611,7 +1041,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
+    let takes = no_live_quads().takes(live_quads_host(), h)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1117,7 +1547,7 @@ fn widen_with(
 /// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
-fn corner_index_mask() -> u32 {
+pub(super) fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
         0x1FF
@@ -1140,7 +1570,8 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads). A single console wave may also use group memory, since both lanes
+/// of each pair access it in console instruction order within one host wave.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1418,4 +1849,39 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    use super::{NoLiveQuads, parse_no_live_quads};
+
+    #[test]
+    fn by_host_takes_all_pixel_programs_on_windows_amd_only() {
+        let any_hash = 0x1234_5678_9abc_def0;
+        assert!(NoLiveQuads::ByHost.takes(true, any_hash));
+        assert_eq!(NoLiveQuads::ByHost.key(true).as_deref(), Some("all"));
+        assert!(!NoLiveQuads::ByHost.takes(false, any_hash));
+        assert_eq!(NoLiveQuads::ByHost.key(false), None);
+    }
+
+    #[test]
+    fn parse_no_live_quads_handles_off_and_all() {
+        assert_eq!(parse_no_live_quads(Some("0")), NoLiveQuads::None);
+        assert_eq!(parse_no_live_quads(Some("off")), NoLiveQuads::None);
+        assert_eq!(parse_no_live_quads(Some("all")), NoLiveQuads::All);
+        assert_eq!(parse_no_live_quads(Some("1")), NoLiveQuads::All);
+        assert_eq!(parse_no_live_quads(None), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn shader_pass_overrides_parse_on_off_and_default() {
+        use super::parse_bool_override;
+        assert_eq!(parse_bool_override(None), None);
+        assert_eq!(parse_bool_override(Some(" 1 ")), Some(true));
+        assert_eq!(parse_bool_override(Some("ON")), Some(true));
+        assert_eq!(parse_bool_override(Some("0")), Some(false));
+        assert_eq!(parse_bool_override(Some("False")), Some(false));
+        assert_eq!(parse_bool_override(Some("bogus")), None);
+        assert!(!super::shader_wave32_opt());
+    }
 }

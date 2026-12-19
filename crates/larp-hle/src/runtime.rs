@@ -194,21 +194,24 @@ pub fn title() -> Title {
 /// 15.6 ms ticks unless it asks for finer ones, and Windows 11 drops both the
 /// timer resolution and CPU execution speed (EcoQoS) while the window is
 /// unfocused or occluded unless the process explicitly opts out. Process-wide,
-/// for the whole run.
+/// for the whole run; `LARP_ECOQOS=1` leaves Windows its speed choice.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    let eco = std::env::var("LARP_ECOQOS").is_ok_and(|v| v.trim() == "1");
+    let speed = (!eco).then_some(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
     // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
     // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
+    for flag in [Some(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION), speed]
+        .into_iter()
+        .flatten()
+    {
         let keep = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: flag,
@@ -227,5 +230,18 @@ pub fn use_console_timers() {
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+    // Request 0.5 ms kernel timer resolution via ntdll so short title sleeps
+    // (Sleep(1)/Sleep(2)) wake promptly without 1.5-2 ms overshoots.
+    // SAFETY: `ntdll.dll` is always loaded in every Win32 process.
+    unsafe {
+        let ntdll = GetModuleHandleW([b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0].as_ptr());
+        if !ntdll.is_null()
+            && let Some(raw) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast())
+        {
+            let set_res: unsafe extern "system" fn(u32, u8, *mut u32) -> i32 = std::mem::transmute(raw);
+            let mut cur = 0u32;
+            let _ = set_res(5000, 1, &mut cur);
+        }
     }
 }

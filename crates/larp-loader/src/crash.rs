@@ -112,6 +112,7 @@ pub fn report_crashes() {
     }
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
+    crate::console_insn::configure();
 }
 
 /// What the vectored handler reports as it happens.

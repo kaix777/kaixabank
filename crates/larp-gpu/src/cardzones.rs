@@ -102,11 +102,25 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+fn is_enabled_value(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+fn parse_card_times(card_times: Option<&str>, pass_timing: Option<&str>) -> bool {
+    is_enabled_value(card_times) || is_enabled_value(pass_timing)
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// or `LARP_GPU_PASS_TIMING` set and not `0`/`off`).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| {
+        parse_card_times(
+            std::env::var("LARP_CARD_TIMES").ok().as_deref(),
+            std::env::var("LARP_GPU_PASS_TIMING").ok().as_deref(),
+        )
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -974,5 +988,19 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_card_times;
+
+    #[test]
+    fn gpu_pass_timing_enables_card_times_breakdown() {
+        assert!(!parse_card_times(None, None));
+        assert!(!parse_card_times(Some("0"), Some("off")));
+        assert!(parse_card_times(Some("1"), None));
+        assert!(parse_card_times(None, Some("1")));
+        assert!(parse_card_times(Some("0"), Some("on")));
     }
 }

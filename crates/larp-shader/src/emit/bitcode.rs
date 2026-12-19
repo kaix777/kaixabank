@@ -8,8 +8,14 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod d2;
+mod load_vec;
 pub mod opt;
+mod mesh_fold;
 mod pairs;
+mod uniform;
+mod uniform_analysis;
+mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -90,12 +96,15 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// `half`: native 16-bit floats (`crate::emit::native_half`).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -123,6 +132,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -169,6 +179,10 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// f32 to `half`, rounded to nearest even.
+    FpTrunc = 7,
+    /// `half` to f32, exact.
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -296,6 +310,30 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Mandatory RDNA 4 workaround: emit LLVM 3.7 fast-math (`0x1f`) on safe f32 ops.
+    fast_fp: bool,
+    /// Whether this module is a pixel shader (`early_depth_recover`, compute-only gating).
+    pub(crate) pixel: bool,
+    /// Whether exact mesh vertex/primitive counts were emitted live (`meshexact`).
+    pub(crate) exact_mesh_counts: bool,
+    /// Whether host wave32 lane pairing (`pair_lanes`) is enabled.
+    pub(crate) lane_pairs: bool,
+    /// Legacy mul sites eligible for `W14-FINITE-LEGACY-MUL`.
+    pub(crate) legacy_mul_sites: crate::det::HashSet<u32>,
+    /// `Bin::Add` instruction ids emitted by console `v_mad_legacy_f32` / `v_mac_legacy_f32`.
+    pub(crate) legacy_mad_sites: Vec<(u32, u32)>,
+    /// `Select` instruction ids emitted by `Lower::legacy_mul` eligible for FLM3 guard removal.
+    legacy_mul_guards: Vec<u32>,
+    /// `Bin::Add` instruction ids eligible for post-guard `FMad` fusion in `fuse_fmad_candidates`.
+    fmad_candidates: Vec<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `strip_bounded_loop_guards`.
+    loop_limit_guards: Vec<u32>,
+    /// Whether single-trip byte-loop optimization is permitted (`bounded_loops`).
+    allow_byte_loop: bool,
+    /// Before CSE, direct `SLOT_TABLES` projections keyed by original base and byte displacement.
+    table_words: Vec<(usize, V, u32, V)>,
+    /// Cached uniform-analysis solutions keyed by structural image.
+    uniform_solutions: uniform_analysis::UniformityCache,
 }
 
 impl Module {
@@ -353,11 +391,31 @@ impl Module {
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
+    /// `half` (native 16-bit floats; the module then declares them, [`Module::native16`]).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+    /// Whether an instruction of the module's blocks gives a 16-bit value: it is then
+    /// written with DXIL's layout for native 16-bit types, and its program declares them
+    /// (`UseNativeLowPrecision`). By what is left in the blocks, not by the types made: a
+    /// clean-up that removed the last 16-bit instruction (a half read back as the f32 it
+    /// came from) leaves the type behind, and the validator compares the flags with the
+    /// code.
+    pub(crate) fn native16(&self) -> bool {
+        let is16 = |i: &u32| {
+            let ty = self.insts[*i as usize].ty;
+            matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16))
+        };
+        self.blocks.iter().any(|b| b.phis.iter().chain(&b.body).any(is16))
+    }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
     pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
         self.ty(TypeDef::Ptr(to, space))
+    }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
     }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
@@ -399,6 +457,11 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    #[allow(dead_code)]
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -432,6 +495,75 @@ impl Module {
     /// Number of instructions emitted so far.
     pub(super) fn inst_count(&self) -> usize {
         self.insts.len()
+    }
+
+    /// The IEEE 754 bit pattern of an f32 constant; `None` for anything else.
+    #[allow(dead_code)]
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE 754 bit pattern of an f16 constant; `None` for anything else.
+    #[allow(dead_code)]
+    pub fn half_bits(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_legacy_mad_site(&mut self, add: V, prod: V) {
+        let V::Inst(add_i) = add else { return };
+        let V::Inst(mut prod_i) = prod else { return };
+        for _ in 0..4 {
+            match self.insts[prod_i as usize].op {
+                Op::Bin(Bin::Mul, _, _) => {
+                    self.legacy_mad_sites.push((add_i, prod_i));
+                    return;
+                }
+                Op::Select(_, a, b) => {
+                    if let V::Inst(bi) = b
+                        && matches!(self.insts[bi as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = bi;
+                    } else if let V::Inst(ai) = a
+                        && matches!(self.insts[ai as usize].op, Op::Bin(Bin::Mul, _, _) | Op::Select(..))
+                    {
+                        prod_i = ai;
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
     }
 
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
@@ -572,6 +704,10 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -615,10 +751,30 @@ impl Module {
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
-            TypeDef::Array(_, t) => *t,
+            TypeDef::Array(n, t) if index < *n => *t,
+            TypeDef::Vector(n, t) if index < *n => {
+                let elem = *t;
+                self.i32(index);
+                elem
+            }
             t => panic!("extractvalue from {t:?}"),
         };
         self.push(block, ty, Op::Extract(agg, index))
+    }
+
+    /// Byte size of all group-shared allocations (`addrspace(3)`) as serialized in the module.
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 3)
+            .map(|g| {
+                let TypeDef::Array(n, elem) = self.types[g.ty.0 as usize] else {
+                    unreachable!("group shared memory is emitted as a dword array");
+                };
+                assert_eq!(self.types[elem.0 as usize], TypeDef::Int(32));
+                n * 4
+            })
+            .sum()
     }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
@@ -684,6 +840,25 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    // Move the outgoing edges along with the suffix, preserving successor phis.
+    pub(super) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -987,6 +1162,105 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
+    fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => matches!(self.types[inst.ty.0 as usize], TypeDef::Float),
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                Some(21 | 23 | 25) => true,
+                                Some(6) if depth > 0 => args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1)),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v && !strict[idx as usize] {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name.starts_with("dx.op.isSpecialFloat.") && let Some(&val) = args.get(1) {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut strict, &mut work));
+        }
+        strict
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -1029,11 +1303,13 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -1057,11 +1333,14 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // DXIL's two layouts: 16-bit types are 16-bit aligned where the program declares
+        // native 16-bit types (as DXC writes them with -enable-16bit-types).
+        let layout: &[u8] = if self.native16() {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1122,6 +1401,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
@@ -1273,6 +1553,12 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1285,11 +1571,30 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1fu64]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Extract(a, idx) => {
+                        if matches!(self.types[self.type_of(*a).0 as usize], TypeDef::Vector(..)) {
+                            let index = self.const_ids[&(self.ty_i32.unwrap(), Const::Int(i64::from(*idx)))];
+                            w.record(6, &[rel(*a), rel(V::Const(index))]);
+                        } else {
+                            w.record(26, &[rel(*a), u64::from(*idx)]);
+                        }
+                    }
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);

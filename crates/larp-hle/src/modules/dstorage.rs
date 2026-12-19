@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -153,11 +153,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
 }
 
@@ -282,9 +282,125 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Handles workers read side-by-side through on non-seeking drives.
+    readers: Mutex<Vec<std::fs::File>>,
+    /// True when the drive seeks, its type is unknown, or reopening failed.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+fn side_by_side_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| side_by_side_for(std::env::var("LARP_DSTORAGE_SIDE_BY_SIDE").ok().as_deref()))
+}
+
+fn side_by_side_for(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+impl File {
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        Self {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false) || !side_by_side_enabled()),
+            id,
+        }
+    }
+
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `self.file` is an open handle; the reopened handle is owned exclusively.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// side-by-side readers cost more seeks than they save.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` has `path.len()` elements.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => {
+                path.truncate(n);
+                break;
+            }
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: NUL-terminated volume path opened only for property queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: owned handle closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both structs are sized accurately for the synchronous ioctl.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -417,8 +533,35 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+#[allow(dead_code)]
 fn worker_count(logical: usize) -> usize {
     (logical / 2).clamp(4, 8)
+}
+
+#[cfg(windows)]
+fn total_ram_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `dwLength` is initialized and Windows fills `mem`.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 20)
+}
+
+#[cfg(not(windows))]
+fn total_ram_mib() -> Option<u64> {
+    None
+}
+
+fn dstorage_workers_for(
+    ram_mib: Option<u64>,
+    parallelism: usize,
+    workers: Option<&str>,
+    legacy_workers: Option<&str>,
+) -> usize {
+    let cap = if parallelism >= 16 && ram_mib.is_some_and(|mib| mib >= 24 * 1024) { 6 } else { 4 };
+    workers
+        .or(legacy_workers)
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or_else(|| parallelism.clamp(1, cap), |n| n.clamp(1, 64))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -446,11 +589,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 16))
-            .unwrap_or_else(|| worker_count(std::thread::available_parallelism().map_or(8, |n| n.get())));
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("LARP_DSTORAGE_WORKERS").ok();
+        let workers = dstorage_workers_for(total_ram_mib(), parallelism, workers.as_deref(), None);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1159,11 +1300,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader = state.reader();
+    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    loop {
+    let res = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1172,7 +1313,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
+    res
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1245,7 +1390,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::worker_count;
+    use super::{dstorage_workers_for, side_by_side_for, worker_count};
 
     #[test]
     fn worker_count_avoids_cpu_oversubscription() {
@@ -1253,5 +1398,33 @@ mod tests {
         assert_eq!(worker_count(12), 6);
         assert_eq!(worker_count(16), 8);
         assert_eq!(worker_count(32), 8);
+    }
+
+    #[test]
+    fn dstorage_default_workers_require_both_cpu_and_ram_headroom() {
+        assert_eq!(dstorage_workers_for(Some(24 * 1024), 16, None, None), 6);
+        assert_eq!(dstorage_workers_for(Some(64 * 1024), 32, None, None), 6);
+        assert_eq!(dstorage_workers_for(Some(24 * 1024), 15, None, None), 4);
+        assert_eq!(dstorage_workers_for(Some(24 * 1024 - 1), 16, None, None), 4);
+        assert_eq!(dstorage_workers_for(None, 32, None, None), 4);
+        assert_eq!(dstorage_workers_for(Some(16 * 1024), 2, None, None), 2);
+        assert_eq!(dstorage_workers_for(Some(16 * 1024), 0, None, None), 1);
+    }
+
+    #[test]
+    fn dstorage_worker_override_keeps_precedence_and_clamping() {
+        assert_eq!(dstorage_workers_for(Some(16 * 1024), 4, Some(" 12 "), Some("8")), 12);
+        assert_eq!(dstorage_workers_for(Some(16 * 1024), 4, None, Some("8")), 8);
+        assert_eq!(dstorage_workers_for(Some(24 * 1024), 16, Some("bad"), Some("8")), 6);
+        assert_eq!(dstorage_workers_for(None, 1, Some("0"), None), 1);
+        assert_eq!(dstorage_workers_for(None, 1, Some("256"), None), 64);
+    }
+
+    #[test]
+    fn dstorage_side_by_side_defaults_on_and_honors_disable() {
+        assert!(side_by_side_for(None));
+        assert!(side_by_side_for(Some("1")));
+        assert!(!side_by_side_for(Some("0")));
+        assert!(!side_by_side_for(Some("off")));
     }
 }

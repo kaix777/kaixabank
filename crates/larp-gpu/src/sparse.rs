@@ -240,6 +240,45 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole (14 GiB).
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+/// Physical system RAM threshold for committing streamed geometry buffers whole (20 GiB).
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
+
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
+}
+
+fn parse_geometry_whole(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_GEOMETRY_WHOLE`: `1`/`on` forces whole-VRAM streamed geometry buffers,
+/// `0`/`off` forces sparse tile-mapped buffers; unset commits whole on >=14 GiB VRAM and >=20 GiB RAM.
+fn geometry_whole_override() -> Option<bool> {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_geometry_whole(std::env::var("LARP_GEOMETRY_WHOLE").ok().as_deref()))
+}
+
+fn physical_ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX has `dwLength` set to its byte size and no pointers.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&raw mut status) != 0 {
+            status.ullTotalPhys
+        } else {
+            0
+        }
+    }
+}
+
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
@@ -248,10 +287,36 @@ pub(crate) fn whole(class: Class) {
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry committed whole on high-VRAM/RAM hosts, or where
+    /// it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        if class == Class::Geometry {
+            let vram = host.adapter_memory();
+            let ram = physical_ram_bytes();
+            let commit_whole = geometry_whole_override().unwrap_or_else(|| geometry_whole_fits(vram, ram));
+            if commit_whole {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        ram_mb = ram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped (LARP_GEOMETRY_WHOLE)"
+                    );
+                });
+                return None;
+            }
+            if vram >= GEOMETRY_WHOLE_VRAM {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        ram_mb = ram >> 20,
+                        "streamed geometry: buffers tile-mapped (LARP_GEOMETRY_WHOLE=0 or physical RAM < 20 GiB)"
+                    );
+                });
+            }
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -437,8 +502,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+    // Whether a chunk of the pieces' buffers is among those mapped (module comment),
+    // and whether any geometry buffer is being mapped or unmapped.
     let mut geometry = false;
+    let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -452,6 +519,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -472,6 +540,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -482,6 +551,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -496,6 +566,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    // Order sparse geometry tile updates behind copy-queue writes to avoid cross-queue races
+    // (D3D12 debug message 1047 / AMD RX 9070 XT page fault). `LARP_TILES_AFTER_COPIES=0` disables it.
+    if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
+        host.tiles_behind_copies();
+    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -509,6 +584,13 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Whether sparse geometry tile mappings wait behind copy-queue writes ([`send`]):
+/// on by default unless `LARP_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -581,5 +663,30 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GEOMETRY_WHOLE_RAM, GEOMETRY_WHOLE_VRAM, geometry_whole_fits, parse_geometry_whole};
+
+    #[test]
+    fn geometry_whole_fits_gates_on_vram_and_ram() {
+        let ram_32g = 32u64 << 30;
+        assert!(!geometry_whole_fits(12 << 30, ram_32g));
+        assert!(!geometry_whole_fits(GEOMETRY_WHOLE_VRAM - 1, ram_32g));
+        assert!(geometry_whole_fits(16_064 << 20, ram_32g));
+        assert!(geometry_whole_fits(GEOMETRY_WHOLE_VRAM, GEOMETRY_WHOLE_RAM));
+        assert!(!geometry_whole_fits(16 << 30, 16 << 30));
+    }
+
+    #[test]
+    fn parse_geometry_whole_handles_on_off_and_auto() {
+        assert_eq!(parse_geometry_whole(None), None);
+        assert_eq!(parse_geometry_whole(Some("1")), Some(true));
+        assert_eq!(parse_geometry_whole(Some("on")), Some(true));
+        assert_eq!(parse_geometry_whole(Some("0")), Some(false));
+        assert_eq!(parse_geometry_whole(Some("off")), Some(false));
+        assert_eq!(parse_geometry_whole(Some("auto")), None);
     }
 }

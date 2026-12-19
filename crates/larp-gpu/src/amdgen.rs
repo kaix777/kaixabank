@@ -38,6 +38,8 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
         // Navi 10 (0x731f: RX 5700 XT), Navi 14 (0x7340s: RX 5500), Navi 12 (0x7360).
         0x7310..=0x737f => Some(AmdGen::Rdna1),
+        // RX 7600M XT (0x73f0) is Navi 33 (RDNA 3), despite falling inside the 0x73a0..=0x73ff range.
+        0x73f0 => Some(AmdGen::Rdna3),
         // Navi 21 (0x73bf: RX 6800, 6800 XT, 6900 XT; 0x73a5: RX 6950 XT), Navi 22 (0x73df:
         // RX 6700 XT, 6750 XT), Navi 23 (0x73ff, 0x73ef: RX 6600, 6600 XT, 6650 XT), Navi 24
         // (0x743f: RX 6400, 6500 XT).
@@ -87,6 +89,7 @@ mod tests {
         assert_eq!(generation(0x744c), Some(AmdGen::Rdna3)); // RX 7900 XTX
         assert_eq!(generation(0x747e), Some(AmdGen::Rdna3)); // RX 7800 XT
         assert_eq!(generation(0x7480), Some(AmdGen::Rdna3)); // RX 7600
+        assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3)); // RX 7600M XT (Navi 33)
         assert_eq!(generation(0x73bf), Some(AmdGen::Rdna2)); // RX 6800 XT, 6900 XT
         assert_eq!(generation(0x73a5), Some(AmdGen::Rdna2)); // RX 6950 XT
         assert_eq!(generation(0x73df), Some(AmdGen::Rdna2)); // RX 6700 XT, 6750 XT
@@ -131,5 +134,17 @@ mod tests {
         assert_eq!(driver_version(v(32, 0, 32029, 2010)), "32.0.32029.2010");
         assert_eq!(driver_version(v(32, 0, 23033, 1002)), "32.0.23033.1002");
         assert_eq!(driver_version(v(32, 0, 21045, 29003)), "32.0.21045.29003");
+    }
+
+    #[test]
+    fn packed_shifts_disabled_for_rdna4_enabled_for_rdna3() {
+        // RX 9070 XT (0x7550) and RX 9060 XT (0x7590) are RDNA 4 -> packed shifts OFF.
+        assert_eq!(generation(0x7550), Some(AmdGen::Rdna4));
+        assert_eq!(generation(0x7590), Some(AmdGen::Rdna4));
+        // RX 7900 XTX (0x744c) is RDNA 3 -> packed shifts ON.
+        assert_eq!(generation(0x744c), Some(AmdGen::Rdna3));
+        assert!(generation(0x7550) == Some(AmdGen::Rdna4));
+        assert!(generation(0x7590) == Some(AmdGen::Rdna4));
+        assert!(generation(0x744c) != Some(AmdGen::Rdna4));
     }
 }

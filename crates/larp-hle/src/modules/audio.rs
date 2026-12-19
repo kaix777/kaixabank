@@ -47,6 +47,18 @@ pub fn timing_probe() {
     });
 }
 
+/// `LARP_VOICE_LOG=<ms>`: interval in ms for diagnostics voice/Opus position logs.
+#[cfg(feature = "diagnostics")]
+pub(super) fn voice_log_ms() -> Option<u128> {
+    static MS: OnceLock<Option<u128>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_VOICE_LOG")
+            .ok()
+            .and_then(|v| v.trim().parse::<u128>().ok())
+            .filter(|&ms| ms > 0)
+    })
+}
+
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 

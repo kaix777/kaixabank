@@ -171,7 +171,128 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    check_wddm_spill_guard(l.figures);
     (l.figures, l.heaps)
+}
+
+/// The WDDM spill guard applies from 7 through 17 GiB of dedicated VRAM.
+const SPILL_GUARD_MIN_DEDICATED: u64 = crate::heaps::TINY_CARD;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn simulated_dedicated_vram(real: u64) -> u64 {
+    std::env::var("LARP_SIM_VRAM_MB")
+        .ok()
+        .and_then(|mb| mb.parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .unwrap_or(real)
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_gpu_test(name: &str, simulated_mb: Option<&str>, test: impl FnOnce()) {
+    const CHILD: &str = "LARP_TEST_GPU_POLICY_CHILD";
+    let name = name.split_once("::").expect("fully qualified test name").1;
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        test();
+        return;
+    }
+    let _ = simulated_dedicated_vram(0);
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    child.args(["--exact", name, "--include-ignored", "--nocapture"]).env(CHILD, name);
+    child.env_remove("LARP_SIM_VRAM_MB");
+    if let Some(mb) = simulated_mb {
+        child.env("LARP_SIM_VRAM_MB", mb);
+    }
+    let out = child.output().expect("spawn isolated gpu test");
+    assert!(out.status.success(), "isolated gpu test {name} failed");
+}
+
+fn check_wddm_spill_guard(figures: Option<Figures>) {
+    let Some(figures) = figures else { return };
+    let dedicated = crate::heaps::dedicated();
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; trimming non-required caches"
+        );
+    }
+    if action.trim {
+        SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Trims non-required VRAM caches when sustained WDDM spill has been observed.
+pub(crate) fn trim_spill() {
+    if !SPILL_TRIM_ASKED.load(Relaxed) || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::mips::submission();
+    crate::heaps::trim_idle_card_spare();
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -360,7 +481,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -401,5 +522,61 @@ mod tests {
     fn place_limit_gives_large_cards_more_headroom_before_pcie_spill() {
         assert_eq!(place_limit(10 << 30), (10 << 30) / 10 * 8);
         assert_eq!(place_limit(13 << 30), (13 << 30) / 10 * 9);
+    }
+
+    #[test]
+    fn wddm_spill_guard_covers_seven_through_seventeen_gib() {
+        use super::spill_guard_eligible;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let min = 7 * GIB;
+        let max = 17 * GIB;
+        for dedicated in [0, 4 * GIB, 6 * GIB, min - 1, max + 1, 18 * GIB, 24 * GIB, 32 * GIB] {
+            assert!(!spill_guard_eligible(dedicated), "{dedicated} bytes");
+        }
+        for dedicated in [
+            min, 8017 * MIB, 8 * GIB, 9 * GIB + 512 * MIB, 10 * GIB,
+            12 * GIB, 16 * GIB, 16_048 * MIB, max,
+        ] {
+            assert!(spill_guard_eligible(dedicated), "{dedicated} bytes");
+        }
+    }
+
+    #[test]
+    fn wddm_spill_guard_waits_for_sustained_spill_and_honors_cooldown() {
+        use super::{
+            Figures, SPILL_SUSTAINED_LOOKS, SPILL_TRIM_COOLDOWN_LOOKS, WddmSpillAction, WddmSpillGuard,
+        };
+        const MIB: u64 = 1 << 20;
+        for (card, budget) in [(8017 * MIB, 6860 * MIB), (16_048 * MIB, 15 << 30)] {
+            let over = Figures { budget, system: budget, used: budget + 256 * MIB };
+            let under = Figures { used: budget, ..over };
+            let mut guard = WddmSpillGuard::new();
+            let mut excluded = WddmSpillGuard::new();
+
+            for _ in 0..(SPILL_SUSTAINED_LOOKS - 1) {
+                let action = guard.observe(card, over);
+                assert!(!action.warn && !action.trim);
+            }
+            assert_eq!(guard.observe(card, under), WddmSpillAction::default());
+
+            for sustained in 1..SPILL_SUSTAINED_LOOKS {
+                let action = guard.observe(card, over);
+                assert_eq!(action, WddmSpillAction { sustained, ..WddmSpillAction::default() });
+            }
+            assert_eq!(
+                guard.observe(card, over),
+                WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS }
+            );
+            for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+                let action = guard.observe(card, over);
+                assert!(!action.warn && !action.trim);
+                assert_eq!(excluded.observe(6 << 30, over), WddmSpillAction::default());
+                assert_eq!(excluded.observe(32 << 30, over), WddmSpillAction::default());
+            }
+            let next_trim = guard.observe(card, over);
+            assert!(!next_trim.warn && next_trim.trim);
+        }
     }
 }

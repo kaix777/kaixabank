@@ -192,7 +192,17 @@ pub fn run(
         );
     }
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        host.configure_translator();
+        println!(
+            "host config  amd={} remat={} nest={} packed_shifts={} no_live_quads={:?} shader_opt={:#x}",
+            emit::host_is_amd_now(),
+            emit::shader_remat(),
+            emit::shader_nest(),
+            emit::packed_shifts(),
+            emit::no_live_quads_key(),
+            emit::shader_opt(),
+        );
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -376,14 +386,21 @@ fn translate_programs(
     checks: &mut Checks,
 ) {
     for p in programs {
-        // A pixel program whose killed lanes go on with their quad and does not translate so:
-        // once more with them leaving at the kill, as `emit::translate` does
-        // (`structure::without_live_quads`).
+        // A pixel program whose killed lanes leave at the kill under `LARP_NO_LIVE_QUADS` or
+        // whose first attempt with live quads fails: translate directly with them leaving at the kill.
         let mut first = Tally { list: t.list, ..Tally::default() };
-        let emitted = translate_program(container, hash, &p, example, &mut first, checks);
         let quads = || {
-            larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+            p.stage == HwStage::Ps
+                && larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
         };
+        if p.stage == HwStage::Ps && emit::no_live_quads_takes(container) && quads() {
+            let mut direct = Tally { list: t.list, ..Tally::default() };
+            if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut direct, checks)) {
+                t.merge(direct);
+                continue;
+            }
+        }
+        let emitted = translate_program(container, hash, &p, example, &mut first, checks);
         if emitted || !quads() {
             t.merge(first);
             continue;
