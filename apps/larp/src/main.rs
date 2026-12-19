@@ -30,9 +30,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 /// The global allocator: the system heap by default, or mimalloc when
 /// `LARP_ALLOCATOR=mimalloc` (or `KAIXABANK_ALLOCATOR=mimalloc`) is set.
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: Heap = Heap;
 
+#[cfg(not(feature = "diagnostics"))]
 struct Heap;
 
 /// 0 not read yet, 1 mimalloc, 2 the system heap.
@@ -100,6 +102,7 @@ fn is_mimalloc_word(value: &[u16]) -> bool {
 }
 
 // SAFETY: every call goes wholly to one allocator for the lifetime of the process.
+#[cfg(not(feature = "diagnostics"))]
 unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
