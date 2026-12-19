@@ -40,8 +40,8 @@ fn main() -> eframe::Result<()> {
     let title = format!("Kaixabank Launcher v{}", root.version);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 720.0])
-            .with_min_inner_size([840.0, 580.0])
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([860.0, 600.0])
             .with_title(&title)
             .with_icon(Arc::new(ui::window_icon())),
         centered: true,
