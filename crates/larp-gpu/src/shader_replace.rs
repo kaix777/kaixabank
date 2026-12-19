@@ -745,6 +745,12 @@ fn ensure_replacement_shifts(host: &mut HostShader, bindings: &[Binding]) {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if stage == "vertex"
+        && crate::pipeline::host::is_zero_gs_rect_vs(hash)
+        && !crate::pipeline::host::zero_gs_rects_enabled()
+    {
+        return None;
+    }
     let file = file(hash, stage)?;
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,

@@ -579,11 +579,15 @@ const ZERO_GS_RECT_VS: &[&str] = &[
     "e732a8b4bea4c0dd", // VS_TileGridDefaultPass (DoF composite)
 ];
 
-fn zero_gs_rects_for(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+pub(crate) fn is_zero_gs_rect_vs(hash: &str) -> bool {
+    ZERO_GS_RECT_VS.binary_search(&hash).is_ok()
 }
 
-fn zero_gs_rects_enabled() -> bool {
+fn zero_gs_rects_for(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+pub(crate) fn zero_gs_rects_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = zero_gs_rects_for(std::env::var("LARP_ZERO_GS_RECTS").ok().as_deref());
@@ -1614,14 +1618,27 @@ mod tests {
     }
 
     #[test]
-    fn zero_gs_rects_defaults_on_and_honors_disable() {
-        assert!(zero_gs_rects_for(None));
-        assert!(zero_gs_rects_for(Some("1")));
-        assert!(zero_gs_rects_for(Some("on")));
+    fn zero_gs_rects_defaults_off_and_honors_enable() {
+        assert!(!zero_gs_rects_for(None));
         assert!(!zero_gs_rects_for(Some("0")));
         assert!(!zero_gs_rects_for(Some("off")));
         assert!(!zero_gs_rects_for(Some("false")));
         assert!(!zero_gs_rects_for(Some("no")));
+        assert!(zero_gs_rects_for(Some("1")));
+        assert!(zero_gs_rects_for(Some("on")));
+        assert!(zero_gs_rects_for(Some("true")));
+        assert!(zero_gs_rects_for(Some("yes")));
+        for hash in [
+            "1d7b30217b395cd8",
+            "23f70fe3863757dc",
+            "25ebc92075b62822",
+            "72c739b61097456d",
+            "e732a8b4bea4c0dd",
+        ] {
+            assert!(is_zero_gs_rect_vs(hash), "missing {hash}");
+        }
+        assert!(!is_zero_gs_rect_vs("0000000000000000"));
+        assert!(!is_zero_gs_rect_vs("43e24028d4a1faef"));
     }
 
     #[test]
