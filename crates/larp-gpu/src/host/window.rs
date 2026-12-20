@@ -485,6 +485,30 @@ struct Fit {
     monitor: isize,
 }
 
+/// Returns whether a swap chain of `(width, height)` is larger than the
+/// physical monitor holding `hwnd` (disables tearing on oversized 4K->1080p chains).
+pub(super) fn is_oversized(hwnd: HWND, width: u32, height: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain monitor query for a live window handle.
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }
+        .as_bool()
+    {
+        let m = monitor.rcMonitor;
+        let mw = u32::try_from(m.right - m.left).unwrap_or(0);
+        let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
+        mw > 0 && mh > 0 && (width > mw || height > mh)
+    } else {
+        false
+    }
+}
+
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{

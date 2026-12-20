@@ -362,6 +362,7 @@ impl LauncherConfig {
     }
 
     /// Effective sharpening string written to `settings.ini` when `"auto"` is selected.
+    /// Leaves FSR/off at `default` (matching upstream defaults) unless the user picks a value.
     pub fn resolved_sharpening(&self) -> String {
         if self.sharpening.eq_ignore_ascii_case("auto") {
             if self.upscaler.eq_ignore_ascii_case("off") {
@@ -369,7 +370,7 @@ impl LauncherConfig {
             } else if self.upscaler.eq_ignore_ascii_case("dlss") {
                 "0.2".to_owned()
             } else {
-                "0.3".to_owned()
+                "default".to_owned()
             }
         } else {
             self.sharpening.clone()

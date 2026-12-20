@@ -434,6 +434,9 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         o.running = o.wanted;
         ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -1004,6 +1007,7 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
+    let mut live_frame_rate = None;
     let refresh_rt = std::mem::take(&mut s.refresh_rt);
     for o in &mut s.opts {
         let queued = o.queued.take();
@@ -1018,6 +1022,9 @@ pub unsafe fn asking(manager: usize) {
             }
             None => o.running,
         };
+        if o.def.key == "frame_rate" {
+            live_frame_rate = Some((o.written(), o.title));
+        }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
             continue;
@@ -1049,6 +1056,13 @@ pub unsafe fn asking(manager: usize) {
             "draw_scale={:.0}%",
             scale.unwrap_or(1.0) * 100.0
         ));
+    }
+    if let Some((configured, title)) = live_frame_rate {
+        if let Some(fps) = configured {
+            larp_gpu::frame::apply_live_fps(Some(fps.round() as u32));
+        } else {
+            larp_gpu::frame::restore_title_fps(title.map(|v| v.round() as u32));
+        }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);

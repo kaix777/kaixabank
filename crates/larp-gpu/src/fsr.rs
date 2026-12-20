@@ -403,6 +403,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     if ffx::device_removed() {
         runtime.missed();
         SKIPPED.fetch_add(1, Relaxed);
+        crate::dlssfg::missed_upscale(Some(title_list));
         return ffx::ERROR;
     }
     let mut code = ffx::ERROR;
@@ -410,6 +411,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
+        // Resolve host copies (including mask alias copies) before transitioning
+        // layouts so every alias copy sees the original colour layout.
+        let host: Vec<_> = (0..7)
+            .map(|i| match i {
+                OUTPUT => crate::dlss::output_resource(list, named[i]),
+                _ => crate::dlss::input_resource(list, named[i]),
+            })
+            .collect();
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
@@ -421,14 +430,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut result = None;
+        let mut result: Option<(u32, bool)> = None;
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
@@ -469,8 +472,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             {
                 crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
             }
-            let _ = used_reset;
-            result = Some(res);
+            result = Some((res, used_reset));
         } else {
             runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
@@ -483,15 +485,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        // Restore in reverse order so transitions mirror entry cleanly.
+        for &(i, from, to) in moved.iter().rev() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some((result, used_reset)) = result else {
+            crate::dlssfg::missed_upscale(Some(title_list));
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            crate::dlssfg::missed_upscale(Some(title_list));
             once_failed("dispatching", result);
             return;
         }
@@ -509,7 +516,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset: used_reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,

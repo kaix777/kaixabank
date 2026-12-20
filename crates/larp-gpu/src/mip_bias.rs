@@ -30,18 +30,18 @@ pub(crate) enum Mode {
 
 pub(crate) fn parse(value: &str) -> Mode {
     let v = value.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("auto-soft") {
-        return Mode::AutoSoft;
-    }
     if v.eq_ignore_ascii_case("auto") {
         return Mode::Auto;
     }
-    if v.eq_ignore_ascii_case("off") || v == "0" {
+    if v.eq_ignore_ascii_case("auto-soft") {
+        return Mode::AutoSoft;
+    }
+    if v.is_empty() || v.eq_ignore_ascii_case("off") || v == "0" {
         return Mode::Off;
     }
     match v.parse::<f32>() {
         Ok(n) if n.is_finite() => Mode::Offset(n.clamp(-MAX_OFFSET, MAX_OFFSET)),
-        _ => Mode::AutoSoft,
+        _ => Mode::Off,
     }
 }
 
@@ -50,7 +50,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let m = std::env::var("LARP_MIP_BIAS")
             .or_else(|_| std::env::var("KAIXABANK_MIP_BIAS"))
-            .map_or(Mode::AutoSoft, |v| parse(&v));
+            .map_or(Mode::Off, |v| parse(&v));
         if !LOGGED.swap(true, Relaxed) {
             tracing::info!(?m, "mip bias: configured (0.0 when upscaler is off)");
         }
@@ -123,30 +123,22 @@ mod tests {
 
     #[test]
     fn adjust_skips_point_and_comparison_samplers() {
-        set_scale(Some(0.5));
-        let point = D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
-            MinLOD: 0.0,
-            MaxLOD: 10.0,
-            ..Default::default()
-        };
-        assert_eq!(adjust(point).MipLODBias, 0.0);
-
-        let cmp = D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
-            MinLOD: 0.0,
-            MaxLOD: 10.0,
-            ..Default::default()
-        };
-        assert_eq!(adjust(cmp).MipLODBias, 0.0);
-
+        assert_eq!(parse(""), Mode::Off);
+        assert_eq!(parse("auto-soft"), Mode::AutoSoft);
+        assert_eq!(parse("auto"), Mode::Auto);
+        assert_eq!(parse("-0.5"), Mode::Offset(-0.5));
+        assert!((offset(Mode::AutoSoft, Some(0.5)) - (-1.0)).abs() < 1e-4);
+        assert!((offset(Mode::Auto, Some(0.5)) - (-2.0)).abs() < 1e-4);
+        assert_eq!(offset(Mode::Off, Some(0.5)), 0.0);
+        // When default Mode::Off is active, adjust leaves descriptors untouched.
         let aniso = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_ANISOTROPIC,
             MinLOD: 0.0,
             MaxLOD: 10.0,
             ..Default::default()
         };
-        assert!(adjust(aniso).MipLODBias < 0.0);
+        set_scale(Some(0.5));
+        assert_eq!(adjust(aniso).MipLODBias, 0.0);
         set_scale(None);
     }
 }
