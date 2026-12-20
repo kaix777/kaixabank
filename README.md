@@ -6,12 +6,12 @@
 <h3 align="center">A lightweight Windows x64 launcher and compatibility layer companion for game_scarlett_master.exe</h3>
 
 <p align="center">
-  <img src="assets/launcher-graphics-dark.jpg" width="49%" alt="Kaixabank Launcher v2.3.0 - Graphics (Dark Mode)">
-  <img src="assets/launcher-display-dark.jpg" width="49%" alt="Kaixabank Launcher v2.3.0 - Display (Dark Mode)">
+  <img src="assets/launcher-graphics-dark.png" width="49%" alt="Kaixabank Launcher v2.3.0 - Graphics (Dark Mode)">
+  <img src="assets/launcher-display-dark.png" width="49%" alt="Kaixabank Launcher v2.3.0 - Display (Dark Mode)">
 </p>
 <p align="center">
-  <img src="assets/launcher-graphics-light.jpg" width="49%" alt="Kaixabank Launcher v2.3.0 - Graphics (Light Mode)">
-  <img src="assets/launcher-display-light.jpg" width="49%" alt="Kaixabank Launcher v2.3.0 - Display (Light Mode)">
+  <img src="assets/launcher-graphics-light.png" width="49%" alt="Kaixabank Launcher v2.3.0 - Graphics (Light Mode)">
+  <img src="assets/launcher-display-light.png" width="49%" alt="Kaixabank Launcher v2.3.0 - Display (Light Mode)">
 </p>
 <p align="center">
   <em>Kaixabank Launcher v2.3.0 in Dark and Light themes: Graphics presets, automatic GPU/VRAM estimator, search, local profiles, Display output controls, and 120 FPS frame rate cap.</em>
