@@ -10178,6 +10178,29 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
 
+    /// Resolves `copy`'s host layout for `subresource` at this point in the
+    /// open list (submitted layout + in-list barrier entries recorded so far).
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.is_empty() {
+            return Some(initial);
+        }
+        let relevant = entries
+            .iter()
+            .filter_map(|(held, sub, stated)| std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated)));
+        crate::barriers::resolve_subresource_layout(copy.shape(), initial, relevant, subresource)
+    }
+
+    /// Flushes any deferred barriers before raw native commands (no-op here:
+    /// Kaixabank records enhanced barriers immediately on `list7`).
+    #[inline]
+    pub(crate) fn flush_pending_barriers(&self) {}
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
