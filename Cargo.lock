@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "kaixabank-launcher"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "larp"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -1132,11 +1132,11 @@ dependencies = [
 
 [[package]]
 name = "larp-formats"
-version = "2.2.0"
+version = "2.3.0"
 
 [[package]]
 name = "larp-game"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "blake3",
  "larp-formats",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -2927,7 +2927,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "clap",
