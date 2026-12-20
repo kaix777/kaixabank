@@ -206,9 +206,72 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
+fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String> {
+    let [w, h] = size;
+    let [rw, rh] = render;
+    if w == 0 || h == 0 || rw == 0 || rh == 0 {
+        return Some(format!("a size of nothing (pictures {w}x{h}, inputs {rw}x{rh})"));
+    }
+    if rw > w || rh > h {
+        return Some(format!("inputs of {rw}x{rh}, larger than the pictures of {w}x{h}"));
+    }
+    if format == 0 {
+        return Some("a picture format the runtime has no name for".to_owned());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unfit_frame(
+    size: [u32; 2],
+    max_render: [u32; 2],
+    frame: [u32; 2],
+    render: [u32; 2],
+    depth: [u32; 2],
+    vectors: [u32; 2],
+    picture: [u32; 2],
+    output: [u32; 2],
+) -> Option<String> {
+    let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
+    let text = |s: [u32; 2]| format!("{}x{}", s[0], s[1]);
+    if frame != size || picture != size || output != size {
+        return Some(format!(
+            "pictures of {} (ours {} and {}) given to a context made for {}",
+            text(frame),
+            text(picture),
+            text(output),
+            text(size)
+        ));
+    }
+    if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
+        return Some(format!(
+            "inputs of {} given to a context made for {} at most",
+            text(render),
+            text(max_render)
+        ));
+    }
+    if !fits(render, depth) || !fits(render, vectors) {
+        return Some(format!(
+            "inputs of {} in a depth texture of {} and a motion vector texture of {}",
+            text(render),
+            text(depth),
+            text(vectors)
+        ));
+    }
+    None
+}
+
+fn dims(texture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: live resource.
+    let desc = unsafe { texture.GetDesc() };
+    [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height]
+}
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
+    size: [u32; 2],
+    max_render: [u32; 2],
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -273,6 +336,9 @@ impl Context {
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
+            return Err(format!("the context is not asked for: {why}"));
+        }
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
@@ -303,13 +369,25 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        if let Some(why) = unfit_frame(
+            self.size,
+            self.max_render,
+            f.size,
+            f.render,
+            dims(f.depth),
+            dims(f.vectors),
+            dims(f.picture),
+            dims(f.output),
+        ) {
+            return Err(format!("the frame is not given to the context: {why}"));
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -384,5 +462,29 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unfit_context, unfit_frame};
+
+    #[test]
+    fn context_validation_rejects_bad_sizes_and_formats() {
+        assert_eq!(unfit_context([2560, 1440], [1712, 960], 10), None);
+        assert_eq!(unfit_context([1920, 1080], [1280, 720], 10), None);
+        assert!(unfit_context([0, 1440], [1712, 960], 10).is_some());
+        assert!(unfit_context([1280, 720], [1920, 1080], 10).is_some());
+        assert!(unfit_context([1920, 1080], [1280, 720], 0).is_some());
+    }
+
+    #[test]
+    fn frame_validation_checks_render_and_surface_bounds() {
+        let (size, render) = ([1920, 1080], [1280, 720]);
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, [1920, 1080], size, size, size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, [640, 360], render, size, size).is_some());
     }
 }

@@ -54,6 +54,9 @@ struct UpscaleVersion {
 /// `ffxApiMessage`.
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
+/// `FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE`.
+const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
+
 /// `ffxDispatchDescUpscale` (its booleans as bytes, as the title writes
 /// them).
 #[repr(C)]
@@ -395,13 +398,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            let sharpness = crate::sharpen::strength();
+            let output = d.resources[OUTPUT].resource;
+            let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
+            let mode = crate::sharpen::mode();
+            let strength = crate::sharpen::strength();
+            let external = if mode == crate::sharpen::Mode::Nis && strength > 0.0 {
+                crate::sharpen::prepare_target(output, hdr, strength, mode)
+            } else {
+                None
+            };
+            let sharpness = if external.is_some() { 0.0 } else { strength };
+            if let Some((ref src, _, _)) = external {
+                list.keep(src);
+                d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
+            }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let res = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            drop(context);
+            if res == ffx::OK
+                && let Some((src, strength, mode)) = external
+            {
+                crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
+            }
+            result = Some(res);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

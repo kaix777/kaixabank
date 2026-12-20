@@ -33,6 +33,7 @@ pub mod crashguard;
 pub mod joinwake;
 pub mod modules;
 pub mod mouselook;
+pub mod population;
 pub mod recguard;
 pub mod rtultra;
 pub mod vehicle;

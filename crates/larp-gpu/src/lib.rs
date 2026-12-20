@@ -138,7 +138,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, cursor_free, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{alt_enter, ask_display_mode, cursor_free, display_mode_status, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use rt::{active as rt_active, set_enabled as set_rt_enabled, set_shadow_rays as set_rt_shadow_rays};
 pub use fence::{opt_fence_wait, wait_on_address};
 pub use hostmem::title_wc_heap;

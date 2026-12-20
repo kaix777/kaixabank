@@ -290,7 +290,7 @@ mod window;
 pub(crate) use copy_runs::CopyRef;
 use copy_runs::copy_runs;
 pub(crate) use cpu::{cpu_topology, disable_thread_power_throttling, subrender_workers_hint};
-pub use window::{alt_enter, cursor_free, on_window_input, window_input};
+pub use window::{alt_enter, ask_display_mode, cursor_free, display_mode_status, on_window_input, window_input};
 use window::window;
 
 /// The report's line of the copy queue, per frame: copies and
@@ -12921,6 +12921,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    window::set_swapchain_size(width, height);
                     tracing::info!(
                         width,
                         height,
@@ -13125,23 +13126,8 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("KAIXABANK_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                display_mode.as_str(),
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen"
-            ) {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    window::WM_APP_BORDERLESS,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-                tracing::info!(mode = %display_mode, "display mode: borderless fullscreen queued on window thread");
-            }
+            window::set_swapchain_size(width, height);
+            window::apply_initial_display_mode(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
