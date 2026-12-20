@@ -288,11 +288,11 @@ pub fn evaluate_config_fit(hw: &Hardware, cfg: &LauncherConfig) -> ConfigFit {
     let mut trial = cfg.clone();
     let mut current = fit.clone();
     let steps: &[(&str, &str, &str)] = &[
-        ("texture_detail", "1 level down", "Texture detail → 1 level down"),
-        ("texture_detail", "2 levels down", "Texture detail → 2 levels down"),
-        ("frame_generation", "off", "Frame generation → Off"),
-        ("upscaler_mode", "performance", "Upscaler mode → Performance"),
-        ("console", "series-s", "Console profile → Series S"),
+        ("texture_detail", "1 level down", "Texture detail -> 1 level down"),
+        ("texture_detail", "2 levels down", "Texture detail -> 2 levels down"),
+        ("frame_generation", "off", "Frame generation -> Off"),
+        ("upscaler_mode", "performance", "Upscaler mode -> Performance"),
+        ("console", "series-s", "Console profile -> Series S"),
     ];
     for &(key, value, label) in steps {
         if current.verdict == FitVerdict::Fits {

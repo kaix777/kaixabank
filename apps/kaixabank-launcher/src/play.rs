@@ -76,10 +76,22 @@ pub fn build_launch_plan(
         ));
     }
 
-    if !cfg.resolution.eq_ignore_ascii_case("default") && !cfg.resolution.trim().is_empty() {
+    if !cfg.resolution.eq_ignore_ascii_case("default")
+        && !cfg.resolution.eq_ignore_ascii_case("auto")
+        && !cfg.resolution.trim().is_empty()
+    {
         env.push(("LARP_RESOLUTION".to_owned(), cfg.resolution.trim().to_owned()));
         if cfg.real_native_output {
             env.push(("LARP_DISPLAY_SIZE".to_owned(), cfg.resolution.trim().to_owned()));
+        }
+    } else if cfg.resolution.eq_ignore_ascii_case("auto") {
+        let hw = crate::system::Hardware::probe();
+        if hw.primary_w >= 640 && hw.primary_h >= 480 {
+            let native = format!("{}x{}", hw.primary_w, hw.primary_h);
+            env.push(("LARP_RESOLUTION".to_owned(), native.clone()));
+            if cfg.real_native_output {
+                env.push(("LARP_DISPLAY_SIZE".to_owned(), native));
+            }
         }
     }
     env.push((

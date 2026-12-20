@@ -823,6 +823,59 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+    // SAFETY: query the live chain and compare foreground window without taking focus.
+    unsafe {
+        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            fg.0.is_null() || fg == hwnd
+        })
+    }
+}
+
+/// Frame cadence guard for FSR FG: drops generation during focus loss, warm-up,
+/// hitches (> 100 ms), or out-of-window arrival jitter so stale generated frames
+/// are never shown adjacent to real frames (preventing double-image ghosting).
+#[derive(Default)]
+struct Cadence {
+    arrival: Option<Instant>,
+    interval: Option<Duration>,
+    kept: Option<Instant>,
+    paired: bool,
+}
+
+impl Cadence {
+    fn arrive(&mut self, now: Instant, focused: bool) -> Option<Duration> {
+        if !focused {
+            *self = Self::default();
+            return None;
+        }
+        let step = now.saturating_duration_since(self.arrival.replace(now)?);
+        if step > Duration::from_millis(100) {
+            *self = Self {
+                arrival: Some(now),
+                ..Self::default()
+            };
+            return None;
+        }
+        let sample = step.max(Duration::from_millis(4));
+        self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
+        Some(step)
+    }
+
+    fn permit(&self, now: Instant) -> bool {
+        let Some(interval) = self.interval else {
+            return false;
+        };
+        let Some(kept) = self.kept else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(kept);
+        let tolerance = interval / 4;
+        elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -852,6 +905,7 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    cadence: Cadence,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
     /// The pictures that wait are shown at their steps from when it is made
@@ -890,6 +944,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            cadence: Cadence::default(),
             anchor: None,
         })
     }
@@ -1263,12 +1318,17 @@ pub(crate) fn present(
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
+        p.cadence = Cadence::default();
+        p.anew = true;
+        p.earlier = None;
     }
     // What still waits is shown in the window as it was when it was made.
+    let caught_up = !p.waiting.is_empty();
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    let cadence_step = p.cadence.arrive(now, focused_window(swap_chain));
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
@@ -1282,11 +1342,18 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.cadence.paired = false;
         false
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
+    let Some(cadence_step) = cadence_step else {
+        p.anew = true;
+        p.earlier = None;
+        p.cadence.paired = false;
+        return false;
+    };
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1338,7 +1405,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = cadence_step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1454,16 +1521,34 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // Avoid emitting a generated picture out of cadence or immediately after
+    // a catch-up flush (the primary cause of double-image/ghosting flicker).
+    if caught_up || !p.cadence.permit(now) {
+        DROPPED.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        p.cadence.paired = false;
+        p.cadence.kept = Some(now);
+        let swap = p.prepare_show(host, Shown::Kept);
+        drop(presenting);
+        if let Some(swap_chain) = swap {
+            present_swap_chain(&swap_chain);
+        }
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let swap = p.prepare_show(host, Shown::Generated(0));
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
+    let step = p.cadence.interval.unwrap_or(p.interval) / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let kept_due = now + step * each;
+    p.cadence.kept = Some(kept_due);
+    p.cadence.paired = true;
+    p.waiting.push_back((kept_due, Shown::Kept));
     drop(presenting);
     if let Some(swap_chain) = swap {
         present_swap_chain(&swap_chain);

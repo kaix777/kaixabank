@@ -760,8 +760,19 @@ fn draw_display_subtab(app: &mut KaixabankApp, ui: &mut egui::Ui, lang: UiLang, 
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("disp_res")
                         .width(150.0)
-                        .selected_text(&app.cfg.resolution)
+                        .selected_text(if app.cfg.resolution.eq_ignore_ascii_case("auto") {
+                            format!("Auto ({}x{})", app.hw.primary_w, app.hw.primary_h)
+                        } else {
+                            app.cfg.resolution.clone()
+                        })
                         .show_ui(ui, |ui| {
+                            let auto_lbl = format!("Auto ({}x{})", app.hw.primary_w, app.hw.primary_h);
+                            if ui
+                                .selectable_value(&mut app.cfg.resolution, "auto".to_owned(), auto_lbl)
+                                .clicked()
+                            {
+                                app.save_cfg();
+                            }
                             let native = format!("{}x{}", app.hw.primary_w, app.hw.primary_h);
                             if !SUPPORTED_RES.contains(&native.as_str())
                                 && ui

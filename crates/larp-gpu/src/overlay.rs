@@ -259,9 +259,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner panel's: closer set, matching Kaixabank card border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 14, row: 22, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -270,22 +270,23 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [13, 15, 20];
+const BORDER: [u8; 3] = [42, 52, 70];
+const ACCENT: [u8; 3] = [56, 189, 248];
+const TITLE_BAND: [u8; 3] = [18, 25, 36];
+const SELECTED_BAND: [u8; 3] = [18, 44, 58];
+const RULE: [u8; 3] = [30, 36, 48];
+const MARK: [u8; 3] = [243, 245, 249];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [243, 245, 249],
+        Tone::Text => [206, 214, 224],
+        Tone::Dim => [124, 132, 148],
+        Tone::Value => [103, 214, 255],
+        Tone::Fixed => [245, 158, 11],
+        Tone::Now => [34, 197, 94],
+        Tone::Later => [232, 178, 92],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -303,7 +304,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row against the
 /// border, any other a margin below it.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 1 } else { look.margin }
+    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 2 } else { look.margin }
 }
 
 /// The panel's size in pixels before scaling.
@@ -352,10 +353,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
+        let top_bar = px(2).max(one);
+        fill(0, 0, width, top_bar, ACCENT);
         fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(0, top_bar, one, height, BORDER);
+        fill(width - one, top_bar, width, height, BORDER);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -365,8 +367,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width - one, y1, TITLE_BAND);
+                fill(one, y1.saturating_sub(one), width - one, y1, BORDER);
+            }
+            Band::Selected => {
+                let left = px(look.margin / 2);
+                let bar = px(3).max(one);
+                fill(left, y0, width - left, y1, SELECTED_BAND);
+                fill(left, y0, left + bar, y1, ACCENT);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);

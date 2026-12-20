@@ -233,7 +233,7 @@ impl Default for LauncherConfig {
 
             window_mode: "borderless".to_owned(),
             monitor: "primary".to_owned(),
-            resolution: "3840x2160".to_owned(),
+            resolution: "auto".to_owned(),
             real_native_output: false,
             scaling_mode: "default".to_owned(),
             fps_limit_enabled: true,
@@ -1075,7 +1075,7 @@ mod tests {
         assert!(!cfg.submit_ahead);
         assert_eq!(cfg.window_mode, "borderless");
         assert_eq!(cfg.frame_rate, 120);
-        assert_eq!(cfg.resolution, "3840x2160");
+        assert_eq!(cfg.resolution, "auto");
 
         cfg.upscaler = "fsr".into();
         cfg.frame_generation = "2x".into();

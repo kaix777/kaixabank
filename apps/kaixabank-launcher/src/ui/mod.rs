@@ -831,8 +831,8 @@ impl KaixabankApp {
                                     ui.label(
                                         RichText::new(pick(
                                             lang,
-                                            "Select the folder containing game_scarlett_master.exe in Settings → Game.",
-                                            "Selecciona la carpeta con game_scarlett_master.exe en Ajustes → Juego.",
+                                            "Select the folder containing game_scarlett_master.exe in Settings -> Game.",
+                                            "Selecciona la carpeta con game_scarlett_master.exe en Ajustes -> Juego.",
                                         ))
                                         .size(11.5)
                                         .color(pal.warn),

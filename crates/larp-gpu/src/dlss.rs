@@ -261,6 +261,8 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let active = upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -282,11 +284,32 @@ pub fn answers() -> bool {
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
+    if upscaler_of(taken()) != OWN && width > 0 {
+        crate::mip_bias::set_scale(Some(scale as f32));
+    } else {
+        crate::mip_bias::set_scale(None);
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// Active `(render, upscale)` resolution pair for the performance overlay, if known.
+pub(crate) fn overlay_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let r = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    let u = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
+    (r[0] > 0 && r[1] > 0 && u[0] > 0 && u[1] > 0).then_some((r, u))
+}
+
+/// Short label describing the active upscaler for the performance overlay.
+pub(crate) fn overlay_label() -> &'static str {
+    match upscaler() {
+        DLSS => "DLSS",
+        FSR => "FSR",
+        _ => "Native TAA2",
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1247,6 +1270,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());

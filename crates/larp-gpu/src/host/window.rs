@@ -650,7 +650,6 @@ fn switch_borderless(hwnd: HWND) {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    let _dpi = PerMonitorDpiAwareness::enter();
     const CLASS: PCWSTR = w!("Kaixabank");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
