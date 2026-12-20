@@ -296,7 +296,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_gpu::dlss::ask_scale(safe);
         }
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v != 0.0)),
         Target::DrawScale => {}
