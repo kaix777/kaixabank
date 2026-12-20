@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="220" alt="Kaixabank Logo">
 </p>
 
-<h1 align="center">Kaixabank Launcher (v2.3.0)</h1>
+<h1 align="center">Kaixabank Launcher (v2.3.2)</h1>
 <h3 align="center">A lightweight Windows x64 launcher and compatibility layer companion for game_scarlett_master.exe</h3>
 
 <p align="center">
@@ -30,17 +30,17 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 ## Key Features
 
 - **Native GUI Launcher (`Kaixabank Launcher.exe`):** Zero-install Rust (`eframe`/`egui`) interface with Dark/Light themes, collapsible sidebar, 5 presets (`Max FPS`, `Performance`, `Balanced`, `Quality`, `Custom`), automatic GPU/VRAM/Resizable BAR detection, live VRAM estimator (`Trim to fit`), local profiles, settings search, `Show changed`, draw distance and population density controls (`draw_scale`, `crowd_density`, `traffic_density`), SHA-256 verified SDK downloads, streaming shader precompilation, and a clickable **`STOP`** button (signaling `Local\KAIXABANK_STOP_<pid>` to flush pipeline caches cleanly).
-- **Presentation & Sharpness:** True 1:1 native scene-sized swapchain in borderless fullscreen (`LARP_DISPLAY_MODE=borderless`, no double scaling or white title bar), preserved 4K UI plane to prevent oversized HUD, normal cursor scaling, `RCAS` / `CAS` / `NIS` sharpening filters, and optional `mip_bias`.
-- **FSR Frame Generation & 120 FPS:** `FrameClock` support for real `120 FPS` caps (`30`/`40`/`60`/`120`), `turn_limit` patch to keep full camera motion vectors during fast turns and flicks, multi-slot FSR FG input copy pool with explicit D3D12 barrier bracketing and `Cadence` pacing, hardware `Ray Tracing` (`Full` RTGI, `Reduced`, `Off`), `AMD FSR` (`3.1.6` / `4.1.2`), `NVIDIA DLSS`, `Frame Generation` (`Off`, `2x`, `3x`, `4x`), and `AMD Anti-Lag 2` / `NVIDIA Reflex`.
-- **Shader & Pipeline Management:** 104 included HLSL shader replacements (`0 refused`), persistent translated shader/DXIL and host PSO caches, configurable `Pipeline Wait`, dedicated background precompilation (`kaixabank.exe translate --pipelines`), and optional `LARP_PREWARM_ALL=1` / `LARP_CUT_PSO_PRELOAD` / `LARP_WARM_SIBLINGS` switches.
+- **Presentation & Sharpness:** True 1:1 native scene-sized swapchain in borderless fullscreen (`LARP_DISPLAY_MODE=borderless`, no double scaling or white title bar), preserved 4K UI plane to prevent oversized HUD, normal cursor scaling, `RCAS` / `CAS` / `NIS` sharpening filters (`upscaler_sharpening` defaults to `0.2` / 20% RCAS to match upstream clarity out of the box), and optional `mip_bias`.
+- **FSR Frame Generation & 120 FPS:** `FrameClock` support for real `120 FPS` caps (`30`/`40`/`60`/`120`), `turn_limit` patch to keep full camera motion vectors during fast turns and flicks, fixed vehicle ghosting, doubling, and teleporting at high speeds via live command-list barrier tracking (`guide_transitions`, `HostList::layout_of_now`, `flush_pending_barriers`, preserving `ACCESS_SHADER_RESOURCE`) and upstream `Present`-based pacing (`waiting: Option<Instant>`, `Show`, `Cadence::permit`), hardware `Ray Tracing` (`Full` RTGI, `Reduced`, `Off`), `AMD FSR` (`3.1.6` / `4.1.2`), `NVIDIA DLSS`, `Frame Generation` (`Off`, `2x`, `3x`, `4x`), and `AMD Anti-Lag 2` / `NVIDIA Reflex`.
+- **Shader & Pipeline Management:** `104` verified shader replacements (`104` primary + `104` portable `.dxil`, `0 refused`) remain active on **AMD** GPUs; 10 graphics-stage shaders incompatible with the `#2811 USER_ZERO` workaround are automatically gated off on **NVIDIA** GPUs (`0x10DE`) to prevent visual artifacts (black objects, foliage flicker, tree model swapping). Includes persistent translated shader/DXIL and host PSO caches, configurable `Pipeline Wait`, dedicated background precompilation (`kaixabank.exe translate --pipelines`), and optional `LARP_PREWARM_ALL=1` / `LARP_CUT_PSO_PRELOAD` / `LARP_WARM_SIBLINGS` switches.
 - **Hardware-Aware Performance Tuning:** Single-queue RDNA 3 default on AMD (`0x1002`), native multi-queue async compute + direct list recording (`LARP_DEFER_LISTS=off`) + 4-worker PSO cap on NVIDIA (`0x10de`), `LARP_COALESCE_SENDS`, `LARP_SKIP_EMPTY_LISTS`, `LARP_RT_TRANSIENT_POOL`, `LARP_KEEP_SRV_LAYOUT`, Resizable BAR `GPU_UPLOAD_HEAP` fast-path, `LARP_ALLOCATOR` (`system` / `mimalloc`), and `x86-64-v3` release binaries (`lto = "fat"`, `codegen-units = 1`).
 
 ---
 
 ## Quick Start
 
-1. Download `Kaixabank-v2.3.0.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/kaix777/kaixabank/releases) (direct link: [v2.3.0](https://github.com/kaix777/kaixabank/releases/tag/v2.3.0)) and verify the archive checksum.
-2. Extract `Kaixabank-v2.3.0.zip` to any writable folder outside `Program Files`.
+1. Download `Kaixabank-v2.3.2.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/kaix777/kaixabank/releases) (direct link: [v2.3.2](https://github.com/kaix777/kaixabank/releases/tag/v2.3.2)) and verify the archive checksum.
+2. Extract `Kaixabank-v2.3.2.zip` to any writable folder outside `Program Files`.
 3. Open **`Kaixabank Launcher.exe`**.
 4. Select the folder containing `game_scarlett_master.exe` in **Settings -> Game**, apply **Recommended** (or pick a preset), and click **`PLAY`**.
 
@@ -68,7 +68,7 @@ Kaixabank is a portable native Xbox Series X / Series S runtime (`kaixabank.exe`
 ## Portable Package Layout
 
 ```text
-Kaixabank-v2.3.0/
+Kaixabank-v2.3.2/
 ├── Kaixabank Launcher.exe               Native Rust GUI launcher
 ├── bin/
 │   ├── kaixabank.exe                    Xbox Series runtime & CLI tool
@@ -76,7 +76,7 @@ Kaixabank-v2.3.0/
 │   ├── SDL3.dll                         SDL3 audio & controller runtime
 │   ├── amd_fidelityfx_*.dll             AMD FidelityFX FSR / FG libraries
 │   ├── D3D12/                           DirectX 12 Agility SDK (1.620.2)
-│   └── shader-replace/                  104 translated HLSL shader replacements
+│   └── shader-replace/                  104 verified shader replacements (104 primary + 104 portable .dxil)
 ├── cache/                               Local translated shader & pipeline cache
 ├── data/                                Local per-title settings.ini & saves
 ├── logs/                                Runtime logs & diagnostic exports
@@ -102,8 +102,8 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 # Build optimized release binaries
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set RUSTFLAGS=-C target-cpu=x86-64-v3 && cargo build --release --offline --locked -p larp -p kaixabank-launcher'
 
-# Package portable release archive (dist\Kaixabank-v2.3.0.zip + dist\SHA256SUMS.txt)
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 2.3.0
+# Package portable release archive (dist\Kaixabank-v2.3.2.zip + dist\SHA256SUMS.txt)
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 2.3.2
 ```
 
 ---
