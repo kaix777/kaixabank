@@ -33,6 +33,14 @@ Specifically, v2.3.0 incorporates code and behavior adapted from VODKA
 - Launcher hardware detection, VRAM budget estimation, presets, and profile
   management logic (`apps/kaixabank-launcher`)
 
+In v2.3.1, additional code was adapted from VODKA (GPL-3.0-or-later):
+- Enhanced-barrier subresource transitions (`guide_transitions` in
+  `dlssfg.rs`, `layout_of_now` / `flush_pending_barriers` in `host.rs`,
+  `HostTexture::layout_of` in `resource.rs`, and subresource layout helpers in
+  `barriers.rs`)
+- Single-slot real-`Present` frame-generation pacing (`Show`, `Cadence::permit`,
+  `Presenting::waiting`, and `run_if` in `dlssfg.rs`)
+
 Optional third-party SDK DLLs downloaded inside the launcher are subject to
 their respective vendors' licenses (Microsoft Agility SDK, SDL3, AMD
 FidelityFX, NVIDIA DLSS/Streamline, Intel XeSS).
