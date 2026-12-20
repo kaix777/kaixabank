@@ -741,10 +741,37 @@ fn ensure_replacement_shifts(host: &mut HostShader, bindings: &[Binding]) {
     }
 }
 
+/// Graphics-stage replacement shaders whose constant-row user-data cbuffer
+/// reads bypass the `#2811` NVIDIA `USER_ZERO` fix. Skipped only on NVIDIA
+/// (`0x10DE`) so native translation runs; AMD keeps all 104 replacements.
+const NVIDIA_USER_ZERO_GATED: &[(&str, &str)] = &[
+    // Active by default on non-NVIDIA hosts.
+    ("2d0cace65bc05bb2", "pixel"),
+    ("43e24028d4a1faef", "pixel"),
+    ("456f02b52910aabc", "pixel"),
+    ("5bd95fdec765c0d6", "mesh"),
+    ("f841ad74ec6e7367", "mesh"),
+    // ZERO_GS_RECT_VS vertex shaders (also gated off unless LARP_ZERO_GS_RECTS=1).
+    ("1d7b30217b395cd8", "vertex"),
+    ("23f70fe3863757dc", "vertex"),
+    ("25ebc92075b62822", "vertex"),
+    ("72c739b61097456d", "vertex"),
+    ("e732a8b4bea4c0dd", "vertex"),
+];
+
+fn is_nvidia_user_zero_gated(hash: &str, stage: &str) -> bool {
+    NVIDIA_USER_ZERO_GATED
+        .iter()
+        .any(|&(h, s)| h == hash && s == stage)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if crate::host::is_nvidia_adapter() && is_nvidia_user_zero_gated(hash, stage) {
+        return None;
+    }
     if stage == "vertex"
         && crate::pipeline::host::is_zero_gs_rect_vs(hash)
         && !crate::pipeline::host::zero_gs_rects_enabled()
@@ -1050,5 +1077,16 @@ mod tests {
         };
         ensure_replacement_shifts(&mut untouched, &[other]);
         assert!(!untouched.root_srvs.contains(&SLOT_SHIFTS));
+    }
+
+    #[test]
+    fn nvidia_user_zero_gated_matches_all_ten_shaders() {
+        for &(hash, stage) in NVIDIA_USER_ZERO_GATED {
+            assert!(is_nvidia_user_zero_gated(hash, stage), "missing {hash}.{stage}");
+            assert!(!is_nvidia_user_zero_gated(hash, "compute"), "wrong stage matched {hash}");
+        }
+        assert_eq!(NVIDIA_USER_ZERO_GATED.len(), 10);
+        assert!(!is_nvidia_user_zero_gated("0000000000000000", "pixel"));
+        assert!(!is_nvidia_user_zero_gated("6871d6e4b3ac9a10", "compute"));
     }
 }
