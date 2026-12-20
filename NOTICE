@@ -14,6 +14,25 @@ Upstream & Technical Credits:
 Kaixabank builds upon open-source GPL-3.0-or-later Xbox Series runtime,
 DXIL shader translation, and D3D12 translation layer projects across the
 ecosystem, including upstream LARP/Clancy/Vodka/Darner open-source research.
+
+Specifically, v2.3.0 incorporates code and behavior adapted from VODKA
+(GPL-3.0-or-later):
+- Presentation & borderless DPI handling (`host/window.rs`, `host.rs` 1:1
+  scene-sized swapchain and oversized tearing guard)
+- `FrameClock` configured FPS cap override & live commit window (`frame.rs`,
+  `larp-hle/src/settings.rs`)
+- `turn_limit` camera motion-vector patch for fast turns/flicks
+  (`larp-game/src/hooks.rs`, `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`)
+- Upscaling sharpening passes (`sharpen.rs`: RCAS / CAS / NIS) and
+  `mip_bias.rs` controls
+- FSR frame generation stability fixes (`dlssfg.rs`, `fsr.rs`, `fsrfg.rs`:
+  multi-slot input copy pool, barrier bracketing, `Cadence` pacing,
+  `wait_for_picture`, and `missed_upscale`)
+- Population & draw-scale hooks (`population.rs`, `draw_scale`,
+  `crowd_density`, `traffic_density`)
+- Launcher hardware detection, VRAM budget estimation, presets, and profile
+  management logic (`apps/kaixabank-launcher`)
+
 Optional third-party SDK DLLs downloaded inside the launcher are subject to
 their respective vendors' licenses (Microsoft Agility SDK, SDL3, AMD
 FidelityFX, NVIDIA DLSS/Streamline, Intel XeSS).
