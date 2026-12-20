@@ -933,9 +933,6 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ if larp_gpu::dxgi::asked_display_size().is_some() => {
-                write(block, 0x638, Kind::Bool, 0.0);
-            }
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

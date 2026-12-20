@@ -188,6 +188,33 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
 /// Points the early return of the title's audio mix, taken when it has no
 /// output stream, at the function's own exit that gives the stream
 /// manager's lock back (`larp_game::hooks::AudioMixUnlock`).
+/// Removes the title's limit on the camera's turn between two frames, which
+/// otherwise clamps motion vectors during fast turns and flicks (breaking FSR
+/// frame generation on both controller and mouse). Set `LARP_TURN_LIMIT=1` to
+/// keep the title's clamp. Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var("LARP_TURN_LIMIT").is_ok_and(|v| {
+        let s = v.trim();
+        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
+    }) {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: exact image hash verified, mapped at `base`, no title threads
+    // running yet; `patch` checks the original bytes before writing.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
         tracing::warn!(

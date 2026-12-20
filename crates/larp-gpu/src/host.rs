@@ -12880,8 +12880,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::dxgi::asked_display_size()
-            .unwrap_or_else(|| over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))));
+        // The scene plane sets the swap-chain size; overlay planes (including
+        // the 4K UI plane) are sampled and blended onto it cleanly in planes.rs.
+        let (width, height) = own;
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);

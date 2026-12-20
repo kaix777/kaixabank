@@ -1221,6 +1221,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub turn_limit: Option<Load>,
     pub job_pool: Option<JobPool>,
     pub record_pools: Option<RecordPools>,
     pub pool_full: Option<PoolFull>,
@@ -1944,6 +1945,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    // 1.0.2.1: ja rel32 -> 6x NOP so fast camera turns / flicks keep full motion vectors.
+    turn_limit: Some(Load {
+        rva: 0x87_52D4,
+        old: &[0x0F, 0x87, 0x26, 0x03, 0, 0],
+        new: &[0x90; 6],
+    }),
     record_pools: Some(RecordPools {
         // `push r15, r14, rsi, rdi, rbx; sub rsp, 40h` (0x5C5FF00).
         gpu_slabs_init: Function {
@@ -2143,6 +2150,21 @@ mod audio_mix_unlock_tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }
 
