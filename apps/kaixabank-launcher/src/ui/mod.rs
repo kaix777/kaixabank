@@ -1,6 +1,7 @@
 //! Kaixabank Launcher native GUI built with `eframe`/`egui` (pure Rust, zero external assets).
 
 mod icons;
+mod inspector;
 mod tabs;
 mod theme;
 mod toasts;
@@ -17,17 +18,18 @@ use eframe::egui::{
 
 pub use icons::window_icon;
 use icons::{IconKind, paint_icon, paint_logo, paint_moon_cutout};
+use inspector::ContextHelp;
 use theme::{Palette, ThemeMode, apply_palette, ease_out_cubic, lerp_color, with_alpha};
 use toasts::{ToastKind, ToastQueue};
 use widgets::{ButtonStyle, badge, pill_toggle, styled_button};
 
-use crate::config::{
-    AllocatorMode, LauncherConfig, QualityPreset, pull_f10_changes,
-};
+use crate::budget::TrimUndo;
+use crate::config::{AllocatorMode, LauncherConfig, pull_f10_changes};
 use crate::deps::{self, SdkId, SdkSnapshot, UpdateCheck};
 use crate::paths::{self, GameExeStatus, Root, check_game_dir, folder_size_bytes, format_bytes};
 use crate::play::{self, PrecompileControl};
-use crate::system::Hardware;
+use crate::profiles::ProfileStore;
+use crate::system::{GpuVendor, Hardware, output_size, render_dimensions};
 use crate::texts::{UiLang, pick};
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -36,77 +38,64 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    Game,
-    Display,
-    Quality,
-    Controls,
-    Options,
-    Advanced,
+    Settings,
+    Saves,
     Mods,
-    Tools,
+    System,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
-        Tab::Game,
-        Tab::Display,
-        Tab::Quality,
-        Tab::Controls,
-        Tab::Options,
-        Tab::Advanced,
-        Tab::Mods,
-        Tab::Tools,
-    ];
+    pub const ALL: [Tab; 4] = [Tab::Settings, Tab::Saves, Tab::Mods, Tab::System];
 
     fn icon(self) -> IconKind {
         match self {
-            Self::Game => IconKind::Game,
-            Self::Display => IconKind::Display,
-            Self::Quality => IconKind::Quality,
-            Self::Controls => IconKind::Controls,
-            Self::Options => IconKind::Options,
-            Self::Advanced => IconKind::Advanced,
+            Self::Settings => IconKind::Quality,
+            Self::Saves => IconKind::Folder,
             Self::Mods => IconKind::Mods,
-            Self::Tools => IconKind::Tools,
+            Self::System => IconKind::Tools,
         }
     }
 
     fn nav_label(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Game => pick(lang, "Game", "Juego"),
-            Self::Display => pick(lang, "Display", "Pantalla"),
-            Self::Quality => pick(lang, "Quality", "Calidad"),
-            Self::Controls => pick(lang, "Controls", "Controles"),
-            Self::Options => pick(lang, "Game options", "Opciones"),
-            Self::Advanced => pick(lang, "Advanced (A/B)", "Avanzado (A/B)"),
+            Self::Settings => pick(lang, "Settings", "Ajustes"),
+            Self::Saves => pick(lang, "Saves", "Partidas"),
             Self::Mods => pick(lang, "Mods", "Mods"),
-            Self::Tools => pick(lang, "Tools & SDKs", "Herramientas"),
+            Self::System => pick(lang, "System", "Sistema"),
         }
     }
 
     fn heading(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Game => pick(lang, "Game & Runtime Setup", "Configuración de Juego y Motor"),
-            Self::Display => pick(lang, "Display & Frame Pacing", "Pantalla y Frame Pacing"),
-            Self::Quality => pick(lang, "Visual Fidelity & Upscaling", "Fidelidad Visual y Reescalado"),
-            Self::Controls => pick(lang, "Mouse, Keyboard & Gamepad", "Ratón, Teclado y Mando"),
-            Self::Options => pick(lang, "Audio & Live F10 Sync", "Audio y Sincronización F10"),
-            Self::Advanced => pick(lang, "Advanced A/B Performance Lab", "Laboratorio Avanzado A/B"),
+            Self::Settings => pick(lang, "Settings", "Ajustes"),
+            Self::Saves => pick(lang, "Saves & Storage", "Partidas Guardadas"),
             Self::Mods => pick(lang, "Shader Overrides & Mods", "Overrides de Shaders y Mods"),
-            Self::Tools => pick(lang, "Maintenance, Caches & Updates", "Mantenimiento, Cachés y Updates"),
+            Self::System => pick(lang, "System, SDKs & Maintenance", "Sistema, SDKs y Mantenimiento"),
         }
     }
 
     fn subtitle(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Game => pick(lang, "Select your game folder, console profile and runtime SDKs", "Carpeta del juego, perfil de consola y SDKs de ejecución"),
-            Self::Display => pick(lang, "Resolution, window mode, FPS cap and brightness", "Resolución, modo de ventana, límite de FPS y brillo"),
-            Self::Quality => pick(lang, "Presets, upscalers, frame generation and ray tracing", "Preajustes, reescaladores, frame generation y ray tracing"),
-            Self::Controls => pick(lang, "Input bindings, camera sensitivity and driving feel", "Controles, sensibilidad de cámara y conducción"),
-            Self::Options => pick(lang, "DSP audio, post-processing and settings.ini sync", "Audio DSP, postprocesado y sincronización settings.ini"),
-            Self::Advanced => pick(lang, "Engine A/B flags, threading and custom environment", "Flags A/B del motor, hilos y entorno personalizado"),
-            Self::Mods => pick(lang, "Manage shader-replace overrides and user content", "Gestiona parches shader-replace y contenido de usuario"),
-            Self::Tools => pick(lang, "Cache management, precompilation, logs and releases", "Cachés, precompilación, logs y actualizaciones"),
+            Self::Settings => pick(
+                lang,
+                "Presets, graphics, display, controls, launcher and advanced A/B options",
+                "Preajustes, gráficos, pantalla, controles, lanzador y switches A/B",
+            ),
+            Self::Saves => pick(
+                lang,
+                "Locate, inspect and back up your game saves and settings",
+                "Localiza y gestiona tus partidas guardadas y ajustes",
+            ),
+            Self::Mods => pick(
+                lang,
+                "Manage shader-replace overrides and user content",
+                "Gestiona parches shader-replace y contenido de usuario",
+            ),
+            Self::System => pick(
+                lang,
+                "Hardware, SDK verification, shader precompilation, caches, logs and updates",
+                "Hardware, verificación de SDKs, precompilación, cachés, logs y actualizaciones",
+            ),
         }
     }
 }
@@ -121,14 +110,21 @@ pub(super) enum BgEvent {
 pub struct KaixabankApp {
     pub(super) root: Root,
     pub(super) cfg: LauncherConfig,
+    pub(super) profiles: ProfileStore,
     pub(super) hw: Hardware,
     pub(super) sdks: SdkSnapshot,
     pub(super) tab: Tab,
+    pub(super) settings_subtab: u8, // 0=Graphics, 1=Display, 2=Controls, 3=Game, 4=Launcher, 5=Advanced
+    pub(super) search_query: String,
+    pub(super) show_changed_only: bool,
+    pub(super) confirm_reset_section: bool,
+    pub(super) new_profile_name: String,
+    pub(super) show_profile_editor: bool,
+    pub(in crate::ui) context_help: ContextHelp,
+    pub(super) trim_undo: Option<TrimUndo>,
     pub(super) theme_mode: ThemeMode,
     pub(super) sidebar_collapsed: bool,
     pub(super) tab_changed_at: Instant,
-    pub(super) game_subtab: u8,
-    pub(super) advanced_subtab: u8,
     pub(super) banner: Option<(String, bool)>,
     pub(super) busy_label: Option<String>,
     pub(super) bg_rx: Option<Receiver<BgEvent>>,
@@ -145,27 +141,43 @@ pub struct KaixabankApp {
 
 impl KaixabankApp {
     pub fn new(root: Root, forced_tab: Option<usize>) -> Self {
+        let profiles = ProfileStore::load(&root);
         let mut cfg = LauncherConfig::load(&root.ini_path());
         pull_f10_changes(&mut cfg, &root);
         let hw = Hardware::probe();
         let sdks = SdkSnapshot::probe(&root, false);
-        let tab = forced_tab
-            .and_then(|i| Tab::ALL.get(i).copied())
-            .unwrap_or(Tab::Game);
+        let (tab, settings_subtab) = match forced_tab {
+            Some(0) => (Tab::Settings, 3),
+            Some(1) => (Tab::Settings, 1),
+            Some(2) => (Tab::Settings, 0),
+            Some(3) => (Tab::Settings, 2),
+            Some(4) => (Tab::Settings, 4),
+            Some(5) => (Tab::Settings, 5),
+            Some(6) => (Tab::Mods, 0),
+            Some(7) => (Tab::System, 0),
+            _ => (Tab::Settings, 0),
+        };
         let shader_replace_count = count_files(root.shader_replace_dir.as_deref());
         let cache_sizes = scan_cache_sizes(&root);
 
         Self {
             root,
             cfg,
+            profiles,
             hw,
             sdks,
             tab,
+            settings_subtab,
+            search_query: String::new(),
+            show_changed_only: false,
+            confirm_reset_section: false,
+            new_profile_name: String::new(),
+            show_profile_editor: false,
+            context_help: ContextHelp::default(),
+            trim_undo: None,
             theme_mode: ThemeMode::Dark,
             sidebar_collapsed: false,
             tab_changed_at: Instant::now(),
-            game_subtab: 0,
-            advanced_subtab: 0,
             banner: None,
             busy_label: None,
             bg_rx: None,
@@ -185,6 +197,67 @@ impl KaixabankApp {
         UiLang::resolve(&self.cfg.language)
     }
 
+    pub(super) fn is_nvidia(&self) -> bool {
+        self.hw.vendor == GpuVendor::Nvidia
+    }
+
+    pub(super) fn active_section_key(&self) -> &'static str {
+        match self.settings_subtab {
+            0 => "graphics",
+            1 => "display",
+            2 => "controls",
+            3 => "game",
+            4 => "launcher",
+            _ => "advanced",
+        }
+    }
+
+    pub(super) fn set_help(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        default_label: impl Into<String>,
+        is_modified: bool,
+        reset_key: Option<&'static str>,
+    ) {
+        self.context_help = ContextHelp {
+            title: title.into(),
+            body: body.into(),
+            default_label: default_label.into(),
+            is_modified,
+            reset_key,
+        };
+    }
+
+    pub(super) fn reset_single_setting(&mut self, key: &str) {
+        let d = LauncherConfig::default();
+        match key {
+            "console" => self.cfg.console = d.console,
+            "upscaler" => self.cfg.upscaler = d.upscaler,
+            "upscaler_mode" => self.cfg.upscaler_mode = d.upscaler_mode,
+            "upscaler_sharpener" => self.cfg.upscaler_sharpener = d.upscaler_sharpener,
+            "sharpening" => self.cfg.sharpening = d.sharpening,
+            "draw_scale" => self.cfg.draw_scale = d.draw_scale,
+            "crowd_density" => self.cfg.crowd_density = d.crowd_density,
+            "traffic_density" => self.cfg.traffic_density = d.traffic_density,
+            "frame_generation" => self.cfg.frame_generation = d.frame_generation,
+            "frame_generator" => self.cfg.frame_generator = d.frame_generator,
+            "ray_tracing" => self.cfg.ray_tracing = d.ray_tracing,
+            "texture_detail" => self.cfg.texture_detail = d.texture_detail,
+            "resolution" => self.cfg.resolution = d.resolution,
+            "window_mode" => self.cfg.window_mode = d.window_mode,
+            "frame_rate" => self.cfg.frame_rate = d.frame_rate,
+            "gamma" => self.cfg.gamma = d.gamma,
+            "cut_pso_preload" => self.cfg.cut_pso_preload = d.cut_pso_preload,
+            "warm_siblings" => self.cfg.warm_siblings = d.warm_siblings,
+            _ => return,
+        }
+        self.cfg.preset = self.cfg.matching_preset(self.is_nvidia());
+        self.save_cfg();
+        self.context_help.is_modified = false;
+        self.notify(ToastKind::Info, "Reset to default", key);
+    }
+
     pub(super) fn notify(&mut self, kind: ToastKind, title: impl Into<String>, detail: impl Into<String>) {
         let title_s = title.into();
         let detail_s = detail.into();
@@ -200,6 +273,8 @@ impl KaixabankApp {
     pub(super) fn save_cfg(&mut self) {
         if let Err(e) = self.cfg.save(&self.root.ini_path()) {
             self.notify(ToastKind::Error, "Save failed", format!("launcher.ini: {e}"));
+        } else {
+            let _ = self.profiles.save_profile(&self.root, &self.cfg);
         }
     }
 
@@ -212,6 +287,7 @@ impl KaixabankApp {
         if self.tab != next {
             self.tab = next;
             self.tab_changed_at = Instant::now();
+            self.confirm_reset_section = false;
         }
     }
 
@@ -326,7 +402,8 @@ impl KaixabankApp {
         self.busy_label = Some("Precompiling shaders & pipelines...".to_owned());
         self.precompile_ctrl = Some(ctrl);
         self.bg_rx = Some(rx);
-        self.toasts.push(ToastKind::Info, "Precompile started", "Warming shaders & pipelines...");
+        self.toasts
+            .push(ToastKind::Info, "Precompile started", "Warming shaders & pipelines...");
         std::thread::spawn(move || {
             let res = play::precompile_shaders_streaming(&root, &cfg, &ctrl_bg, |line| {
                 let _ = tx.send(BgEvent::Progress(line));
@@ -437,9 +514,7 @@ impl KaixabankApp {
                     self.notify(ToastKind::Info, "Runtime closed", "Exited cleanly.");
                 }
             }
-            Ok(None) => {
-                self.runtime_running = true;
-            }
+            Ok(None) => self.runtime_running = true,
             Err(_) => {
                 self.running_child = None;
                 self.runtime_running = paths::is_runtime_running();
@@ -448,9 +523,10 @@ impl KaixabankApp {
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, lang: UiLang, pal: &Palette) {
-        let target_w = if self.sidebar_collapsed { 68.0 } else { 222.0 };
-        let sidebar_w = ctx.animate_value_with_time(egui::Id::unique("kaixabank_sidebar_w"), target_w, 0.20);
-        let expand_t = ((sidebar_w - 68.0) / (222.0 - 68.0)).clamp(0.0, 1.0);
+        let target_w = if self.sidebar_collapsed { 64.0 } else { 196.0 };
+        let sidebar_w =
+            ctx.animate_value_with_time(egui::Id::unique("kaixabank_sidebar_w"), target_w, 0.20);
+        let expand_t = ((sidebar_w - 64.0) / (196.0 - 64.0)).clamp(0.0, 1.0);
         let show_labels = expand_t > 0.30;
 
         egui::Panel::left("kaixabank_sidebar")
@@ -463,18 +539,17 @@ impl KaixabankApp {
                     .stroke(Stroke::new(1.0, pal.border_subtle)),
             )
             .show(ui, |ui| {
-                // Brand header + collapse toggle
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if !self.sidebar_collapsed {
-                        paint_logo(ui, 32.0, pal);
+                        paint_logo(ui, 30.0, pal);
                         if show_labels {
                             let alpha = (((expand_t - 0.30) / 0.70).clamp(0.0, 1.0) * 255.0).round() as u8;
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.label(
                                     RichText::new("KAIXABANK")
-                                        .size(14.5)
+                                        .size(13.5)
                                         .strong()
                                         .color(with_alpha(pal.text_primary, alpha)),
                                 );
@@ -493,7 +568,7 @@ impl KaixabankApp {
                         });
                     } else {
                         ui.vertical_centered(|ui| {
-                            paint_logo(ui, 32.0, pal);
+                            paint_logo(ui, 30.0, pal);
                             ui.add_space(6.0);
                             if sidebar_icon_btn(ui, "sb_expand", IconKind::ChevronRight, pal) {
                                 self.sidebar_collapsed = false;
@@ -503,8 +578,6 @@ impl KaixabankApp {
                 });
 
                 ui.add_space(16.0);
-
-                // Navigation items
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for t in Tab::ALL {
                     let active = self.tab == t;
@@ -518,42 +591,52 @@ impl KaixabankApp {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                     let act_t = ctx.animate_bool_with_time(item_id.with("a"), active, 0.15);
-                    let hov_t = ctx.animate_bool_with_time(item_id.with("h"), resp.hovered() && !active, 0.12);
-
+                    let hov_t =
+                        ctx.animate_bool_with_time(item_id.with("h"), resp.hovered() && !active, 0.12);
                     let bg = lerp_color(
                         lerp_color(Color32::TRANSPARENT, pal.control, hov_t),
                         pal.accent_soft,
                         act_t,
                     );
-                    let border = lerp_color(Color32::TRANSPARENT, with_alpha(pal.accent, 110), act_t);
+                    let border =
+                        lerp_color(Color32::TRANSPARENT, with_alpha(pal.accent, 110), act_t);
                     let fg = lerp_color(
                         lerp_color(pal.text_secondary, pal.text_primary, hov_t),
                         pal.accent_bright,
                         act_t,
                     );
-
                     let p = ui.painter();
                     if bg.a() > 0 {
-                        p.rect(rect, CornerRadius::same(10), bg, Stroke::new(1.0, border), StrokeKind::Inside);
+                        p.rect(
+                            rect,
+                            CornerRadius::same(10),
+                            bg,
+                            Stroke::new(1.0, border),
+                            StrokeKind::Inside,
+                        );
                     }
-                    // Slim left accent capsule on active item
                     if act_t > 0.05 {
                         let bar_h = 16.0 * act_t;
                         let bar_rect = egui::Rect::from_center_size(
                             pos2(rect.left() + 2.5, rect.center().y),
                             vec2(3.0, bar_h),
                         );
-                        p.rect_filled(bar_rect, CornerRadius::same(2), with_alpha(pal.accent_bright, (act_t * 255.0).round() as u8));
+                        p.rect_filled(
+                            bar_rect,
+                            CornerRadius::same(2),
+                            with_alpha(pal.accent_bright, (act_t * 255.0).round() as u8),
+                        );
                     }
-
-                    let icon_cx = if show_labels { rect.left() + 20.0 } else { rect.center().x };
-                    let icon_rect = egui::Rect::from_center_size(pos2(icon_cx, rect.center().y), Vec2::splat(16.0));
+                    let icon_cx = if show_labels { rect.left() + 19.0 } else { rect.center().x };
+                    let icon_rect = egui::Rect::from_center_size(
+                        pos2(icon_cx, rect.center().y),
+                        Vec2::splat(16.0),
+                    );
                     paint_icon(p, icon_rect, t.icon(), fg);
-
                     if show_labels {
                         let text_alpha = (((expand_t - 0.30) / 0.70).clamp(0.0, 1.0) * 255.0).round() as u8;
                         p.text(
-                            pos2(rect.left() + 38.0, rect.center().y),
+                            pos2(rect.left() + 36.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             t.nav_label(lang),
                             egui::FontId::proportional(13.0),
@@ -564,11 +647,8 @@ impl KaixabankApp {
                     }
                 }
 
-                // Bottom footer: Theme toggle + Quick Telemetry card
                 ui.with_layout(egui::Layout::bottom_up(Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-
-                    // Dark / Light toggle button
                     let mode_lbl = match self.theme_mode {
                         ThemeMode::Dark => pick(lang, "Light mode", "Modo claro"),
                         ThemeMode::Light => pick(lang, "Dark mode", "Modo oscuro"),
@@ -581,7 +661,11 @@ impl KaixabankApp {
                     if tresp.hovered() {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    let thov = ctx.animate_bool_with_time(egui::Id::unique("theme_btn_h"), tresp.hovered(), 0.12);
+                    let thov = ctx.animate_bool_with_time(
+                        egui::Id::unique("theme_btn_h"),
+                        tresp.hovered(),
+                        0.12,
+                    );
                     let tbg = lerp_color(pal.control, pal.control_hover, thov);
                     let tp = ui.painter();
                     tp.rect(
@@ -591,8 +675,9 @@ impl KaixabankApp {
                         Stroke::new(1.0, pal.border_subtle),
                         StrokeKind::Inside,
                     );
-                    let icx = if show_labels { trect.left() + 19.0 } else { trect.center().x };
-                    let irect = egui::Rect::from_center_size(pos2(icx, trect.center().y), Vec2::splat(14.0));
+                    let icx = if show_labels { trect.left() + 18.0 } else { trect.center().x };
+                    let irect =
+                        egui::Rect::from_center_size(pos2(icx, trect.center().y), Vec2::splat(14.0));
                     match self.theme_mode {
                         ThemeMode::Dark => paint_icon(tp, irect, IconKind::Sun, pal.text_secondary),
                         ThemeMode::Light => paint_moon_cutout(tp, irect, pal.text_secondary, tbg),
@@ -600,7 +685,7 @@ impl KaixabankApp {
                     if show_labels {
                         let text_alpha = (((expand_t - 0.30) / 0.70).clamp(0.0, 1.0) * 255.0).round() as u8;
                         tp.text(
-                            pos2(trect.left() + 36.0, trect.center().y),
+                            pos2(trect.left() + 35.0, trect.center().y),
                             egui::Align2::LEFT_CENTER,
                             mode_lbl,
                             egui::FontId::proportional(12.5),
@@ -610,27 +695,26 @@ impl KaixabankApp {
                         tresp.on_hover_text(mode_lbl);
                     }
 
-                    // Quick telemetry card (only when expanded)
                     if expand_t > 0.75 {
-                        let total_cache = self.cache_sizes.0 + self.cache_sizes.1 + self.cache_sizes.2;
+                        let total_cache =
+                            self.cache_sizes.0 + self.cache_sizes.1 + self.cache_sizes.2;
                         Frame::new()
                             .fill(pal.card)
                             .stroke(Stroke::new(1.0, pal.border_subtle))
                             .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::same(12))
+                            .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.label(
-                                    RichText::new(pick(lang, "QUICK TELEMETRY", "ESTADO RÁPIDO"))
-                                        .size(10.0)
-                                        .strong()
-                                        .color(pal.text_muted),
-                                );
-                                telemetry_line(ui, pick(lang, "Cache", "Caché"), &format_bytes(total_cache), pal);
                                 telemetry_line(
                                     ui,
-                                    "Allocator",
+                                    pick(lang, "Cache", "Caché"),
+                                    &format_bytes(total_cache),
+                                    pal,
+                                );
+                                telemetry_line(
+                                    ui,
+                                    "Alloc",
                                     match self.cfg.allocator {
                                         AllocatorMode::System => "System",
                                         AllocatorMode::Mimalloc => "mimalloc",
@@ -650,6 +734,29 @@ impl KaixabankApp {
     }
 
     fn draw_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, lang: UiLang, pal: &Palette) {
+        let (out_w, out_h) = output_size(&self.cfg, &self.hw);
+        let up_summary = if self.cfg.upscaler.eq_ignore_ascii_case("off") {
+            "Native".to_owned()
+        } else {
+            let (rw, rh) = render_dimensions(out_w, out_h, &self.cfg.upscaler_mode);
+            format!(
+                "{} {} ({rw}×{rh})",
+                self.cfg.upscaler.to_ascii_uppercase(),
+                self.cfg.upscaler_mode
+            )
+        };
+        let console_lbl = if self.cfg.console == "series-s" {
+            "Series S"
+        } else {
+            "Series X"
+        };
+        let summary_line = format!(
+            "{} · {}, {}, {out_w}×{out_h}",
+            self.cfg.preset.label(),
+            console_lbl,
+            up_summary
+        );
+
         egui::Panel::bottom("kaixabank_dock")
             .frame(
                 Frame::new()
@@ -682,35 +789,50 @@ impl KaixabankApp {
                             } else {
                                 pal.accent_bright
                             };
-                            let (drect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            let (drect, _) =
+                                ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                             ui.painter().circle_filled(drect.center(), 4.5, dot_col);
                             if self.runtime_running {
-                                ui.painter().circle_stroke(drect.center(), 7.0, Stroke::new(1.0, with_alpha(dot_col, 95)));
+                                ui.painter().circle_stroke(
+                                    drect.center(),
+                                    7.0,
+                                    Stroke::new(1.0, with_alpha(dot_col, 95)),
+                                );
                             }
 
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    let console_lbl = if self.cfg.console == "series-s" {
-                                        "Series S"
-                                    } else {
-                                        "Series X"
-                                    };
-                                    badge(ui, console_lbl, pal.accent_soft, pal.accent_bright);
-                                    badge(ui, &self.cfg.resolution, pal.control, pal.text_primary);
-                                    badge(ui, &format!("Up: {}", self.cfg.upscaler), pal.control, pal.text_secondary);
-                                    badge(ui, &format!("FG: {}", self.cfg.frame_generation), pal.control, pal.text_secondary);
-                                    badge(ui, &format!("RT: {}", self.cfg.ray_tracing), pal.control, pal.text_secondary);
+                                    badge(
+                                        ui,
+                                        &format!("v{}", self.root.version),
+                                        pal.accent_soft,
+                                        pal.accent_bright,
+                                    );
+                                    ui.label(
+                                        RichText::new(if self.runtime_running {
+                                            format!("Running · {summary_line}")
+                                        } else {
+                                            format!("Ready to play · {summary_line}")
+                                        })
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                    );
                                 });
                                 if let Some(busy) = &self.busy_label {
-                                    ui.label(RichText::new(busy).size(11.5).color(pal.accent_bright));
+                                    ui.label(
+                                        RichText::new(busy)
+                                            .size(11.5)
+                                            .color(pal.accent_bright),
+                                    );
                                 } else if !game_ok {
                                     ui.label(
                                         RichText::new(pick(
                                             lang,
-                                            "Select the folder containing game_scarlett_master.exe to play.",
-                                            "Selecciona la carpeta con game_scarlett_master.exe para jugar.",
+                                            "Select the folder containing game_scarlett_master.exe in Settings -> Game.",
+                                            "Selecciona la carpeta con game_scarlett_master.exe en Ajustes -> Juego.",
                                         ))
                                         .size(11.5)
                                         .color(pal.warn),
@@ -719,33 +841,19 @@ impl KaixabankApp {
                                     ui.label(
                                         RichText::new(pick(
                                             lang,
-                                            "D3D12 Agility SDK missing in bin\\D3D12\\ — download it in Game.",
-                                            "Falta D3D12 Agility SDK en bin\\D3D12\\ — descárgalo en Juego.",
+                                            "D3D12 Agility SDK missing in bin\\D3D12\\ — download it in System.",
+                                            "Falta D3D12 Agility SDK en bin\\D3D12\\ — descárgalo en Sistema.",
                                         ))
                                         .size(11.5)
                                         .color(pal.warn),
                                     );
                                 } else if let Some((msg, is_err)) = &self.banner {
                                     ui.label(
-                                        RichText::new(msg)
-                                            .size(11.5)
-                                            .color(if *is_err { pal.bad } else { pal.text_muted }),
-                                    );
-                                } else if self.runtime_running {
-                                    ui.label(
-                                        RichText::new(pick(
-                                            lang,
-                                            "kaixabank.exe is currently running",
-                                            "kaixabank.exe está en ejecución",
-                                        ))
-                                        .size(11.5)
-                                        .color(pal.good),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(pick(lang, "Ready to launch", "Listo para iniciar"))
-                                            .size(11.5)
-                                            .color(pal.text_muted),
+                                        RichText::new(msg).size(11.5).color(if *is_err {
+                                            pal.bad
+                                        } else {
+                                            pal.text_muted
+                                        }),
                                     );
                                 }
                             });
@@ -758,7 +866,7 @@ impl KaixabankApp {
                                         Some(IconKind::Stop),
                                         ButtonStyle::Danger,
                                         true,
-                                        vec2(170.0, 38.0),
+                                        vec2(140.0, 38.0),
                                         pal,
                                     ) {
                                         self.stop_active(lang);
@@ -767,11 +875,11 @@ impl KaixabankApp {
                                     let can_play = game_ok && engine_ok && self.bg_rx.is_none();
                                     if styled_button(
                                         ui,
-                                        pick(lang, "PLAY KAIXABANK", "JUGAR KAIXABANK"),
+                                        pick(lang, "PLAY", "JUGAR"),
                                         Some(IconKind::Play),
                                         ButtonStyle::Primary,
                                         can_play,
-                                        vec2(182.0, 38.0),
+                                        vec2(150.0, 38.0),
                                         pal,
                                     ) {
                                         self.launch_game(ctx);
@@ -815,71 +923,101 @@ impl eframe::App for KaixabankApp {
             || self.toasts.has_active()
             || tab_elapsed < 0.25
         {
-            ctx.request_repaint_after(Duration::from_millis(if tab_elapsed < 0.25 || self.toasts.has_active() { 16 } else { 80 }));
+            ctx.request_repaint_after(Duration::from_millis(
+                if tab_elapsed < 0.25 || self.toasts.has_active() {
+                    16
+                } else {
+                    80
+                },
+            ));
         }
 
         let lang = self.lang();
         let pal = Palette::for_mode(self.theme_mode);
 
-        // 1. Floating bottom launch dock (rendered before CentralPanel so it reserves bottom space)
+        // 1. Floating bottom launch dock
         self.draw_dock(ui, &ctx, lang, &pal);
-
-        // 2. Collapsible animated left sidebar
+        // 2. Collapsible left sidebar
         self.draw_sidebar(ui, &ctx, lang, &pal);
+        // 3. Right live VRAM estimator + contextual setting inspector
+        inspector::draw_inspector(self, ui, lang, &pal);
 
-        // 3. Main central workspace
+        // 4. Main central workspace
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(pal.canvas)
-                    .inner_margin(Margin::symmetric(22, 16)),
+                    .inner_margin(Margin::symmetric(20, 14)),
             )
             .show(ui, |ui| {
-                // Top workspace header row
+                // Header row
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(self.tab.heading(lang))
-                                    .size(20.0)
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
-                            if self.cfg.preset == QualityPreset::NativeSeriesX && self.tab == Tab::Game {
-                                ui.add_space(6.0);
-                                badge(ui, "1:1 SERIES X", pal.good_bg, pal.good);
-                            }
-                        });
+                        ui.label(
+                            RichText::new(self.tab.heading(lang))
+                                .size(20.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
                         ui.label(
                             RichText::new(self.tab.subtitle(lang))
-                                .size(12.5)
+                                .size(12.0)
                                 .color(pal.text_muted),
                         );
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if styled_button(
-                            ui,
-                            pick(lang, "Recommended", "Recomendados"),
-                            Some(IconKind::Sparkles),
-                            ButtonStyle::Normal,
-                            true,
-                            vec2(0.0, 30.0),
-                            &pal,
-                        ) {
-                            let summary = self.cfg.apply_recommended(&self.hw, &self.root);
-                            self.save_cfg();
-                            self.notify(
-                                ToastKind::Success,
-                                pick(lang, "Recommended applied", "Recomendados aplicados"),
-                                summary,
-                            );
-                        }
-                        ui.add_space(6.0);
+                        // Profile selector
+                        let active_prof = self.profiles.active.clone();
+                        let names = self.profiles.names.clone();
+                        egui::ComboBox::from_id_salt("hdr_profile")
+                            .width(120.0)
+                            .selected_text(&active_prof)
+                            .show_ui(ui, |ui| {
+                                for n in &names {
+                                    if ui.selectable_label(*n == active_prof, n).clicked()
+                                        && *n != active_prof
+                                    {
+                                        match self.profiles.switch_to(&self.root, n) {
+                                            Ok(loaded) => {
+                                                self.cfg = loaded;
+                                                let _ = self.cfg.save(&self.root.ini_path());
+                                                self.notify(ToastKind::Info, "Profile loaded", n);
+                                            }
+                                            Err(e) => {
+                                                self.notify(ToastKind::Error, "Profile error", e.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button(pick(lang, "Duplicate current", "Duplicar actual")).clicked() {
+                                    match self.profiles.duplicate(&self.root, &active_prof, &self.cfg) {
+                                        Ok(n) => self.notify(ToastKind::Success, "Profile duplicated", n),
+                                        Err(e) => self.notify(ToastKind::Error, "Duplicate failed", e.to_string()),
+                                    }
+                                }
+                                if ui.button(pick(lang, "New profile...", "Nuevo perfil...")).clicked() {
+                                    self.show_profile_editor = true;
+                                }
+                                if names.len() > 1 && ui.button(pick(lang, "Delete current", "Eliminar actual")).clicked() {
+                                    match self.profiles.delete(&self.root, &active_prof) {
+                                        Ok(Some(loaded)) => {
+                                            self.cfg = loaded;
+                                            let _ = self.cfg.save(&self.root.ini_path());
+                                            self.notify(ToastKind::Info, "Profile deleted", active_prof);
+                                        }
+                                        Ok(None) => self.notify(ToastKind::Info, "Profile deleted", active_prof),
+                                        Err(e) => self.notify(ToastKind::Error, "Delete failed", e.to_string()),
+                                    }
+                                }
+                            });
+
+                        ui.add_space(4.0);
                         let cur_lang = self.cfg.language.clone();
                         egui::ComboBox::from_id_salt("hdr_lang")
-                            .width(88.0)
+                            .width(80.0)
                             .selected_text(match cur_lang.as_str() {
                                 "es" => "Español",
                                 "en" => "English",
@@ -895,30 +1033,56 @@ impl eframe::App for KaixabankApp {
                     });
                 });
 
-                ui.add_space(12.0);
+                if self.show_profile_editor {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(pick(lang, "New profile name:", "Nombre del perfil:")).size(12.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).desired_width(180.0));
+                                if styled_button(ui, pick(lang, "Create", "Crear"), None, ButtonStyle::Primary, true, vec2(0.0, 26.0), &pal) {
+                                    let name = self.new_profile_name.clone();
+                                    match self.profiles.create(&self.root, &name, &self.cfg) {
+                                        Ok(created) => {
+                                            self.new_profile_name.clear();
+                                            self.show_profile_editor = false;
+                                            self.notify(ToastKind::Success, "Profile created", created);
+                                        }
+                                        Err(e) => self.notify(ToastKind::Error, "Profile error", e.to_string()),
+                                    }
+                                }
+                                if styled_button(ui, pick(lang, "Cancel", "Cancelar"), None, ButtonStyle::Normal, true, vec2(0.0, 26.0), &pal) {
+                                    self.show_profile_editor = false;
+                                }
+                            });
+                        });
+                }
 
-                // Smooth tab entry slide-in
+                ui.add_space(10.0);
+
                 let enter_t = ease_out_cubic((tab_elapsed / 0.16).clamp(0.0, 1.0));
-                let slide_y = (1.0 - enter_t) * 10.0;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if slide_y > 0.2 {
-                        ui.add_space(slide_y);
-                    }
-                    match self.tab {
-                        Tab::Game => tabs::draw_game_tab(self, ui, &ctx, lang, &pal),
-                        Tab::Display => tabs::draw_display_tab(self, ui, lang, &pal),
-                        Tab::Quality => tabs::draw_quality_tab(self, ui, lang, &pal),
-                        Tab::Controls => tabs::draw_controls_tab(self, ui, lang, &pal),
-                        Tab::Options => tabs::draw_options_tab(self, ui, lang, &pal),
-                        Tab::Advanced => tabs::draw_advanced_tab(self, ui, lang, &pal),
-                        Tab::Mods => tabs::draw_mods_tab(self, ui, lang, &pal),
-                        Tab::Tools => tabs::draw_tools_tab(self, ui, lang, &pal),
-                    }
-                    ui.add_space(16.0);
-                });
+                let slide_y = (1.0 - enter_t) * 8.0;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if slide_y > 0.2 {
+                            ui.add_space(slide_y);
+                        }
+                        match self.tab {
+                            Tab::Settings => tabs::draw_settings_tab(self, ui, &ctx, lang, &pal),
+                            Tab::Saves => tabs::draw_saves_tab(self, ui, lang, &pal),
+                            Tab::Mods => tabs::draw_mods_tab(self, ui, lang, &pal),
+                            Tab::System => tabs::draw_system_tab(self, ui, lang, &pal),
+                        }
+                        ui.add_space(16.0);
+                    });
             });
 
-        // 4. Floating toast overlay (bottom-right, above dock)
+        // 5. Floating toast overlay
         self.toasts.show(&ctx, &pal);
     }
 }
@@ -928,7 +1092,9 @@ fn sidebar_icon_btn(ui: &mut egui::Ui, id: &str, kind: IconKind, pal: &Palette) 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui.ctx().animate_bool_with_time(ui.make_persistent_id(id), resp.hovered(), 0.12);
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(ui.make_persistent_id(id), resp.hovered(), 0.12);
     let bg = lerp_color(Color32::TRANSPARENT, pal.control_hover, hov);
     let fg = lerp_color(pal.text_muted, pal.text_primary, hov);
     if bg.a() > 0 {
@@ -941,9 +1107,9 @@ fn sidebar_icon_btn(ui: &mut egui::Ui, id: &str, kind: IconKind, pal: &Palette) 
 
 fn telemetry_line(ui: &mut egui::Ui, label: &str, value: &str, pal: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.5).color(pal.text_muted));
+        ui.label(RichText::new(label).size(11.0).color(pal.text_muted));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).size(11.5).strong().color(pal.text_secondary));
+            ui.label(RichText::new(value).size(11.0).strong().color(pal.text_secondary));
         });
     });
 }

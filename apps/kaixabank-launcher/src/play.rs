@@ -76,10 +76,22 @@ pub fn build_launch_plan(
         ));
     }
 
-    if !cfg.resolution.eq_ignore_ascii_case("default") && !cfg.resolution.trim().is_empty() {
+    if !cfg.resolution.eq_ignore_ascii_case("default")
+        && !cfg.resolution.eq_ignore_ascii_case("auto")
+        && !cfg.resolution.trim().is_empty()
+    {
         env.push(("LARP_RESOLUTION".to_owned(), cfg.resolution.trim().to_owned()));
         if cfg.real_native_output {
             env.push(("LARP_DISPLAY_SIZE".to_owned(), cfg.resolution.trim().to_owned()));
+        }
+    } else if cfg.resolution.eq_ignore_ascii_case("auto") {
+        let hw = crate::system::Hardware::probe();
+        if hw.primary_w >= 640 && hw.primary_h >= 480 {
+            let native = format!("{}x{}", hw.primary_w, hw.primary_h);
+            env.push(("LARP_RESOLUTION".to_owned(), native.clone()));
+            if cfg.real_native_output {
+                env.push(("LARP_DISPLAY_SIZE".to_owned(), native));
+            }
         }
     }
     env.push((
@@ -99,6 +111,18 @@ pub fn build_launch_plan(
     }
     if !cfg.fsr_fg_version.eq_ignore_ascii_case("auto") {
         env.push(("LARP_FSR_FG_VERSION".to_owned(), cfg.fsr_fg_version.clone()));
+    }
+    if !cfg.upscaler_sharpener.eq_ignore_ascii_case("rcas") {
+        env.push(("LARP_SHARPENER".to_owned(), cfg.upscaler_sharpener.clone()));
+    }
+    if cfg.draw_scale != "100%" && !cfg.draw_scale.trim().is_empty() {
+        env.push(("LARP_DRAW_SCALE".to_owned(), cfg.draw_scale.trim().to_owned()));
+    }
+    if cfg.crowd_density != "100%" && !cfg.crowd_density.trim().is_empty() {
+        env.push(("LARP_CROWD_DENSITY".to_owned(), cfg.crowd_density.trim().to_owned()));
+    }
+    if cfg.traffic_density != "100%" && !cfg.traffic_density.trim().is_empty() {
+        env.push(("LARP_TRAFFIC_DENSITY".to_owned(), cfg.traffic_density.trim().to_owned()));
     }
     env.push((
         "LARP_FG_PACE_MADE".to_owned(),
@@ -171,6 +195,12 @@ pub fn build_launch_plan(
         AbTriState::Auto => {}
         AbTriState::On => env.push(("LARP_PREWARM_ALL".to_owned(), "1".to_owned())),
         AbTriState::Off => env.push(("LARP_PREWARM_ALL".to_owned(), "0".to_owned())),
+    }
+    if cfg.cut_pso_preload {
+        env.push(("LARP_CUT_PSO_PRELOAD".to_owned(), "1".to_owned()));
+    }
+    if cfg.warm_siblings {
+        env.push(("LARP_WARM_SIBLINGS".to_owned(), "1".to_owned()));
     }
     match cfg.async_compute {
         AbTriState::Auto => {}
@@ -482,12 +512,14 @@ pub fn precompile_shaders_streaming(
                 continue;
             }
             on_line(trimmed.to_owned());
-            if trimmed.starts_with("containers")
-                || trimmed.starts_with("programs")
-                || trimmed.starts_with("DXIL")
-            {
-                summary_lines.push(trimmed.to_owned());
-            }
+        if trimmed.starts_with("containers")
+            || trimmed.starts_with("programs")
+            || trimmed.starts_with("DXIL")
+            || trimmed.starts_with("replaced")
+            || trimmed.contains("pipelines")
+        {
+            summary_lines.push(trimmed.to_owned());
+        }
         }
     }
 

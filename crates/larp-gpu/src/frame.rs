@@ -27,16 +27,133 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 struct Clock {
     start: Instant,
-    interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
 
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// A live F10 cap and the commit window that protects it.
+#[derive(Clone, Copy)]
+struct Live {
+    interval: Duration,
+    /// The last frame of the window.
+    until: u64,
+    /// The interval before the change: the stale value the title may still
+    /// ask for in the window. `None` when no clock ran yet.
+    stale: Option<Duration>,
+}
+
+struct Timer {
+    interval: Duration,
+    clock: Clock,
+}
+
+#[derive(Default)]
+struct FrameClock {
+    timer: Option<Timer>,
+    configured_fps: Option<u32>,
+    live: Option<Live>,
+}
+
+static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
+    timer: None,
+    configured_fps: None,
+    live: None,
+});
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
+/// The interval of a cap of `fps` frames a second (> 0), rounded to the
+/// nearest microsecond: 8_333 at 120.
+fn interval_of(fps: u32) -> Duration {
+    Duration::from_micros((1_000_000u64 + u64::from(fps) / 2) / u64::from(fps))
+}
+
+fn clock() -> std::sync::MutexGuard<'static, FrameClock> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remember the effective `frame_rate` setting at boot without starting the
+/// title's clock.
+pub fn configure_fps(fps: Option<u32>) {
+    clock().configured_fps = fps.filter(|&f| f > 0);
+}
+
+/// Apply a live F10 `frame_rate` cap immediately, including the title's commit
+/// window so stale 60 Hz commits do not revert it.
+pub fn apply_live_fps(fps: Option<u32>) {
+    clock().apply(fps.filter(|&f| f > 0), None, current());
+}
+
+/// Returning `frame_rate` to `default` keeps the brief commit window while
+/// clearing any configured override.
+pub fn restore_title_fps(fps: Option<u32>) {
+    clock().apply(None, fps.filter(|&f| f > 0), current());
+}
+
+impl FrameClock {
+    fn restart(&mut self, interval: Duration) {
+        // A new interval starts from now, after the last tick handed out.
+        let first = LAST
+            .iter()
+            .map(|t| t.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        self.timer = Some(Timer {
+            interval,
+            clock: Clock {
+                start: Instant::now(),
+                first,
+            },
+        });
+    }
+
+    fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
+        self.configured_fps = configured;
+        let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
+            self.live = None;
+            return;
+        };
+        let interval = interval_of(fps);
+        let stale = self.timer.as_ref().map(|t| t.interval);
+        self.live = Some(Live {
+            interval,
+            until: frame.saturating_add(4),
+            stale,
+        });
+        self.restart(interval);
+        tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    }
+
+    fn apply_title_interval(&mut self, asked_us: u32, frame: u64) -> Duration {
+        let interval = self.effective_interval_us(asked_us, frame);
+        if self.timer.as_ref().is_none_or(|t| t.interval != interval) {
+            self.restart(interval);
+        }
+        interval
+    }
+
+    fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
+        if let Some(live) = self.live
+            && frame <= live.until
+        {
+            let asked = Duration::from_micros(u64::from(asked_us));
+            let own = live.interval < SIXTIETH
+                && asked > live.interval
+                && asked_us != 16_667
+                && live.stale.is_some_and(|old| old != asked);
+            if !own {
+                return live.interval;
+            }
+        }
+        // The console mode list reports 60 Hz, so the title asks for 16_667 us
+        // even when frame_rate is configured to 40 or above 60 (e.g. 120).
+        // Honor the configured cap while letting explicit 30 FPS cutscenes pass.
+        match (asked_us, self.configured_fps) {
+            (16_667, Some(40)) => Duration::from_micros(25_000),
+            (16_667, Some(fps)) if fps > 60 => interval_of(fps),
+            (0, _) => SIXTIETH,
+            (us, _) => Duration::from_micros(u64::from(us)),
+        }
+    }
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -49,28 +166,14 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    let interval = clock().apply_title_interval(length, current());
+    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     S_OK
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    clock().timer.as_ref().map_or(SIXTIETH, |t| t.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -102,16 +205,18 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+    let t = clock.timer.get_or_insert_with(|| Timer {
         interval: SIXTIETH,
-        first: 0,
+        clock: Clock {
+            start: Instant::now(),
+            first: 0,
+        },
     });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
+    let elapsed = t.clock.start.elapsed().as_nanos();
+    let interval = t.interval.as_nanos().max(1);
+    let tick = (t.clock.first + (elapsed / interval + 1) as u64)
+        .max(last(kind).load(Ordering::Relaxed) + 1);
+    let at = u128::from(tick - t.clock.first) * interval;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
@@ -154,10 +259,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_until(Instant::now() + limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_until(Instant::now() + wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -208,4 +313,85 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+/// Sleeps for the coarse part of `deadline - now` and spins the final
+/// ~1.5 ms so 8.333 ms (120 FPS) intervals do not oversleep on Windows.
+fn sleep_until(deadline: Instant) {
+    const SPIN: Duration = Duration::from_micros(1_500);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    if remaining > SPIN {
+        std::thread::sleep(remaining - SPIN);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_above_60_overrides_60hz_title_requests_but_keeps_30fps_cutscenes() {
+        let tick = Duration::from_micros(8_333);
+        let clock = FrameClock {
+            configured_fps: Some(120),
+            ..Default::default()
+        };
+        assert_eq!(clock.effective_interval_us(16_667, 0), tick);
+        assert_eq!(clock.effective_interval_us(8_333, 0), tick);
+        assert_eq!(
+            clock.effective_interval_us(33_333, 0),
+            Duration::from_micros(33_333)
+        );
+        assert_eq!(clock.effective_interval_us(0, 0), SIXTIETH);
+
+        let mut clock = FrameClock::default();
+        clock.apply_title_interval(16_667, 90);
+        clock.apply(Some(120), None, 100);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, tick);
+        // Inside and after the 4-frame commit window a 60 Hz request stays 120.
+        assert_eq!(clock.apply_title_interval(16_667, 104), tick);
+        assert_eq!(clock.apply_title_interval(16_667, 200), tick);
+        // An explicit 30 FPS cutscene inside the window still applies.
+        assert_eq!(
+            clock.apply_title_interval(33_333, 102),
+            Duration::from_micros(33_333)
+        );
+        // Returning to 60 or default clears the override after the window.
+        clock.apply(Some(60), None, 201);
+        assert_eq!(clock.effective_interval_us(16_667, 300), SIXTIETH);
+        clock.apply(None, Some(60), 301);
+        assert_eq!(clock.effective_interval_us(16_667, 400), SIXTIETH);
+    }
+
+    #[test]
+    fn configured_40_overrides_60hz_requests() {
+        let clock = FrameClock {
+            configured_fps: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(
+            clock.effective_interval_us(16_667, 0),
+            Duration::from_micros(25_000)
+        );
+        assert_eq!(
+            clock.effective_interval_us(33_333, 0),
+            Duration::from_micros(33_333)
+        );
+    }
+
+    #[test]
+    fn unset_fps_preserves_title_intervals_verbatim() {
+        let clock = FrameClock::default();
+        assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
+        assert_eq!(
+            clock.effective_interval_us(33_333, 0),
+            Duration::from_micros(33_333)
+        );
+    }
 }

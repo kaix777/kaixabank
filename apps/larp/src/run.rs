@@ -157,6 +157,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
     // The title's 16-bit range allocator: its slot ensure under the allocator's lock (issue #395).
     crate::hooks::range_allocator(&hash, image.base());
     // Phase 1 stability guards: parallel-for job pool scaling, record48/32 slab expansion,
@@ -178,6 +179,7 @@ pub fn run(
     }
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

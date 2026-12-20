@@ -378,7 +378,10 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
+    let mut title = vec![
+        span(1, "KAIXABANK", Tone::Value),
+        span(12, "SETTINGS", Tone::Heading),
+    ];
     let mut column = 46;
     for (i, name) in ["Picture", "Untested"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
@@ -498,7 +501,7 @@ fn show(s: &State) {
         "Up/Dn move   Lt/Rt edit   Tab/PgDn page   Enter set   Esc close"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    rows.push(row(Band::Plain, vec![span(1, "Kaixabank v2.0", Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(1, "Kaixabank  |  F10 Settings  |  F9 Perf  |  F2 Cursor", Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,

@@ -290,7 +290,7 @@ mod window;
 pub(crate) use copy_runs::CopyRef;
 use copy_runs::copy_runs;
 pub(crate) use cpu::{cpu_topology, disable_thread_power_throttling, subrender_workers_hint};
-pub use window::{alt_enter, cursor_free, on_window_input, window_input};
+pub use window::{alt_enter, ask_display_mode, cursor_free, display_mode_status, on_window_input, window_input};
 use window::window;
 
 /// The report's line of the copy queue, per frame: copies and
@@ -12880,8 +12880,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::dxgi::asked_display_size()
-            .unwrap_or_else(|| over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))));
+        // The scene plane sets the swap-chain size; overlay planes (including
+        // the 4K UI plane) are sampled and blended onto it cleanly in planes.rs.
+        let (width, height) = own;
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);
@@ -12921,6 +12922,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    window::set_swapchain_size(width, height);
                     tracing::info!(
                         width,
                         height,
@@ -13094,7 +13096,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            TEARING.store(asked.is_ok() && tearing.as_bool() && !window::is_oversized(hwnd, width, height), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13125,23 +13127,8 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("KAIXABANK_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                display_mode.as_str(),
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen"
-            ) {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    window::WM_APP_BORDERLESS,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
-                tracing::info!(mode = %display_mode, "display mode: borderless fullscreen queued on window thread");
-            }
+            window::set_swapchain_size(width, height);
+            window::apply_initial_display_mode(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(

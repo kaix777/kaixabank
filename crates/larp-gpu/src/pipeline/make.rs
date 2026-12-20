@@ -1019,6 +1019,82 @@ fn pipeline_wait_skip() -> bool {
 }
 
 const SMART_PREWARM_KEEP_CAP: usize = 4096;
+const CUT_LIMIT: usize = 64;
+const SIBLING_LIMIT: usize = 128;
+const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 2 << 30;
+
+#[derive(Clone, Copy, Default)]
+struct Predictions {
+    cuts: bool,
+    siblings: bool,
+}
+
+fn predictions() -> Predictions {
+    static PLAN: OnceLock<Predictions> = OnceLock::new();
+    *PLAN.get_or_init(|| {
+        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+        Predictions {
+            cuts: enabled("LARP_CUT_PSO_PRELOAD"),
+            siblings: enabled("LARP_WARM_SIBLINGS"),
+        }
+    })
+}
+
+fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (first, pixel) = match (a, b) {
+        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
+        _ => return false,
+    };
+    matches!(
+        (first, pixel),
+        (("mesh", "d04087a4bd8de86b"), "31d101adb46262b6")
+            | (("mesh", "70c4f59493d78540"), "3212e1d185104746")
+            | (("mesh", "d04087a4bd8de86b"), "d5ac07c00db5790d")
+            | (("mesh", "674e860f9713b8ce"), "fb93cb23cbe58dc0")
+            | (("mesh", "c0b56ee903fc6dfb"), "87649fe3f22a8ade")
+            | (("mesh", "235e56869c1ea883"), "62f761fb777fc811")
+            | (("mesh", "437f1c94d0cac7d3"), "fc1cab9b70dd327a")
+            | (("mesh", "5fa075058694eb75"), "de9dbcece5957319")
+            | (("mesh", "190b97af9168d89f"), "498ee7c94137af1e")
+            | (("vertex", "0260409b066ffdbe"), "cf9264a021fd83a4")
+            | (("vertex", "0260409b066ffdbe"), "4144eaa5e864f64c")
+            | (("mesh", "49c2ee5f1a758bf0"), "726bf0324e615ffd")
+            | (("vertex", "dfafaf385b2f94e8"), "3fcf2e878b000017")
+            | (("mesh", "f967ec7ce0b9a469"), "7e32d16aaae63999")
+            | (("mesh", "afa8b72f7a6e0236"), "5a85914b4dbf77fa")
+            | (("vertex", "6afab03d484fdba3"), "397891dd39597b0b")
+            | (("mesh", "51143b3b48a006c2"), "5a85914b4dbf77fa")
+            | (("vertex", "f9d0d11bffca1372"), "84115dd138edbac6")
+    )
+}
+
+fn cut_limit<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    zero_targets: impl Fn() -> bool,
+) -> usize {
+    match (stages.next(), stages.next(), stages.next()) {
+        (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
+        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
+        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
+        _ => 0,
+    }
+}
+
+fn system_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        // SAFETY: zeroed MEMORYSTATUSEX with dwLength initialized.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: valid struct pointer with dwLength set.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some((mem.ullAvailPageFile, mem.ullAvailPhys))
+}
+
+fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
+    memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
+        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+}
 
 /// Classification for smart background prewarming (`!full` mode):
 /// `(queue_tier1, queue_tier2, queue_quad_variant)`.
@@ -1060,12 +1136,20 @@ fn listed() {
         let mut tier1: Vec<Arc<Pending>> = Vec::new();
         let mut tier2: Vec<Arc<Pending>> = Vec::new();
         let mut target_sets: HashSet<String> = HashSet::new();
+        let mut used_target_sets: HashSet<String> = HashSet::new();
+        let plan = predictions();
         for l in &list {
             let k = l.key();
             if with_variant.contains(&k)
                 && let Some(g) = l.graphics()
             {
                 target_sets.insert(g.target_set());
+            }
+            if plan.siblings
+                && used_keys.contains(&k)
+                && let Some(g) = l.graphics()
+            {
+                used_target_sets.insert(g.target_set());
             }
             disk_keys.insert(k);
         }
@@ -1078,7 +1162,10 @@ fn listed() {
             with_variant.clone(),
             used_keys.clone(),
         );
-        let [mut queued, mut variants, mut kept_warm, mut without_shader] = [0u64; 4];
+        let [mut queued, mut variants, mut kept_warm, mut without_shader, mut cut_queued, mut sibling_queued] =
+            [0u64; 6];
+        let has_room = (plan.cuts || plan.siblings)
+            && prediction_room(system_memory(), crate::cardmem::figures());
         for l in &list {
             let shaders: Option<Vec<Arc<Shader>>> = l
                 .shaders
@@ -1124,6 +1211,31 @@ fn listed() {
                     tier2.push(q);
                     variants += 1;
                 }
+            } else if has_room && !p.computes() {
+                let is_cut = plan.cuts
+                    && (cut_queued as usize)
+                        < cut_limit(
+                            p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+                            || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+                        );
+                let is_sibling = !is_cut
+                    && plan.siblings
+                    && (sibling_queued as usize) < SIBLING_LIMIT
+                    && p.graphics
+                        .as_ref()
+                        .is_some_and(|g| used_target_sets.contains(&g.target_set()));
+                if is_cut || is_sibling {
+                    if is_cut {
+                        cut_queued += 1;
+                    } else {
+                        sibling_queued += 1;
+                    }
+                    if (kept_warm as usize) < SMART_PREWARM_KEEP_CAP {
+                        p.set_warm_keep();
+                        kept_warm += 1;
+                    }
+                    tier2.push(p);
+                }
             }
         }
         if !full {
@@ -1141,6 +1253,8 @@ fn listed() {
             listed = list.len(),
             queued,
             kept_warm,
+            cut_queued,
+            sibling_queued,
             used_known = used_keys.len(),
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
@@ -1982,5 +2096,43 @@ mod tests {
         assert_eq!(resolve_worker_count(15, 32, 8, false, true, None), 4);
         assert_eq!(resolve_worker_count(15, 32, 8, false, true, Some(10)), 10);
         assert_eq!(resolve_worker_count(15, 32, 8, false, false, None), 20);
+    }
+
+    #[test]
+    fn cut_limit_matches_known_pairs_and_reserves_zero_target_mesh() {
+        use super::{CUT_LIMIT, cut_limit, prediction_room, PRELOAD_UNSEEN_FLOOR_BYTES};
+        assert_eq!(
+            cut_limit([("mesh", "308fb94acd6bff45")].into_iter(), || true),
+            CUT_LIMIT
+        );
+        assert_eq!(
+            cut_limit([("mesh", "308fb94acd6bff45")].into_iter(), || false),
+            0
+        );
+        assert_eq!(
+            cut_limit(
+                [("mesh", "d04087a4bd8de86b"), ("pixel", "31d101adb46262b6")].into_iter(),
+                || false
+            ),
+            CUT_LIMIT - 8
+        );
+        assert_eq!(
+            cut_limit(
+                [("pixel", "31d101adb46262b6"), ("mesh", "d04087a4bd8de86b")].into_iter(),
+                || false
+            ),
+            CUT_LIMIT - 8
+        );
+        assert_eq!(
+            cut_limit([("vertex", "0000"), ("pixel", "1111")].into_iter(), || true),
+            0
+        );
+        let room = crate::cardmem::Figures {
+            budget: 8 << 30,
+            system: 8 << 30,
+            used: 4 << 30,
+        };
+        assert!(prediction_room(Some((PRELOAD_UNSEEN_FLOOR_BYTES, PRELOAD_UNSEEN_FLOOR_BYTES)), Some(room)));
+        assert!(!prediction_room(Some((PRELOAD_UNSEEN_FLOOR_BYTES - 1, PRELOAD_UNSEEN_FLOOR_BYTES)), Some(room)));
     }
 }

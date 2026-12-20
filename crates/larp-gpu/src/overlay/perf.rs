@@ -89,7 +89,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 34;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -310,6 +310,13 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let mut title_spans = vec![span(1, "KAIXABANK", Tone::Value)];
+            if each > 0 {
+                title_spans.push(right(format!("FG {}x", each + 1), Tone::Now));
+            } else {
+                title_spans.push(right("PERF  F9", Tone::Dim));
+            }
+            let mut rows = vec![Row { band: Band::Title, spans: title_spans }];
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -327,7 +334,14 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            rows.push(Row { band: Band::Head, spans: head });
+            if let Some((r, u)) = crate::dlss::overlay_sizes() {
+                rows.push(line(
+                    crate::dlss::overlay_label(),
+                    format!("{}x{} -> {}x{}", r[0], r[1], u[0], u[1]),
+                    Tone::Text,
+                ));
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

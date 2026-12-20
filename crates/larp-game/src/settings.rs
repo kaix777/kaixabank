@@ -41,6 +41,17 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Which sharpening filter runs (`larp_gpu::sharpen::Mode`): 0 RCAS, 1 CAS, 2 NIS.
+    Sharpener,
+    /// Window presentation (`larp_gpu::ask_display_mode`): 0 windowed, 1 borderless.
+    DisplayMode,
+    /// Combined draw distance multiplier (`0.2..=1.5`) scaling `lod_scale`,
+    /// `grass_lod`, and `small_cull_threshold` (1.0 leaves console values untouched).
+    DrawScale,
+    /// Live pedestrian crowd density multiplier (`0.0..=1.5`, `larp_hle::population`).
+    CrowdDensity,
+    /// Live vehicle traffic density multiplier (`0.0..=1.5`, `larp_hle::population`).
+    TrafficDensity,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -69,6 +80,11 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Sharpener => Some("rcas"),
+            Target::DisplayMode => Some("borderless"),
+            Target::DrawScale => Some("100%"),
+            Target::CrowdDensity => Some("100%"),
+            Target::TrafficDensity => Some("100%"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -89,6 +105,11 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Sharpener
+            | Target::DisplayMode
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::VehicleCamera
@@ -198,6 +219,28 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.2),
+    c("30%", 0.3),
+    c("40%", 0.4),
+    c("50%", 0.5),
+    c("60%", 0.6),
+    c("70%", 0.7),
+    c("80%", 0.8),
+    c("90%", 0.9),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("25%", 0.25),
+    c("50%", 0.5),
+    c("75%", 0.75),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+];
 /// Medium and up only: ray-traced sun shadows at Low left 16 x 16 tile staircases on people
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -309,6 +352,56 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "upscaler_sharpener",
+        page: Page::Picture,
+        label: "Sharpening filter",
+        about: "Sharpening filter used on the upscaled picture: RCAS (robust contrast-adaptive), CAS (contrast-adaptive), or NIS (NVIDIA Image Scaling).",
+        target: Target::Sharpener,
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "display_mode",
+        page: Page::Picture,
+        label: "Display mode",
+        about: "Window presentation: borderless fills the monitor cleanly without Windows title bars or borders; windowed uses a standard resizable window.",
+        target: Target::DisplayMode,
+        choices: &[c("windowed", 0.0), c("borderless", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance",
+        about: "Scales object detail distance, grass distance, and small-object culling threshold together; 100% leaves the console values untouched.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Pedestrian density",
+        about: "Live multiplier on ambient and scenario pedestrian counts; 100% keeps console density untouched.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Live multiplier on active road and parked vehicle counts; 100% keeps console density untouched.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "frame_generation",

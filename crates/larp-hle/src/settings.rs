@@ -162,6 +162,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// Parses a decimal (`0.7`) or percentage (`70%`) multiplier bounded by `[min, max]`.
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -195,6 +206,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "rcas" => Some(0.0),
+            "1" | "cas" => Some(1.0),
+            "2" | "nis" => Some(2.0),
+            _ => None,
+        },
+        Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" | "0" => Some(0.0),
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
+                Some(1.0)
+            }
+            _ => None,
+        },
+        Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::AntiLag2 => match text.trim() {
@@ -271,6 +297,11 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlss::ask_scale(safe);
         }
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v != 0.0)),
+        Target::DrawScale => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
         Target::RayTracing => {
@@ -292,7 +323,11 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
-        Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::DisplayMode => larp_gpu::display_mode_status(),
+        Target::DrawScale => String::new(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::VehicleCamera => String::new(),
         Target::RayTracing => {
@@ -399,6 +434,9 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         o.running = o.wanted;
         ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -608,6 +646,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Sharpener
+            | Target::DisplayMode
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::VehicleCamera
@@ -637,6 +680,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Sharpener
+            | Target::DisplayMode
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::VehicleCamera
@@ -688,6 +736,11 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    let draw_scale = draw_scale_value(&s.opts);
+    if draw_scale.is_some_and(|v| (v - 1.0).abs() > 1e-4) {
+        // SAFETY: the caller's block, writable.
+        unsafe { apply_draw_scale(block, &s.opts, draw_scale) };
+    }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -699,6 +752,51 @@ pub unsafe fn applying(block: *mut u8) {
         };
         tracing::info!("settings apply (rt_mode={rt_mode}): {msg}");
         println!("settings       the title's first settings apply (rt_mode={rt_mode}): {msg}");
+    }
+}
+
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter()
+        .find(|o| o.def.target == Target::DrawScale)
+        .and_then(Opt::written)
+}
+
+/// The title's `base` value for `key` with draw distance `scale` applied
+/// (`None` or `1.0` returns `base` unchanged). Object LOD is floored at `0.5 * base`
+/// so geometry does not aggressively pop out while grass and culling continue scaling.
+fn scaled_default(key: &str, base: f64, scale: Option<f64>) -> f64 {
+    let Some(s) = scale else { return base };
+    if (s - 1.0).abs() <= 1e-4 || !s.is_finite() || s <= 0.0 {
+        return base;
+    }
+    match key {
+        "lod_scale" => base * s.max(0.5),
+        "grass_lod" => base * s,
+        "small_cull_threshold" => base / s,
+        _ => base,
+    }
+}
+
+/// Applies [`scaled_default`] to the draw-distance fields that do not have an
+/// explicit user override.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = scaled_default(o.def.key, base, scale);
+        // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
+        unsafe { put(block, o.def.target, val) };
     }
 }
 
@@ -751,6 +849,31 @@ mod floor_tests {
         assert_eq!(floor_with_mode(0, "rt_local_shadows", None, 2.0).unwrap_or(2.0), 0.0);
         assert_eq!(floor_with_mode(2, "rt_directional_shadows", None, 2.0).unwrap_or(2.0), 2.0);
         assert_eq!(floor_with_mode(0, "rt_directional_shadows", None, 2.0).unwrap_or(2.0), 0.0);
+    }
+
+    #[test]
+    fn draw_scale_identity_and_flooring() {
+        use super::{is_draw_scale_controlled, parse, scaled_default};
+        use larp_game::settings::{SETTINGS, Target};
+        assert!(is_draw_scale_controlled("lod_scale"));
+        assert!(is_draw_scale_controlled("grass_lod"));
+        assert!(is_draw_scale_controlled("small_cull_threshold"));
+        assert!(!is_draw_scale_controlled("taa"));
+
+        assert_eq!(scaled_default("lod_scale", 1.0, None), 1.0);
+        assert_eq!(scaled_default("lod_scale", 1.0, Some(1.0)), 1.0);
+        assert_eq!(scaled_default("grass_lod", 1.0, Some(1.0)), 1.0);
+        assert_eq!(scaled_default("small_cull_threshold", 0.5, Some(1.0)), 0.5);
+
+        assert!((scaled_default("lod_scale", 1.0, Some(0.3)) - 0.5).abs() < 1e-6);
+        assert!((scaled_default("grass_lod", 1.0, Some(0.3)) - 0.3).abs() < 1e-6);
+        assert!((scaled_default("small_cull_threshold", 0.5, Some(0.5)) - 1.0).abs() < 1e-6);
+
+        let def = SETTINGS.iter().find(|d| d.target == Target::Sharpener).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "rcas"), Some(Some(0)));
+        assert_eq!(parse(def, "cas"), Some(Some(1)));
+        assert_eq!(parse(def, "NIS"), Some(Some(2)));
     }
 }
 
@@ -810,9 +933,6 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ if larp_gpu::dxgi::asked_display_size().is_some() => {
-                write(block, 0x638, Kind::Bool, 0.0);
-            }
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -883,6 +1003,8 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
+    let mut live_frame_rate = None;
     let refresh_rt = std::mem::take(&mut s.refresh_rt);
     for o in &mut s.opts {
         let queued = o.queued.take();
@@ -897,7 +1019,18 @@ pub unsafe fn asking(manager: usize) {
             }
             None => o.running,
         };
+        if o.def.key == "frame_rate" {
+            live_frame_rate = Some((o.written(), o.title));
+        }
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            continue;
+        }
         if o.def.target.in_block() {
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() && o.env.is_none() {
+                recalc_draw_scale = true;
+                continue;
+            }
             let written = o.env.as_ref().map(|e| e.1).or_else(|| pick.map(|i| o.def.choices[i].value));
             let title_val = o.title.unwrap_or_else(|| unsafe { get(block, o.def.target).unwrap_or(0.0) });
             let v = if update_rt {
@@ -910,6 +1043,22 @@ pub unsafe fn asking(manager: usize) {
                 unsafe { put(block, o.def.target, v) };
                 given.push(format!("{}={}", o.def.key, o.number(v)));
             }
+        }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+        given.push(format!(
+            "draw_scale={:.0}%",
+            scale.unwrap_or(1.0) * 100.0
+        ));
+    }
+    if let Some((configured, title)) = live_frame_rate {
+        if let Some(fps) = configured {
+            larp_gpu::frame::apply_live_fps(Some(fps.round() as u32));
+        } else {
+            larp_gpu::frame::restore_title_fps(title.map(|v| v.round() as u32));
         }
     }
     QUEUED.store(false, Ordering::Release);

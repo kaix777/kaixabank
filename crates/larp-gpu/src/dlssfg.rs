@@ -468,11 +468,36 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Maximum concurrent depth/motion-vector copy pairs so an in-flight frame
+/// generation list never races with the next frame's upscaler dispatch copy.
+const COPY_SLOTS: usize = 6;
+
+enum CopySlot {
+    Reuse(usize),
+    Replace(usize),
+    New,
+}
+
+fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
+    let mut idle = None;
+    for (index, copies) in pool.iter().enumerate() {
+        if Arc::strong_count(copies) == 1 {
+            if fits(copies) {
+                return Some(CopySlot::Reuse(index));
+            }
+            idle = Some(index);
+        }
+    }
+    idle.map(CopySlot::Replace)
+        .or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+}
+
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
-/// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+/// list is submitted (`None` records a missed/failed upscale so stale inputs
+/// are never paired with the next present); and whether there are any.
+static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -530,15 +555,19 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Reuses an idle copy pair of the same shape (never overwriting one still
+/// held by an in-flight command list or present), or allocates a new slot up
+/// to `COPY_SLOTS`. Returns `None` if every slot is still in flight.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
-    }
+    let made_for = [depth_key, vectors_key];
+    let mut pool = held(&COPIES);
+    let replace = match copy_slot(&pool, |c| c.made_for == made_for)? {
+        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Replace(index) => Some(index),
+        CopySlot::New => None,
+    };
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -549,16 +578,42 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        made_for,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+        slot = replace.unwrap_or(pool.len()),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if let Some(index) = replace {
+        pool[index] = made.clone();
+    } else {
+        pool.push(made.clone());
+    }
     Some(made)
+}
+
+/// Records a missed or failed upscaler dispatch for `title_list` so its
+/// submission clears any stale inputs instead of pairing them with a new frame.
+pub(crate) fn missed_upscale(title_list: Option<This>) {
+    if generated_each() == 0 {
+        return;
+    }
+    let Some(title_list) = title_list.filter(|l| !l.is_null()) else {
+        *held(&SUBMITTED) = None;
+        return;
+    };
+    let key = crate::list::submitted_as(title_list) as usize;
+    let mut pending = held(&PENDING);
+    pending.retain(|(k, _)| *k != key);
+    if pending.len() >= 8 {
+        pending.remove(0);
+        UNSUBMITTED.fetch_add(1, Relaxed);
+    }
+    pending.push((key, None));
+    PENDING_ANY.store(true, Relaxed);
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -569,29 +624,44 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
+        missed_upscale(Some(title_list));
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(&depth.texture, &vectors.texture) else {
+        missed_upscale(Some(title_list));
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
+    let (mut read, mut restore) = (Vec::new(), Vec::new());
+    let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
+    for source in std::iter::once(&depth).chain(distinct_vectors) {
+        if source.rest().is_some() {
+            continue;
+        }
+        let (to, back) = crate::barriers::bracket(source, crate::barriers::ACCESS_COPY_SOURCE);
+        read.extend(to);
+        restore.extend(back);
+    }
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    crate::barriers::record_textures(&list.list, &read);
+    // SAFETY: an open host list; the title's two textures are bracketed into
+    // COPY_SOURCE above and restored below; our copies always start and end in
+    // INPUT_REST.
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        list.list.CopyResource(&copies.depth, &depth.texture);
+        list.list.CopyResource(&copies.vectors, &vectors.texture);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    crate::barriers::record_textures(&list.list, &restore);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
@@ -617,7 +687,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         pending.remove(0);
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
-    pending.push((key, inputs));
+    pending.push((key, Some(inputs)));
     PENDING_ANY.store(true, Relaxed);
 }
 
@@ -631,11 +701,18 @@ pub(crate) fn submitted(lists: &[This]) {
     let mut pending = held(&PENDING);
     for &list in lists {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+            let (_, maybe_inputs) = pending.remove(i);
             let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            match maybe_inputs {
+                Some(mut inputs) => {
+                    // A dispatch no present took: its reset still counts.
+                    inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+                    *submitted = Some(inputs);
+                }
+                None => {
+                    *submitted = None;
+                }
+            }
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -823,6 +900,70 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+    // SAFETY: query the live chain and compare foreground window without taking focus.
+    unsafe {
+        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            fg.0.is_null() || fg == hwnd
+        })
+    }
+}
+
+/// Frame cadence guard for FSR FG: drops generation during focus loss, warm-up,
+/// hitches (> 100 ms), or out-of-window arrival jitter so stale generated frames
+/// are never shown adjacent to real frames (preventing double-image ghosting).
+#[derive(Default)]
+struct Cadence {
+    arrival: Option<Instant>,
+    interval: Option<Duration>,
+    kept: Option<Instant>,
+    paired: bool,
+}
+
+impl Cadence {
+    fn arrive(&mut self, now: Instant, focused: bool) -> Option<Duration> {
+        if !focused {
+            *self = Self::default();
+            return None;
+        }
+        let step = now.saturating_duration_since(self.arrival.replace(now)?);
+        if step > Duration::from_millis(100) {
+            *self = Self {
+                arrival: Some(now),
+                ..Self::default()
+            };
+            return None;
+        }
+        let sample = step.max(Duration::from_millis(4));
+        self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
+        Some(step)
+    }
+
+    fn permit(&self, now: Instant) -> bool {
+        let Some(interval) = self.interval else {
+            return false;
+        };
+        let Some(kept) = self.kept else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(kept);
+        let tolerance = interval / 4;
+        elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
+    }
+
+    fn earliest_real(&self) -> Option<Instant> {
+        self.kept?.checked_add(self.interval? / 4)
+    }
+}
+
+fn wait_for_picture(at: Instant) {
+    let remaining = at.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining);
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -852,6 +993,7 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    cadence: Cadence,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
     /// The pictures that wait are shown at their steps from when it is made
@@ -890,6 +1032,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            cadence: Cadence::default(),
             anchor: None,
         })
     }
@@ -1023,18 +1166,22 @@ impl Presenting {
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
+    /// pictures are let go and the title's own picture is shown at its due
+    /// time so it does not flash back-to-back with the next frame.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        for (due, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    wait_for_picture(due);
                     self.show(host, Shown::Kept);
+                    self.cadence.kept = Some(Instant::now());
+                    self.cadence.paired = true;
                 }
             }
         }
@@ -1153,7 +1300,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1263,12 +1410,17 @@ pub(crate) fn present(
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
+        p.cadence = Cadence::default();
+        p.anew = true;
+        p.earlier = None;
     }
     // What still waits is shown in the window as it was when it was made.
+    let caught_up = !p.waiting.is_empty();
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    let cadence_step = p.cadence.arrive(now, focused_window(swap_chain));
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
@@ -1282,11 +1434,21 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        if let Some(at) = p.cadence.earliest_real() {
+            wait_for_picture(at);
+        }
+        p.cadence.paired = false;
         false
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
+    let Some(cadence_step) = cadence_step else {
+        p.anew = true;
+        p.earlier = None;
+        p.cadence.paired = false;
+        return false;
+    };
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1338,7 +1500,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = cadence_step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1454,16 +1616,34 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // Avoid emitting a generated picture out of cadence or immediately after
+    // a catch-up flush (the primary cause of double-image/ghosting flicker).
+    if caught_up || !p.cadence.permit(now) {
+        DROPPED.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+        p.cadence.paired = false;
+        p.cadence.kept = Some(now);
+        let swap = p.prepare_show(host, Shown::Kept);
+        drop(presenting);
+        if let Some(swap_chain) = swap {
+            present_swap_chain(&swap_chain);
+        }
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let swap = p.prepare_show(host, Shown::Generated(0));
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
+    let step = p.cadence.interval.unwrap_or(p.interval) / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let kept_due = now + step * each;
+    p.cadence.kept = Some(kept_due);
+    p.cadence.paired = true;
+    p.waiting.push_back((kept_due, Shown::Kept));
     drop(presenting);
     if let Some(swap_chain) = swap {
         present_swap_chain(&swap_chain);

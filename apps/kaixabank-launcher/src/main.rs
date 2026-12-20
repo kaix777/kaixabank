@@ -3,11 +3,13 @@
 
 #![windows_subsystem = "windows"]
 
+mod budget;
 mod config;
 mod deps;
 mod net;
 mod paths;
 mod play;
+mod profiles;
 mod system;
 mod texts;
 mod ui;
@@ -40,8 +42,8 @@ fn main() -> eframe::Result<()> {
     let title = format!("Kaixabank Launcher v{}", root.version);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([860.0, 600.0])
+            .with_inner_size([1260.0, 780.0])
+            .with_min_inner_size([980.0, 640.0])
             .with_title(&title)
             .with_icon(Arc::new(ui::window_icon())),
         centered: true,

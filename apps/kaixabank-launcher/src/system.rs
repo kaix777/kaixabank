@@ -458,6 +458,90 @@ pub fn recommend_for(hw: &Hardware, root: &Root) -> RecommendedProfile {
     }
 }
 
+/// Strips verbose vendor prefixes and trademark symbols for compact headlines.
+pub fn compact_gpu_name(name: &str) -> String {
+    let mut s = name
+        .replace("(TM)", "")
+        .replace("(R)", "")
+        .replace("™", "")
+        .replace("®", "");
+    for prefix in ["AMD ", "NVIDIA ", "Intel(R) ", "Intel "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_owned();
+        }
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        "your GPU".to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Returns the best preset ID for the detected hardware (`max-fps`, `performance`, `balanced`, `quality`).
+pub fn recommended_preset_id(hw: &Hardware) -> &'static str {
+    if hw.vram_gb >= 12.0 {
+        "quality"
+    } else if hw.vram_gb >= 9.5 {
+        "balanced"
+    } else if hw.vram_gb >= 7.0 {
+        "performance"
+    } else {
+        "max-fps"
+    }
+}
+
+/// Default upscaler mode for the active console profile.
+pub fn default_upscaler_mode(console: &str) -> &'static str {
+    if console == "series-s" {
+        "performance"
+    } else {
+        "quality"
+    }
+}
+
+/// Whether `native` (1.0x) upscaler scale is supported cleanly without clamping.
+pub fn allows_native(console: &str, _resolution: &str, upscaler: &str, _is_nvidia: bool) -> bool {
+    console != "series-s" && !upscaler.eq_ignore_ascii_case("off")
+}
+
+/// Resolves the output `(width, height)` for the launcher configuration and display.
+pub fn output_size(cfg: &crate::config::LauncherConfig, hw: &Hardware) -> (u32, u32) {
+    if let Some((w, h)) = parse_res(&cfg.resolution) {
+        return (w, h);
+    }
+    if hw.primary_w >= 640 && hw.primary_h >= 480 {
+        (hw.primary_w, hw.primary_h)
+    } else {
+        (1920, 1080)
+    }
+}
+
+fn parse_res(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Internal render dimensions (rounded to nearest multiple of 16, matching `larp-hle`).
+pub fn render_dimensions(out_w: u32, out_h: u32, upscaler_mode: &str) -> (u32, u32) {
+    let ratio = match upscaler_mode.trim().to_ascii_lowercase().as_str() {
+        "native" => 1.0,
+        "ultra quality" => 0.77,
+        "quality" => 2.0 / 3.0,
+        "balanced" => 0.58,
+        "performance" => 0.5,
+        "ultra performance" => 1.0 / 3.0,
+        _ => 2.0 / 3.0,
+    };
+    let snap16 = |v: f64| (((v / 16.0).round() as u32).max(1)) * 16;
+    (
+        snap16(f64::from(out_w) * ratio),
+        snap16(f64::from(out_h) * ratio),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +590,16 @@ mod tests {
         assert_eq!(rec.texture_detail, "1 level down");
         assert_eq!(rec.stream_budget_mb, "4096");
         assert_eq!(rec.reflex, "on");
+    }
+
+    #[test]
+    fn render_dimensions_and_gpu_name_match_expected() {
+        assert_eq!(compact_gpu_name("AMD Radeon RX 7800 XT"), "Radeon RX 7800 XT");
+        assert_eq!(compact_gpu_name("NVIDIA GeForce RTX 4080"), "GeForce RTX 4080");
+        assert_eq!(render_dimensions(1920, 1080, "quality"), (1280, 720));
+        assert_eq!(render_dimensions(3840, 2160, "performance"), (1920, 1088));
+        assert!(allows_native("series-x", "1920x1080", "fsr", false));
+        assert!(!allows_native("series-s", "1920x1080", "fsr", false));
+        assert!(!allows_native("series-x", "1920x1080", "off", false));
     }
 }

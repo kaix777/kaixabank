@@ -11,35 +11,61 @@ use crate::system::{Hardware, recommend_for};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
-    NativeSeriesX,
-    SharpAndSmooth,
-    BestPicture,
+    MaxFps,
+    Performance,
     Balanced,
-    MostFps,
+    Quality,
     Custom,
 }
 
 impl QualityPreset {
+    pub const ALL_NAMED: [Self; 4] = [
+        Self::MaxFps,
+        Self::Performance,
+        Self::Balanced,
+        Self::Quality,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::NativeSeriesX => "native",
-            Self::SharpAndSmooth => "sharp",
-            Self::BestPicture => "best",
+            Self::MaxFps => "max-fps",
+            Self::Performance => "performance",
             Self::Balanced => "balanced",
-            Self::MostFps => "fps",
+            Self::Quality => "quality",
             Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MaxFps => "Max FPS",
+            Self::Performance => "Performance",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::MaxFps => "Highest FPS for 8 GB GPUs. Softer image.",
+            Self::Performance => "Smooth FPS with clean visuals.",
+            Self::Balanced => "Best mix of sharpness and FPS.",
+            Self::Quality => "Full draw distance, crowds, and sharp upscaling.",
+            Self::Custom => "Tailored overrides across individual settings.",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "native" | "native-series-x" => Self::NativeSeriesX,
-            "sharp" | "sharp-smooth" => Self::SharpAndSmooth,
-            "best" | "best-picture" => Self::BestPicture,
+            "max-fps" | "fps" | "most-fps" => Self::MaxFps,
+            "performance" => Self::Performance,
             "balanced" => Self::Balanced,
-            "fps" | "most-fps" => Self::MostFps,
+            "quality" | "native" | "native-series-x" | "sharp" | "sharp-smooth" | "best" | "best-picture" => {
+                Self::Quality
+            }
             "custom" => Self::Custom,
-            _ => Self::NativeSeriesX,
+            _ => Self::Quality,
         }
     }
 }
@@ -144,8 +170,12 @@ pub struct LauncherConfig {
     pub preset: QualityPreset,
     pub upscaler: String,
     pub upscaler_mode: String,
+    pub upscaler_sharpener: String,
     pub fsr_version: String,
     pub sharpening: String,
+    pub draw_scale: String,
+    pub crowd_density: String,
+    pub traffic_density: String,
     pub frame_generation: String,
     pub frame_generator: String,
     pub fsr_fg_version: String,
@@ -182,6 +212,8 @@ pub struct LauncherConfig {
     pub subrender_workers: String,
     pub pipeline_wait: AbTriState,
     pub prewarm_all: AbTriState,
+    pub cut_pso_preload: bool,
+    pub warm_siblings: bool,
     pub async_compute: AbTriState,
     pub shader_replace: bool,
     pub perf_overlay: bool,
@@ -201,7 +233,7 @@ impl Default for LauncherConfig {
 
             window_mode: "borderless".to_owned(),
             monitor: "primary".to_owned(),
-            resolution: "3840x2160".to_owned(),
+            resolution: "auto".to_owned(),
             real_native_output: false,
             scaling_mode: "default".to_owned(),
             fps_limit_enabled: true,
@@ -210,11 +242,15 @@ impl Default for LauncherConfig {
             even_frame_pacing: true,
             gamma: 15,
 
-            preset: QualityPreset::NativeSeriesX,
+            preset: QualityPreset::Quality,
             upscaler: "off".to_owned(),
             upscaler_mode: "quality".to_owned(),
+            upscaler_sharpener: "rcas".to_owned(),
             fsr_version: "auto".to_owned(),
-            sharpening: "off".to_owned(),
+            sharpening: "auto".to_owned(),
+            draw_scale: "100%".to_owned(),
+            crowd_density: "100%".to_owned(),
+            traffic_density: "100%".to_owned(),
             frame_generation: "off".to_owned(),
             frame_generator: "fsr".to_owned(),
             fsr_fg_version: "auto".to_owned(),
@@ -248,6 +284,8 @@ impl Default for LauncherConfig {
             subrender_workers: "auto".to_owned(),
             pipeline_wait: AbTriState::Auto,
             prewarm_all: AbTriState::Auto,
+            cut_pso_preload: false,
+            warm_siblings: false,
             async_compute: AbTriState::Auto,
             shader_replace: true,
             perf_overlay: false,
@@ -259,64 +297,224 @@ impl Default for LauncherConfig {
 impl LauncherConfig {
     pub fn apply_preset(&mut self, preset: QualityPreset, is_nvidia: bool) {
         self.preset = preset;
+        let upscaler = if is_nvidia { "dlss" } else { "fsr" };
         match preset {
-            QualityPreset::NativeSeriesX => {
-                self.console = "series-x".to_owned();
-                self.resolution = "3840x2160".to_owned();
-                self.real_native_output = false;
-                self.frame_rate = 120;
-                self.fps_limit_enabled = true;
-                self.upscaler = "off".to_owned();
-                self.frame_generation = "off".to_owned();
-                self.ray_tracing = "full".to_owned();
-                self.texture_detail = "full".to_owned();
-                self.scaling_mode = "default".to_owned();
-                self.taa = "default".to_owned();
-                self.quality_ultra = false;
-            }
-            QualityPreset::SharpAndSmooth => {
-                self.console = "series-x".to_owned();
-                self.resolution = "3840x2160".to_owned();
-                self.real_native_output = false;
-                self.frame_rate = 120;
-                self.fps_limit_enabled = true;
-                self.upscaler = if is_nvidia { "dlss" } else { "fsr" }.to_owned();
+            QualityPreset::MaxFps => {
+                self.upscaler = upscaler.to_owned();
                 self.upscaler_mode = "performance".to_owned();
-                self.sharpening = "0.3".to_owned();
-                self.frame_generation = "off".to_owned();
-                self.ray_tracing = "reduced".to_owned();
-                self.texture_detail = "full".to_owned();
-                self.scaling_mode = "default".to_owned();
+                self.texture_detail = "1 level down".to_owned();
+                self.draw_scale = "50%".to_owned();
+                self.crowd_density = "40%".to_owned();
+                self.traffic_density = "40%".to_owned();
                 self.quality_ultra = false;
             }
-            QualityPreset::BestPicture => {
-                self.console = "series-x".to_owned();
-                self.upscaler = if is_nvidia { "dlss" } else { "fsr" }.to_owned();
-                self.upscaler_mode = "quality".to_owned();
-                self.frame_generation = "off".to_owned();
-                self.ray_tracing = "full".to_owned();
+            QualityPreset::Performance => {
+                self.upscaler = upscaler.to_owned();
+                self.upscaler_mode = "balanced".to_owned();
                 self.texture_detail = "full".to_owned();
+                self.draw_scale = "70%".to_owned();
+                self.crowd_density = "50%".to_owned();
+                self.traffic_density = "50%".to_owned();
                 self.quality_ultra = false;
             }
             QualityPreset::Balanced => {
-                self.console = "series-x".to_owned();
-                self.upscaler = if is_nvidia { "dlss" } else { "fsr" }.to_owned();
-                self.upscaler_mode = "balanced".to_owned();
-                self.frame_generation = "off".to_owned();
-                self.ray_tracing = "full".to_owned();
+                self.upscaler = upscaler.to_owned();
+                self.upscaler_mode = "quality".to_owned();
                 self.texture_detail = "full".to_owned();
+                self.draw_scale = "80%".to_owned();
+                self.crowd_density = "75%".to_owned();
+                self.traffic_density = "75%".to_owned();
                 self.quality_ultra = false;
             }
-            QualityPreset::MostFps => {
-                self.upscaler = if is_nvidia { "dlss" } else { "fsr" }.to_owned();
-                self.upscaler_mode = "performance".to_owned();
-                self.frame_generation = "2x".to_owned();
-                self.frame_generator = if is_nvidia { "dlss" } else { "fsr" }.to_owned();
-                self.ray_tracing = "reduced".to_owned();
+            QualityPreset::Quality => {
+                self.upscaler = upscaler.to_owned();
+                self.upscaler_mode = "quality".to_owned();
+                self.texture_detail = "full".to_owned();
+                self.draw_scale = "100%".to_owned();
+                self.crowd_density = "100%".to_owned();
+                self.traffic_density = "100%".to_owned();
+                self.ray_tracing = "full".to_owned();
                 self.quality_ultra = false;
             }
             QualityPreset::Custom => {}
         }
+    }
+
+    /// Returns the matching preset if current values match one of the four named presets.
+    pub fn matching_preset(&self, is_nvidia: bool) -> QualityPreset {
+        let up = if is_nvidia { "dlss" } else { "fsr" };
+        if !self.upscaler.eq_ignore_ascii_case(up) {
+            return QualityPreset::Custom;
+        }
+        for p in QualityPreset::ALL_NAMED {
+            let mut probe = self.clone();
+            probe.apply_preset(p, is_nvidia);
+            if self.upscaler_mode == probe.upscaler_mode
+                && self.texture_detail == probe.texture_detail
+                && self.draw_scale == probe.draw_scale
+                && self.crowd_density == probe.crowd_density
+                && self.traffic_density == probe.traffic_density
+            {
+                return p;
+            }
+        }
+        QualityPreset::Custom
+    }
+
+    /// Effective sharpening string written to `settings.ini` when `"auto"` is selected.
+    /// Leaves FSR/off at `default` (matching upstream defaults) unless the user picks a value.
+    pub fn resolved_sharpening(&self) -> String {
+        if self.sharpening.eq_ignore_ascii_case("auto") {
+            if self.upscaler.eq_ignore_ascii_case("off") {
+                "off".to_owned()
+            } else if self.upscaler.eq_ignore_ascii_case("dlss") {
+                "0.2".to_owned()
+            } else {
+                "default".to_owned()
+            }
+        } else {
+            self.sharpening.clone()
+        }
+    }
+
+    /// Resets a specific settings section back to defaults.
+    pub fn reset_section(&mut self, section: &str) {
+        let d = Self::default();
+        match section {
+            "graphics" => {
+                self.console = d.console;
+                self.preset = d.preset;
+                self.upscaler = d.upscaler;
+                self.upscaler_mode = d.upscaler_mode;
+                self.upscaler_sharpener = d.upscaler_sharpener;
+                self.fsr_version = d.fsr_version;
+                self.sharpening = d.sharpening;
+                self.draw_scale = d.draw_scale;
+                self.crowd_density = d.crowd_density;
+                self.traffic_density = d.traffic_density;
+                self.frame_generation = d.frame_generation;
+                self.frame_generator = d.frame_generator;
+                self.fsr_fg_version = d.fsr_fg_version;
+                self.ray_tracing = d.ray_tracing;
+                self.reflex = d.reflex;
+                self.antilag2 = d.antilag2;
+                self.texture_detail = d.texture_detail;
+                self.stream_budget_mb = d.stream_budget_mb;
+                self.card_budget_mb = d.card_budget_mb;
+                self.texture_upgrades = d.texture_upgrades;
+                self.taa = d.taa;
+                self.motion_blur = d.motion_blur;
+                self.quality_ultra = d.quality_ultra;
+            }
+            "display" => {
+                self.window_mode = d.window_mode;
+                self.monitor = d.monitor;
+                self.resolution = d.resolution;
+                self.real_native_output = d.real_native_output;
+                self.scaling_mode = d.scaling_mode;
+                self.fps_limit_enabled = d.fps_limit_enabled;
+                self.frame_rate = d.frame_rate;
+                self.sync_interval = d.sync_interval;
+                self.even_frame_pacing = d.even_frame_pacing;
+                self.gamma = d.gamma;
+            }
+            "controls" => {
+                self.mnk_enabled = d.mnk_enabled;
+                self.mouse_native_aim = d.mouse_native_aim;
+                self.sensitivity = d.sensitivity;
+                self.aim_sensitivity = d.aim_sensitivity;
+                self.invert_y = d.invert_y;
+                self.menu_mouse = d.menu_mouse;
+                self.sprint_mode = d.sprint_mode;
+                self.vehicle_camera = d.vehicle_camera;
+            }
+            "game" => {
+                self.language = d.language;
+                self.prompt_style = d.prompt_style;
+                self.skip_intro = d.skip_intro;
+                self.dsp_gain = d.dsp_gain;
+                self.dsp_convolve = d.dsp_convolve;
+            }
+            "launcher" => {
+                self.close_on_launch = d.close_on_launch;
+                self.update_repo = d.update_repo;
+            }
+            "advanced" => {
+                self.defer_lists = d.defer_lists;
+                self.submit_ahead = d.submit_ahead;
+                self.allocator = d.allocator;
+                self.warm_manifest = d.warm_manifest;
+                self.subrender_workers = d.subrender_workers;
+                self.pipeline_wait = d.pipeline_wait;
+                self.prewarm_all = d.prewarm_all;
+                self.cut_pso_preload = d.cut_pso_preload;
+                self.warm_siblings = d.warm_siblings;
+                self.async_compute = d.async_compute;
+                self.shader_replace = d.shader_replace;
+                self.perf_overlay = d.perf_overlay;
+                self.custom_env = d.custom_env;
+            }
+            _ => {}
+        }
+    }
+
+    /// Counts how many settings differ from `Default::default()`.
+    pub fn changed_count(&self) -> usize {
+        let d = Self::default();
+        let flags = [
+            self.console != d.console,
+            self.window_mode != d.window_mode,
+            self.resolution != d.resolution,
+            self.real_native_output != d.real_native_output,
+            self.fps_limit_enabled != d.fps_limit_enabled,
+            self.frame_rate != d.frame_rate,
+            self.sync_interval != d.sync_interval,
+            self.even_frame_pacing != d.even_frame_pacing,
+            self.gamma != d.gamma,
+            self.upscaler != d.upscaler,
+            self.upscaler_mode != d.upscaler_mode,
+            self.upscaler_sharpener != d.upscaler_sharpener,
+            self.sharpening != d.sharpening,
+            self.draw_scale != d.draw_scale,
+            self.crowd_density != d.crowd_density,
+            self.traffic_density != d.traffic_density,
+            self.frame_generation != d.frame_generation,
+            self.frame_generator != d.frame_generator,
+            self.ray_tracing != d.ray_tracing,
+            self.reflex != d.reflex,
+            self.antilag2 != d.antilag2,
+            self.texture_detail != d.texture_detail,
+            self.stream_budget_mb != d.stream_budget_mb,
+            self.card_budget_mb != d.card_budget_mb,
+            self.texture_upgrades != d.texture_upgrades,
+            self.taa != d.taa,
+            self.motion_blur != d.motion_blur,
+            self.quality_ultra != d.quality_ultra,
+            self.mnk_enabled != d.mnk_enabled,
+            self.mouse_native_aim != d.mouse_native_aim,
+            self.sensitivity != d.sensitivity,
+            self.aim_sensitivity != d.aim_sensitivity,
+            self.invert_y != d.invert_y,
+            self.menu_mouse != d.menu_mouse,
+            self.sprint_mode != d.sprint_mode,
+            self.vehicle_camera != d.vehicle_camera,
+            self.dsp_gain != d.dsp_gain,
+            self.dsp_convolve != d.dsp_convolve,
+            self.defer_lists != d.defer_lists,
+            self.submit_ahead != d.submit_ahead,
+            self.allocator != d.allocator,
+            self.warm_manifest != d.warm_manifest,
+            self.subrender_workers != d.subrender_workers,
+            self.pipeline_wait != d.pipeline_wait,
+            self.prewarm_all != d.prewarm_all,
+            self.cut_pso_preload != d.cut_pso_preload,
+            self.warm_siblings != d.warm_siblings,
+            self.async_compute != d.async_compute,
+            self.shader_replace != d.shader_replace,
+            self.perf_overlay != d.perf_overlay,
+            self.custom_env != d.custom_env,
+        ];
+        flags.into_iter().filter(|&x| x).count()
     }
 
     pub fn apply_recommended(&mut self, hw: &Hardware, root: &Root) -> String {
@@ -349,7 +547,7 @@ impl LauncherConfig {
         self.taa = "default".to_owned();
         self.quality_ultra = false;
         self.preset = if self.console == "series-x" && self.resolution == "3840x2160" {
-            QualityPreset::NativeSeriesX
+            QualityPreset::Quality
         } else {
             QualityPreset::Custom
         };
@@ -400,8 +598,12 @@ impl LauncherConfig {
         if let Some(v) = get("preset") { cfg.preset = QualityPreset::from_str(&v); }
         if let Some(v) = get("upscaler") { cfg.upscaler = v; }
         if let Some(v) = get("upscaler_mode") { cfg.upscaler_mode = v; }
+        if let Some(v) = get("upscaler_sharpener") { cfg.upscaler_sharpener = v; }
         if let Some(v) = get("fsr_version") { cfg.fsr_version = v; }
         if let Some(v) = get("sharpening") { cfg.sharpening = v; }
+        if let Some(v) = get("draw_scale") { cfg.draw_scale = v; }
+        if let Some(v) = get("crowd_density") { cfg.crowd_density = v; }
+        if let Some(v) = get("traffic_density") { cfg.traffic_density = v; }
         if let Some(v) = get("frame_generation") { cfg.frame_generation = v; }
         if let Some(v) = get("frame_generator") { cfg.frame_generator = v; }
         if let Some(v) = get("fsr_fg_version") { cfg.fsr_fg_version = v; }
@@ -435,6 +637,8 @@ impl LauncherConfig {
         if let Some(v) = get("subrender_workers") { cfg.subrender_workers = v; }
         if let Some(v) = get("pipeline_wait") { cfg.pipeline_wait = AbTriState::from_str(&v); }
         if let Some(v) = get("prewarm_all") { cfg.prewarm_all = AbTriState::from_str(&v); }
+        cfg.cut_pso_preload = get_bool("cut_pso_preload", cfg.cut_pso_preload);
+        cfg.warm_siblings = get_bool("warm_siblings", cfg.warm_siblings);
         if let Some(v) = get("async_compute") { cfg.async_compute = AbTriState::from_str(&v); }
         cfg.shader_replace = get_bool("shader_replace", cfg.shader_replace);
         cfg.perf_overlay = get_bool("perf_overlay", cfg.perf_overlay);
@@ -471,8 +675,12 @@ impl LauncherConfig {
             format!("preset = {}", self.preset.as_str()),
             format!("upscaler = {}", self.upscaler),
             format!("upscaler_mode = {}", self.upscaler_mode),
+            format!("upscaler_sharpener = {}", self.upscaler_sharpener),
             format!("fsr_version = {}", self.fsr_version),
             format!("sharpening = {}", self.sharpening),
+            format!("draw_scale = {}", self.draw_scale),
+            format!("crowd_density = {}", self.crowd_density),
+            format!("traffic_density = {}", self.traffic_density),
             format!("frame_generation = {}", self.frame_generation),
             format!("frame_generator = {}", self.frame_generator),
             format!("fsr_fg_version = {}", self.fsr_fg_version),
@@ -503,6 +711,8 @@ impl LauncherConfig {
             format!("subrender_workers = {}", self.subrender_workers),
             format!("pipeline_wait = {}", self.pipeline_wait.as_str()),
             format!("prewarm_all = {}", self.prewarm_all.as_str()),
+            format!("cut_pso_preload = {}", b(self.cut_pso_preload)),
+            format!("warm_siblings = {}", b(self.warm_siblings)),
             format!("async_compute = {}", self.async_compute.as_str()),
             format!("shader_replace = {}", b(self.shader_replace)),
             format!("perf_overlay = {}", b(self.perf_overlay)),
@@ -637,7 +847,31 @@ pub fn desired_settings_entries(cfg: &LauncherConfig, current_settings: &str) ->
     out.push(("frame_rate".into(), ini_fps, "picture"));
     out.push(("upscaler".into(), cfg.upscaler.clone(), "picture"));
     out.push(("upscaler_mode".into(), cfg.upscaler_mode.clone(), "picture"));
-    out.push(("upscaler_sharpening".into(), cfg.sharpening.clone(), "picture"));
+    out.push(("upscaler_sharpening".into(), cfg.resolved_sharpening(), "picture"));
+    out.push((
+        "upscaler_sharpener".into(),
+        if cfg.upscaler_sharpener.eq_ignore_ascii_case("rcas") {
+            "default".to_owned()
+        } else {
+            cfg.upscaler_sharpener.clone()
+        },
+        "picture",
+    ));
+    out.push((
+        "draw_scale".into(),
+        if cfg.draw_scale == "100%" { "default".to_owned() } else { cfg.draw_scale.clone() },
+        "picture",
+    ));
+    out.push((
+        "crowd_density".into(),
+        if cfg.crowd_density == "100%" { "default".to_owned() } else { cfg.crowd_density.clone() },
+        "picture",
+    ));
+    out.push((
+        "traffic_density".into(),
+        if cfg.traffic_density == "100%" { "default".to_owned() } else { cfg.traffic_density.clone() },
+        "picture",
+    ));
     out.push(("frame_generation".into(), cfg.frame_generation.clone(), "picture"));
     out.push(("frame_generator".into(), cfg.frame_generator.clone(), "picture"));
     out.push(("vehicle_camera".into(), cfg.vehicle_camera.clone(), "picture"));
@@ -694,6 +928,22 @@ pub fn pull_f10_changes(cfg: &mut LauncherConfig, root: &Root) -> bool {
     }
     if let Some(v) = changed_key("upscaler_sharpening") {
         cfg.sharpening = v;
+        changed = true;
+    }
+    if let Some(v) = changed_key("upscaler_sharpener") {
+        cfg.upscaler_sharpener = if v.eq_ignore_ascii_case("default") { "rcas".to_owned() } else { v };
+        changed = true;
+    }
+    if let Some(v) = changed_key("draw_scale") {
+        cfg.draw_scale = if v.eq_ignore_ascii_case("default") { "100%".to_owned() } else { v };
+        changed = true;
+    }
+    if let Some(v) = changed_key("crowd_density") {
+        cfg.crowd_density = if v.eq_ignore_ascii_case("default") { "100%".to_owned() } else { v };
+        changed = true;
+    }
+    if let Some(v) = changed_key("traffic_density") {
+        cfg.traffic_density = if v.eq_ignore_ascii_case("default") { "100%".to_owned() } else { v };
         changed = true;
     }
     if let Some(v) = changed_key("frame_generation") {
@@ -826,25 +1076,31 @@ mod tests {
         assert!(!cfg.submit_ahead);
         assert_eq!(cfg.window_mode, "borderless");
         assert_eq!(cfg.frame_rate, 120);
-        assert_eq!(cfg.resolution, "3840x2160");
+        assert_eq!(cfg.resolution, "auto");
 
         cfg.upscaler = "fsr".into();
         cfg.frame_generation = "2x".into();
         cfg.ray_tracing = "off".into();
-        cfg.apply_preset(QualityPreset::NativeSeriesX, false);
+        cfg.apply_preset(QualityPreset::Quality, false);
         assert_eq!(cfg.console, "series-x");
-        assert_eq!(cfg.resolution, "3840x2160");
-        assert_eq!(cfg.upscaler, "off");
-        assert_eq!(cfg.frame_generation, "off");
+        assert_eq!(cfg.upscaler, "fsr");
+        assert_eq!(cfg.upscaler_mode, "quality");
+        assert_eq!(cfg.draw_scale, "100%");
+        assert_eq!(cfg.crowd_density, "100%");
+        assert_eq!(cfg.traffic_density, "100%");
         assert_eq!(cfg.ray_tracing, "full");
         assert_eq!(cfg.texture_detail, "full");
+        assert!(!cfg.cut_pso_preload);
+        assert!(!cfg.warm_siblings);
 
-        cfg.apply_preset(QualityPreset::SharpAndSmooth, false);
-        assert_eq!(cfg.resolution, "3840x2160");
-        assert_eq!(cfg.upscaler, "fsr");
-        assert_eq!(cfg.upscaler_mode, "performance");
-        assert_eq!(cfg.sharpening, "0.3");
-        assert_eq!(cfg.ray_tracing, "reduced");
+        cfg.apply_preset(QualityPreset::Performance, false);
+        assert_eq!(cfg.upscaler_mode, "balanced");
+        assert_eq!(cfg.draw_scale, "70%");
+        assert_eq!(cfg.crowd_density, "50%");
+        assert_eq!(cfg.matching_preset(false), QualityPreset::Performance);
+
+        cfg.draw_scale = "90%".into();
+        assert_eq!(cfg.matching_preset(false), QualityPreset::Custom);
     }
 
     #[test]
